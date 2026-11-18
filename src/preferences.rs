@@ -1,0 +1,1618 @@
+//! Preferences dialog: the same pages and options as Planify's.
+
+use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div, prelude::*, px};
+
+use crate::settings::{
+    ALL_VIEWS, AUTO_REMINDER_CHOICES, ClockFormat, CompleteTask, NewTaskPosition, ProjectsSortBy,
+    Settings, SortDirection, StartOfWeek, view_icon, view_title,
+};
+use crate::store::Store;
+use crate::theme::{ACCENTS, Appearance, accent_hex, filter_color, item_color};
+use crate::ui::{self, MenuItem, combo_value, group, icon, pref_row, stepper, switch, theme};
+use crate::workspace::{Modal, PrefPage, Workspace, click_point};
+
+type W = Workspace;
+
+/// A switch row bound to a boolean setting.
+fn switch_row(
+    id: &'static str,
+    title: &'static str,
+    subtitle: Option<&'static str>,
+    get: fn(&Settings) -> bool,
+    set: fn(&mut Settings, bool),
+    cx: &mut Context<W>,
+) -> AnyElement {
+    let on = get(cx.global::<Settings>());
+    pref_row(
+        id,
+        title,
+        subtitle,
+        switch(SharedString::from(format!("{id}-switch")), on, cx),
+        cx,
+    )
+    .cursor_pointer()
+    .on_click(cx.listener(move |this, _, window, cx| {
+        this.update_settings(window, cx, |s| set(s, !on));
+        if id == "run-on-startup"
+            && let Err(err) = Workspace::apply_autostart(!on)
+        {
+            this.show_error(err, cx);
+        }
+    }))
+    .into_any_element()
+}
+
+/// A combo row: shows the current choice, opens a menu of all choices.
+fn combo_row(
+    id: &'static str,
+    title: &'static str,
+    subtitle: Option<&'static str>,
+    choices: Vec<&'static str>,
+    selected: usize,
+    set: fn(&mut Settings, usize),
+    cx: &mut Context<W>,
+) -> AnyElement {
+    let value = choices.get(selected).copied().unwrap_or("");
+    pref_row(id, title, subtitle, combo_value(value, cx), cx)
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _, window, cx| {
+            let pos = click_point(window);
+            let items = choices
+                .iter()
+                .enumerate()
+                .map(|(ix, label)| {
+                    MenuItem::entry(*label, move |this, window, cx| {
+                        this.update_settings(window, cx, |s| set(s, ix))
+                    })
+                    .checked(ix == selected)
+                })
+                .collect();
+            this.open_menu(pos, items, cx);
+        }))
+        .into_any_element()
+}
+
+fn nav_row(
+    id: &'static str,
+    icon_name: &'static str,
+    title: &'static str,
+    subtitle: Option<String>,
+    page: PrefPage,
+    cx: &mut Context<W>,
+) -> AnyElement {
+    let t = theme(cx).clone();
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap(px(12.))
+        .min_h(px(52.))
+        .px(px(12.))
+        .cursor_pointer()
+        .hover(|s| s.bg(t.element_hover))
+        .child(icon(icon_name, px(16.), t.text))
+        .child(ui::row_text(title, subtitle.map(SharedString::from), cx))
+        .child(icon("chevron-right", px(16.), t.text_muted))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.modal = Some(Modal::Preferences(page));
+            cx.notify();
+        }))
+        .into_any_element()
+}
+
+impl Workspace {
+    pub fn render_preferences(
+        &mut self,
+        page: PrefPage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = theme(cx).clone();
+        let body: Vec<AnyElement> = match page {
+            PrefPage::Main => self.prefs_main(cx),
+            PrefPage::Accounts => self.prefs_accounts(cx),
+            PrefPage::HomeView => self.prefs_home_view(cx),
+            PrefPage::General => self.prefs_general(cx),
+            PrefPage::TaskSettings => self.prefs_tasks(cx),
+            PrefPage::Sidebar => self.prefs_sidebar(cx),
+            PrefPage::Appearance => self.prefs_appearance(cx),
+            PrefPage::CalendarEvents => self.prefs_calendar(cx),
+            PrefPage::QuickAdd => self.prefs_quick_add(cx),
+            PrefPage::Backups => self.prefs_backups(cx),
+        };
+        let _ = window;
+        div()
+            .id("preferences")
+            .occlude()
+            .w(px(480.))
+            .h(px(640.))
+            .max_h_full()
+            .flex()
+            .flex_col()
+            .rounded(px(12.))
+            .bg(t.background)
+            .border_1()
+            .border_color(t.border)
+            .shadow_lg()
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .h(px(48.))
+                    .px(px(10.))
+                    .flex_shrink_0()
+                    .child(div().w(px(28.)).when(page != PrefPage::Main, |d| {
+                        d.child(ui::icon_button("prefs-back", "chevron-left", cx).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.modal = Some(Modal::Preferences(PrefPage::Main));
+                                cx.notify();
+                            }),
+                        ))
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .justify_center()
+                            .text_sm()
+                            .font_weight(FontWeight::BOLD)
+                            .child(page.title()),
+                    )
+                    .child(
+                        ui::icon_button("prefs-close", "x", cx).on_click(
+                            cx.listener(|this, _, window, cx| this.close_modal(window, cx)),
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .id("prefs-scroll")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .px(px(16.))
+                    .pb(px(20.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(18.))
+                    .children(body),
+            )
+            .into_any_element()
+    }
+
+    fn prefs_main(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let s = cx.global::<Settings>().clone();
+        let appearance = if s.system_appearance {
+            "System".to_string()
+        } else {
+            s.appearance.short().to_string()
+        };
+        vec![
+            group(
+                None,
+                vec![nav_row(
+                    "p-accounts",
+                    "cloud",
+                    "Accounts",
+                    Some("Sync your favorite to-do providers".into()),
+                    PrefPage::Accounts,
+                    cx,
+                )],
+                cx,
+            )
+            .into_any_element(),
+            group(
+                None,
+                vec![
+                    nav_row(
+                        "p-home",
+                        "house",
+                        "Home View",
+                        Some("Set the view shown at first launch".into()),
+                        PrefPage::HomeView,
+                        cx,
+                    ),
+                    nav_row(
+                        "p-general",
+                        "settings",
+                        "General",
+                        Some("Customize to your liking".into()),
+                        PrefPage::General,
+                        cx,
+                    ),
+                    nav_row(
+                        "p-tasks",
+                        "circle-check",
+                        "Task Settings",
+                        None,
+                        PrefPage::TaskSettings,
+                        cx,
+                    ),
+                    nav_row(
+                        "p-sidebar",
+                        "panel-left",
+                        "Sidebar",
+                        Some("Customize your sidebar".into()),
+                        PrefPage::Sidebar,
+                        cx,
+                    ),
+                    nav_row(
+                        "p-appearance",
+                        "palette",
+                        "Appearance",
+                        Some(appearance),
+                        PrefPage::Appearance,
+                        cx,
+                    ),
+                    nav_row(
+                        "p-calendar",
+                        "calendar",
+                        "Calendar Events",
+                        Some("Manage which calendars are shown".into()),
+                        PrefPage::CalendarEvents,
+                        cx,
+                    ),
+                    nav_row(
+                        "p-quickadd",
+                        "square-plus",
+                        "Quick Add",
+                        Some("Adding to-do's from anywhere".into()),
+                        PrefPage::QuickAdd,
+                        cx,
+                    ),
+                    nav_row(
+                        "p-backups",
+                        "hard-drive-download",
+                        "Backups",
+                        Some("Backup and restore your data".into()),
+                        PrefPage::Backups,
+                        cx,
+                    ),
+                ],
+                cx,
+            )
+            .into_any_element(),
+        ]
+    }
+
+    fn prefs_accounts(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let t = theme(cx).clone();
+        let row = |id: &'static str, name: &'static str, cx: &mut Context<Self>| {
+            pref_row(
+                id,
+                name,
+                Some("Not available yet — Metis is local-only"),
+                div().text_xs().text_color(t.text_placeholder).child("Soon"),
+                cx,
+            )
+            .opacity(0.6)
+            .into_any_element()
+        };
+        vec![
+            group(Some("Accounts"), vec![row("acc-todoist", "Todoist", cx), row("acc-nextcloud", "Nextcloud", cx), row("acc-caldav", "CalDAV", cx)], cx)
+                .into_any_element(),
+            div()
+                .px(px(4.))
+                .text_xs()
+                .text_color(t.text_muted)
+                .child("Your tasks are stored only on this computer. Sync providers will plug into the same data model later.")
+                .into_any_element(),
+        ]
+    }
+
+    fn prefs_home_view(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let current = cx.global::<Settings>().home_view.clone();
+        let mut filters = Vec::new();
+        for view in ALL_VIEWS.iter().filter(|v| **v != "labels") {
+            let key = view.to_string();
+            let selected = current == key;
+            filters.push(
+                pref_row(
+                    SharedString::from(format!("home-{view}")),
+                    view_title(view),
+                    None,
+                    ui::radio(selected, cx),
+                    cx,
+                )
+                .cursor_pointer()
+                .child(div())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let key = key.clone();
+                    this.update_settings(window, cx, move |s| s.home_view = key)
+                }))
+                .into_any_element(),
+            );
+        }
+        let mut projects = Vec::new();
+        for p in self.ordered_projects(cx) {
+            let key = format!("project:{}", p.id);
+            let selected = current == key;
+            projects.push(
+                pref_row(
+                    SharedString::from(format!("home-p{}", p.id)),
+                    p.name.clone(),
+                    None,
+                    ui::radio(selected, cx),
+                    cx,
+                )
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let key = key.clone();
+                    this.update_settings(window, cx, move |s| s.home_view = key)
+                }))
+                .into_any_element(),
+            );
+        }
+        let mut out = vec![group(Some("Filters"), filters, cx).into_any_element()];
+        if !projects.is_empty() {
+            out.push(group(Some("Projects"), projects, cx).into_any_element());
+        }
+        out
+    }
+
+    fn prefs_general(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let s = cx.global::<Settings>().clone();
+        vec![
+            group(
+                Some("Projects"),
+                vec![
+                    combo_row(
+                        "sort-projects",
+                        "Sort by",
+                        None,
+                        vec!["Custom Sort Order", "Alphabetically"],
+                        (s.projects_sort_by == ProjectsSortBy::Alphabetically) as usize,
+                        |s, ix| s.projects_sort_by = if ix == 0 { ProjectsSortBy::Custom } else { ProjectsSortBy::Alphabetically },
+                        cx,
+                    ),
+                    combo_row(
+                        "order-projects",
+                        "Ordered",
+                        None,
+                        vec!["Ascending", "Descending"],
+                        (s.projects_ordered == SortDirection::Descending) as usize,
+                        |s, ix| s.projects_ordered = if ix == 0 { SortDirection::Ascending } else { SortDirection::Descending },
+                        cx,
+                    ),
+                ],
+                cx,
+            )
+            .into_any_element(),
+            group(
+                Some("DE Integration"),
+                vec![
+                    switch_row("run-on-startup", "Run on Startup", Some("Launch Metis automatically when you start your computer"), |s| s.run_on_startup, |s, v| s.run_on_startup = v, cx),
+                    switch_row("run-in-background", "Run in Background", Some("Keep Metis running in the system tray when closing the window"), |s| s.run_in_background, |s, v| s.run_in_background = v, cx),
+                ],
+                cx,
+            )
+            .into_any_element(),
+            group(
+                Some("Date and Time"),
+                vec![
+                    combo_row(
+                        "clock-format",
+                        "Clock Format",
+                        None,
+                        vec!["24h", "12h"],
+                        (s.clock_format == ClockFormat::H12) as usize,
+                        |s, ix| s.clock_format = if ix == 0 { ClockFormat::H24 } else { ClockFormat::H12 },
+                        cx,
+                    ),
+                    combo_row(
+                        "start-week",
+                        "Start of the Week",
+                        None,
+                        vec!["Sunday", "Monday"],
+                        (s.start_week == StartOfWeek::Monday) as usize,
+                        |s, ix| s.start_week = if ix == 0 { StartOfWeek::Sunday } else { StartOfWeek::Monday },
+                        cx,
+                    ),
+                    switch_row("smart-dates", "Smart Date Recognition", Some("Detect dates, priorities, #projects and @labels while typing in Quick Add"), |s| s.smart_date_recognition, |s, v| s.smart_date_recognition = v, cx),
+                ],
+                cx,
+            )
+            .into_any_element(),
+        ]
+    }
+
+    fn prefs_tasks(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let s = cx.global::<Settings>().clone();
+        vec![
+            group(
+                Some("General"),
+                vec![
+                    combo_row(
+                        "complete-task",
+                        "Task Completion",
+                        Some("Choose how tasks behave when marked as complete"),
+                        vec!["Complete Instantly", "Complete with Undo"],
+                        (s.complete_task == CompleteTask::WithUndo) as usize,
+                        |s, ix| s.complete_task = if ix == 0 { CompleteTask::Instantly } else { CompleteTask::WithUndo },
+                        cx,
+                    ),
+                    combo_row(
+                        "default-priority",
+                        "Default Priority",
+                        None,
+                        vec!["Priority 1", "Priority 2", "Priority 3", "None"],
+                        (s.default_priority.clamp(1, 4) - 1) as usize,
+                        |s, ix| s.default_priority = ix as u8 + 1,
+                        cx,
+                    ),
+                    switch_row("cross-out", "Cross Out Completed Tasks", None, |s| s.underline_completed_tasks, |s, v| s.underline_completed_tasks = v, cx),
+                    combo_row(
+                        "new-task-position",
+                        "New Task Position",
+                        None,
+                        vec!["Start", "End"],
+                        (s.new_tasks_position == NewTaskPosition::End) as usize,
+                        |s, ix| s.new_tasks_position = if ix == 0 { NewTaskPosition::Start } else { NewTaskPosition::End },
+                        cx,
+                    ),
+                    switch_row("show-completed-subtasks", "Always Show Completed Sub-Tasks", Some("Keep all completed subtasks visible without collapsing them"), |s| s.always_show_completed_subtasks, |s, v| s.always_show_completed_subtasks = v, cx),
+                    switch_row("complete-tone", "Task Complete Tone", Some("Play a sound when tasks are completed"), |s| s.task_complete_tone, |s, v| s.task_complete_tone = v, cx),
+                    switch_row("open-sidebar", "Open Tasks in Sidebar View", Some("Always display task details in the sidebar instead of expanding in list view."), |s| s.open_task_sidebar, |s, v| s.open_task_sidebar = v, cx),
+                    switch_row("focus-mode", "Single Task Focus Mode", Some("Allow only one task to be expanded at a time in list view"), |s| s.attention_at_one, |s, v| s.attention_at_one = v, cx),
+                    switch_row("markdown", "Enable Markdown Formatting", Some("Toggle Markdown support for tasks on or off"), |s| s.enable_markdown_formatting, |s, v| s.enable_markdown_formatting = v, cx),
+                    switch_row("details-sidebar", "Always Show Details Sidebar", Some("Keep the details sidebar always visible for faster task navigation, without repeatedly opening and closing it"), |s| s.always_show_details_sidebar, |s, v| s.always_show_details_sidebar = v, cx),
+                    switch_row("spell-check", "Enable Spell Checking", Some("Check spelling in task descriptions and notes"), |s| s.spell_checking_enabled, |s, v| s.spell_checking_enabled = v, cx),
+                ],
+                cx,
+            )
+            .into_any_element(),
+            group(
+                Some("Reminders"),
+                vec![
+                    switch_row("auto-reminders", "Enabled", None, |s| s.automatic_reminders_enabled, |s, v| s.automatic_reminders_enabled = v, cx),
+                    combo_row(
+                        "auto-reminders-when",
+                        "Automatic reminders",
+                        Some("When to remind you about tasks that have a due time"),
+                        AUTO_REMINDER_CHOICES.iter().map(|(l, _)| *l).collect(),
+                        s.automatic_reminders.min(AUTO_REMINDER_CHOICES.len() - 1),
+                        |s, ix| s.automatic_reminders = ix,
+                        cx,
+                    ),
+                ],
+                cx,
+            )
+            .into_any_element(),
+        ]
+    }
+
+    fn prefs_sidebar(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let s = cx.global::<Settings>().clone();
+        let t = theme(cx).clone();
+        let width = stepper(
+            "sidebar-width",
+            format!("{}", s.pane_position as i32),
+            |this, window, cx| {
+                this.update_settings(window, cx, |s| {
+                    s.pane_position = (s.pane_position - 10.).max(200.)
+                })
+            },
+            |this, window, cx| {
+                this.update_settings(window, cx, |s| {
+                    s.pane_position = (s.pane_position + 10.).min(480.)
+                })
+            },
+            cx,
+        );
+        // Visible views first (in order), then hidden ones.
+        let mut order: Vec<String> = s.views_order_visible.clone();
+        order.extend(
+            ALL_VIEWS
+                .iter()
+                .filter(|v| !s.is_view_visible(v))
+                .map(|v| v.to_string()),
+        );
+        let views: Vec<AnyElement> = order
+            .into_iter()
+            .map(|view| {
+                let visible = s.is_view_visible(&view);
+                let v_toggle = view.clone();
+                let v_up = view.clone();
+                let v_down = view.clone();
+                div()
+                    .id(SharedString::from(format!("view-row-{view}")))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .h(px(44.))
+                    .px(px(12.))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("view-check-{view}")))
+                            .cursor_pointer()
+                            .child(ui::checkbox(visible, cx))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let v = v_toggle.clone();
+                                this.update_settings(window, cx, move |s| s.toggle_view(&v))
+                            })),
+                    )
+                    .child(icon(view_icon(&view), px(16.), filter_color(&view)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_sm()
+                            .when(!visible, |d| d.text_color(t.text_muted))
+                            .child(view_title(&view)),
+                    )
+                    .when(visible, |d| {
+                        d.child(
+                            ui::icon_button(
+                                SharedString::from(format!("view-up-{view}")),
+                                "chevron-up",
+                                cx,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    let v = v_up.clone();
+                                    this.update_settings(window, cx, move |s| s.move_view(&v, -1))
+                                },
+                            )),
+                        )
+                        .child(
+                            ui::icon_button(
+                                SharedString::from(format!("view-down-{view}")),
+                                "chevron-down",
+                                cx,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    let v = v_down.clone();
+                                    this.update_settings(window, cx, move |s| s.move_view(&v, 1))
+                                },
+                            )),
+                        )
+                    })
+                    .into_any_element()
+            })
+            .collect();
+        vec![
+            group(
+                None,
+                vec![
+                    switch_row(
+                        "show-count",
+                        "Show Task Count",
+                        None,
+                        |s| s.show_tasks_count,
+                        |s, v| s.show_tasks_count = v,
+                        cx,
+                    ),
+                    pref_row("sidebar-width-row", "Sidebar Width", None, width, cx)
+                        .into_any_element(),
+                    switch_row(
+                        "filters-list",
+                        "List View for Filters",
+                        Some("Show filters in a simple list instead of a grid"),
+                        |s| s.filters_list_view,
+                        |s, v| s.filters_list_view = v,
+                        cx,
+                    ),
+                    switch_row(
+                        "status-bar",
+                        "Show Status Bar",
+                        Some("Zed-style info bar at the bottom of the window"),
+                        |s| s.show_status_bar,
+                        |s, v| s.show_status_bar = v,
+                        cx,
+                    ),
+                ],
+                cx,
+            )
+            .into_any_element(),
+            group(Some("Views"), views, cx).into_any_element(),
+            div()
+                .px(px(4.))
+                .text_xs()
+                .text_color(t.text_muted)
+                .child("Tick the views to show in the sidebar and use the arrows to sort them.")
+                .into_any_element(),
+        ]
+    }
+
+    fn prefs_appearance(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let s = cx.global::<Settings>().clone();
+        let t = theme(cx).clone();
+        let themes: Vec<AnyElement> = Appearance::ALL
+            .iter()
+            .map(|a| {
+                let a = *a;
+                let selected = s.appearance == a;
+                let preview = crate::theme::Theme::new(a, accent_hex(&s.accent));
+                div()
+                    .id(SharedString::from(format!("theme-{:?}", a)))
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .min_h(px(52.))
+                    .px(px(12.))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .size(px(32.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(preview.border)
+                            .bg(preview.background)
+                            .flex()
+                            .items_end()
+                            .p(px(4.))
+                            .child(div().h(px(6.)).w_full().rounded(px(3.)).bg(preview.accent)),
+                    )
+                    .child(ui::row_text(a.label(), Some(a.description().into()), cx))
+                    .child(ui::radio(selected, cx))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.update_settings(window, cx, |s| s.appearance = a)
+                    }))
+                    .into_any_element()
+            })
+            .collect();
+        let swatches =
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(10.))
+                .p(px(12.))
+                .children(ACCENTS.iter().map(|(name, hex)| {
+                    let name_owned = name.to_string();
+                    let selected = s.accent == *name;
+                    let color = crate::theme::Theme::new(Appearance::Light, *hex).accent;
+                    div()
+                        .id(SharedString::from(format!("accent-{name}")))
+                        .size(px(30.))
+                        .rounded_full()
+                        .bg(color)
+                        .cursor_pointer()
+                        .border_2()
+                        .border_color(if selected { t.text } else { color })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(selected, |d| d.child(icon("check", px(14.), gpui::white())))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let n = name_owned.clone();
+                            this.update_settings(window, cx, move |s| s.accent = n)
+                        }))
+                }));
+        let font = stepper(
+            "font-scale",
+            format!("{}%", (s.font_scale * 100.).round() as i32),
+            |this, window, cx| {
+                this.update_settings(window, cx, |s| {
+                    s.font_scale = (((s.font_scale - 0.05) * 100.).round() / 100.).max(0.8)
+                })
+            },
+            |this, window, cx| {
+                this.update_settings(window, cx, |s| {
+                    s.font_scale = (((s.font_scale + 0.05) * 100.).round() / 100.).min(1.6)
+                })
+            },
+            cx,
+        );
+        vec![
+            group(
+                None,
+                vec![switch_row(
+                    "system-appearance",
+                    "Use System Settings",
+                    Some("Follow the light/dark preference of your desktop"),
+                    |s| s.system_appearance,
+                    |s, v| s.system_appearance = v,
+                    cx,
+                )],
+                cx,
+            )
+            .into_any_element(),
+            group(Some("Select theme"), themes, cx).into_any_element(),
+            group(
+                Some("Accent Color"),
+                vec![
+                    swatches.into_any_element(),
+                    switch_row(
+                        "system-accent",
+                        "Use System Accent Color",
+                        Some("Not detected on this desktop yet; the colour above is used"),
+                        |s| s.use_system_accent,
+                        |s, v| s.use_system_accent = v,
+                        cx,
+                    ),
+                ],
+                cx,
+            )
+            .into_any_element(),
+            group(
+                Some("Font Size"),
+                vec![pref_row("font-scale-row", "Text Scale", None, font, cx).into_any_element()],
+                cx,
+            )
+            .into_any_element(),
+        ]
+    }
+
+    fn prefs_calendar(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        vec![
+            group(
+                None,
+                vec![switch_row(
+                    "calendar",
+                    "Show Calendar Events",
+                    Some("Display events from your calendars in Metis"),
+                    |s| s.calendar_enabled,
+                    |s, v| s.calendar_enabled = v,
+                    cx,
+                )],
+                cx,
+            )
+            .into_any_element(),
+            group(
+                Some("Calendars"),
+                vec![
+                    pref_row(
+                        "no-cal",
+                        "No calendar sources found",
+                        Some("Calendar integration is not available in this build"),
+                        div(),
+                        cx,
+                    )
+                    .opacity(0.6)
+                    .into_any_element(),
+                ],
+                cx,
+            )
+            .into_any_element(),
+        ]
+    }
+
+    fn prefs_quick_add(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let t = theme(cx).clone();
+        vec![
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .p(px(12.))
+                .rounded(px(10.))
+                .bg(t.elevated)
+                .border_1()
+                .border_color(t.border_variant)
+                .child(
+                    div().text_sm().child(
+                        "Press A anywhere in Metis, or click the + button, to open Quick Add.",
+                    ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(ui::kbd("A", cx))
+                        .child(div().text_xs().text_color(t.text_muted).child("Quick Add")),
+                )
+                .into_any_element(),
+            group(
+                Some("Settings"),
+                vec![
+                    switch_row(
+                        "qa-last-project",
+                        "Save Last Selected Project",
+                        Some("If unchecked, the default project selected is Inbox"),
+                        |s| s.quick_add_save_last_project,
+                        |s, v| s.quick_add_save_last_project = v,
+                        cx,
+                    ),
+                    switch_row(
+                        "qa-keep-adding",
+                        "Keep Adding",
+                        Some("Keep Quick Add open after creating a task"),
+                        |s| s.quick_add_create_more,
+                        |s, v| s.quick_add_create_more = v,
+                        cx,
+                    ),
+                    switch_row(
+                        "qa-keep-props",
+                        "Keep Task Properties",
+                        Some("When 'Keep adding' is enabled, preserve priority and labels"),
+                        |s| s.quick_add_keep_properties,
+                        |s, v| s.quick_add_keep_properties = v,
+                        cx,
+                    ),
+                ],
+                cx,
+            )
+            .into_any_element(),
+        ]
+    }
+
+    fn prefs_backups(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let s = cx.global::<Settings>().clone();
+        let t = theme(cx).clone();
+        let keep = stepper(
+            "backup-count",
+            if s.backup_max_count == 0 {
+                "All".to_string()
+            } else {
+                s.backup_max_count.to_string()
+            },
+            |this, window, cx| {
+                this.update_settings(window, cx, |s| {
+                    s.backup_max_count = s.backup_max_count.saturating_sub(1)
+                })
+            },
+            |this, window, cx| {
+                this.update_settings(window, cx, |s| {
+                    s.backup_max_count = (s.backup_max_count + 1).min(365)
+                })
+            },
+            cx,
+        );
+        let location = Workspace::backup_dir(cx).display().to_string();
+        let backups: Vec<AnyElement> = if self.backups.is_empty() {
+            vec![
+                pref_row("no-backups", "No backups yet", None, div(), cx)
+                    .opacity(0.6)
+                    .into_any_element(),
+            ]
+        } else {
+            self.backups
+                .iter()
+                .take(8)
+                .enumerate()
+                .map(|(ix, name)| {
+                    pref_row(
+                        ("backup", ix),
+                        name.clone(),
+                        None,
+                        icon("file-text", px(14.), t.text_muted),
+                        cx,
+                    )
+                    .into_any_element()
+                })
+                .collect()
+        };
+        vec![
+            group(
+                None,
+                vec![
+                    switch_row(
+                        "backup-auto",
+                        "Automatic Daily Backup",
+                        Some("Creates a backup the first time Metis starts each day"),
+                        |s| s.backup_automatic,
+                        |s, v| s.backup_automatic = v,
+                        cx,
+                    ),
+                    pref_row(
+                        "backup-keep",
+                        "Backups to Keep",
+                        Some("Older backups are removed automatically. Zero keeps them all"),
+                        keep,
+                        cx,
+                    )
+                    .into_any_element(),
+                    pref_row(
+                        "backup-location",
+                        "Backup Location",
+                        Some(location.as_str()),
+                        div(),
+                        cx,
+                    )
+                    .into_any_element(),
+                ],
+                cx,
+            )
+            .into_any_element(),
+            div()
+                .id("create-backup")
+                .flex()
+                .justify_center()
+                .items_center()
+                .gap(px(8.))
+                .h(px(36.))
+                .rounded(px(8.))
+                .bg(t.accent)
+                .text_color(t.on_accent)
+                .text_sm()
+                .font_weight(FontWeight::BOLD)
+                .cursor_pointer()
+                .hover(|s| s.opacity(0.9))
+                .child(icon("hard-drive-download", px(16.), t.on_accent))
+                .child("Create Backup Now")
+                .on_click(cx.listener(|this, _, _, cx| this.create_backup(cx)))
+                .into_any_element(),
+            group(Some("Recent Backups"), backups, cx).into_any_element(),
+            div()
+                .px(px(4.))
+                .text_xs()
+                .text_color(t.text_muted)
+                .child(format!("Database: {}", Store::db_path().display()))
+                .into_any_element(),
+        ]
+    }
+
+    // ----- other modals -----------------------------------------------------
+
+    pub fn render_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let modal = self.modal.clone()?;
+        let t = theme(cx).clone();
+        let (content, top) = match modal {
+            Modal::Preferences(page) => (self.render_preferences(page, window, cx), false),
+            Modal::QuickAdd {
+                project,
+                section,
+                parent,
+            } => (self.render_quick_add(project, section, parent, cx), true),
+            Modal::QuickFind => (self.render_quick_find(cx), true),
+            Modal::NewProject { color } => (
+                self.render_name_dialog("New Project", "Create", Some(color), cx),
+                true,
+            ),
+            Modal::NewSection { project } => {
+                let name = self
+                    .store
+                    .project(project)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_default();
+                let _ = name;
+                (
+                    self.render_name_dialog("New Section", "Add Section", None, cx),
+                    true,
+                )
+            }
+            Modal::Shortcuts => (self.render_shortcuts(cx), false),
+            Modal::About => (self.render_about(cx), false),
+        };
+        Some(
+            div()
+                .id("modal-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(t.overlay)
+                .flex()
+                .justify_center()
+                .when(top, |d| d.items_start().pt(px(96.)))
+                .when(!top, |d| d.items_center())
+                .p(px(24.))
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        if this.menu.take().is_some() {
+                            cx.notify();
+                        } else {
+                            this.close_modal(window, cx);
+                        }
+                    }),
+                )
+                .child(content)
+                .into_any_element(),
+        )
+    }
+
+    fn dialog_frame(
+        &self,
+        id: &'static str,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let t = theme(cx).clone();
+        div()
+            .id(id)
+            .occlude()
+            .w(px(width))
+            .flex()
+            .flex_col()
+            .rounded(px(12.))
+            .bg(t.elevated)
+            .border_1()
+            .border_color(t.border)
+            .shadow_lg()
+            .overflow_hidden()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    // Clicking inside a dialog closes an open popover but not the dialog.
+                    if this.menu.take().is_some() {
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                }),
+            )
+    }
+
+    fn render_quick_add(
+        &mut self,
+        project: crate::store::Id,
+        section: Option<crate::store::Id>,
+        parent: Option<crate::store::Id>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = theme(cx).clone();
+        let s = cx.global::<Settings>().clone();
+        let text = self.quick_input.read(cx).text().to_string();
+        let parsed =
+            crate::quick_parse::parse(&text, crate::store::today(), s.smart_date_recognition);
+        let target = parsed
+            .project
+            .as_ref()
+            .and_then(|n| {
+                self.store
+                    .projects
+                    .iter()
+                    .find(|p| p.name.eq_ignore_ascii_case(n))
+            })
+            .or_else(|| self.store.project(project))
+            .cloned();
+        let section_name = section
+            .and_then(|id| self.store.sections.iter().find(|s| s.id == id))
+            .map(|s| s.name.clone());
+        let parent_name = parent
+            .and_then(|id| self.store.item(id))
+            .map(|i| i.content.clone());
+        let chip = |icon_name: &'static str, label: String, color: gpui::Hsla| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .h(px(24.))
+                .px(px(8.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(t.border_variant)
+                .text_xs()
+                .text_color(color)
+                .child(icon(icon_name, px(12.), color))
+                .child(label)
+        };
+        let prio = parsed.priority.unwrap_or(s.default_priority);
+        self.dialog_frame("quick-add", 560., cx)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .px(px(14.))
+                    .pt(px(14.))
+                    .pb(px(8.))
+                    .child(
+                        div()
+                            .size(px(18.))
+                            .rounded_full()
+                            .border_2()
+                            .border_color(t.priority_color(prio)),
+                    )
+                    .child(div().flex_1().text_base().child(self.quick_input.clone())),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.))
+                    .px(px(14.))
+                    .pb(px(12.))
+                    .pl(px(42.))
+                    .child(chip(
+                        "calendar-days",
+                        parsed
+                            .due
+                            .map(crate::content::friendly_date)
+                            .unwrap_or_else(|| "No date".into()),
+                        if parsed.due.is_some() {
+                            t.accent
+                        } else {
+                            t.text_muted
+                        },
+                    ))
+                    .child(chip(
+                        "flag",
+                        if prio == 4 {
+                            "No priority".into()
+                        } else {
+                            format!("Priority {prio}")
+                        },
+                        t.priority_color(prio),
+                    ))
+                    .children(parsed.labels.iter().map(|l| chip("tag", l.clone(), t.text)))
+                    .when(
+                        parsed.project.is_some()
+                            && target.as_ref().is_none_or(|p| {
+                                !p.name
+                                    .eq_ignore_ascii_case(parsed.project.as_deref().unwrap_or(""))
+                            }),
+                        |d| {
+                            d.child(chip(
+                                "folder",
+                                format!(
+                                    "#{} (unknown)",
+                                    parsed.project.clone().unwrap_or_default()
+                                ),
+                                t.danger,
+                            ))
+                        },
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(14.))
+                    .py(px(8.))
+                    .border_t_1()
+                    .border_color(t.border_variant)
+                    .bg(t.panel)
+                    .child(icon(
+                        if target.as_ref().is_some_and(|p| p.is_inbox) {
+                            "inbox"
+                        } else {
+                            "folder"
+                        },
+                        px(14.),
+                        target
+                            .as_ref()
+                            .map(|p| item_color(&p.color))
+                            .unwrap_or(t.text_muted),
+                    ))
+                    .child(
+                        div().flex_1().text_xs().text_color(t.text_muted).child(
+                            [
+                                target.map(|p| p.name).unwrap_or_default(),
+                                section_name.unwrap_or_default(),
+                                parent_name.map(|p| format!("↳ {p}")).unwrap_or_default(),
+                            ]
+                            .into_iter()
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" / "),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(t.text_muted)
+                            .child("Enter to add · Esc to close"),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_quick_find(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let t = theme(cx).clone();
+        let results = self.search_results(cx);
+        self.dialog_frame("quick-find", 560., cx)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .px(px(14.))
+                    .h(px(46.))
+                    .border_b_1()
+                    .border_color(t.border_variant)
+                    .child(icon("search", px(16.), t.text_muted))
+                    .child(div().flex_1().child(self.find_input.clone())),
+            )
+            .child(
+                div()
+                    .id("find-results")
+                    .max_h(px(380.))
+                    .overflow_y_scroll()
+                    .p(px(6.))
+                    .when(results.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .p(px(16.))
+                                .text_sm()
+                                .text_color(t.text_muted)
+                                .child("No results"),
+                        )
+                    })
+                    .children(results.into_iter().enumerate().map(|(ix, r)| {
+                        let target = r.target.clone();
+                        div()
+                            .id(("find", ix))
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .h(px(34.))
+                            .px(px(10.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .when(ix == 0, |d| d.bg(t.element_selected))
+                            .hover(|s| s.bg(t.element_hover))
+                            .child(icon(r.icon, px(14.), r.color))
+                            .child(div().flex_1().truncate().text_sm().child(r.title))
+                            .child(div().text_xs().text_color(t.text_muted).child(r.kind))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_search_target(target.clone(), window, cx)
+                            }))
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn render_name_dialog(
+        &mut self,
+        title: &'static str,
+        action: &'static str,
+        color: Option<&'static str>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = theme(cx).clone();
+        let can_submit = !self.name_input.read(cx).text().trim().is_empty();
+        self.dialog_frame("name-dialog", 420., cx)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .h(px(46.))
+                    .text_sm()
+                    .font_weight(FontWeight::BOLD)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .mx(px(16.))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(t.accent)
+                    .bg(t.background)
+                    .child(self.name_input.clone()),
+            )
+            .when_some(color, |d, current| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(8.))
+                        .px(px(16.))
+                        .pt(px(12.))
+                        .children(crate::theme::ITEM_COLORS.iter().map(|(name, _)| {
+                            let name: &'static str = name;
+                            let c = item_color(name);
+                            div()
+                                .id(name)
+                                .size(px(22.))
+                                .rounded_full()
+                                .bg(c)
+                                .cursor_pointer()
+                                .border_2()
+                                .border_color(if name == current { t.text } else { c })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.modal = Some(Modal::NewProject { color: name });
+                                    cx.notify();
+                                }))
+                        })),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.))
+                    .p(px(16.))
+                    .child(
+                        div()
+                            .id("name-cancel")
+                            .px(px(14.))
+                            .py(px(6.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .bg(t.element_hover)
+                            .hover(|s| s.bg(t.element_active))
+                            .child("Cancel")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.close_modal(window, cx)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("name-ok")
+                            .px(px(14.))
+                            .py(px(6.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .bg(t.accent)
+                            .text_color(t.on_accent)
+                            .when(!can_submit, |d| d.opacity(0.5))
+                            .child(action)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.submit_name(window, cx)),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    pub fn submit_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.name_input.read(cx).text().trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        match self.modal.clone() {
+            Some(Modal::NewProject { color }) => match self.store.add_project(&name, "", color) {
+                Ok(id) => {
+                    self.close_modal(window, cx);
+                    self.navigate(crate::workspace::View::Project(id), window, cx);
+                }
+                Err(err) => self.show_error(err, cx),
+            },
+            Some(Modal::NewSection { project }) => match self.store.add_section(project, &name) {
+                Ok(_) => {
+                    self.close_modal(window, cx);
+                    if self.view != crate::workspace::View::Project(project) {
+                        self.navigate(crate::workspace::View::Project(project), window, cx);
+                    }
+                }
+                Err(err) => self.show_error(err, cx),
+            },
+            _ => {}
+        }
+    }
+
+    fn render_shortcuts(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let t = theme(cx).clone();
+        let sections: [(&str, &[(&str, &str)]); 3] = [
+            (
+                "Used Anywhere",
+                &[
+                    ("A", "Create a New Task"),
+                    ("P", "Create a New Project"),
+                    ("S", "Create a New Section in a Project"),
+                    ("Ctrl+F / Ctrl+K", "Open Quick Find"),
+                ],
+            ),
+            (
+                "Control Windows",
+                &[
+                    ("Ctrl+Q", "Quit"),
+                    ("Ctrl+,", "Open Preferences"),
+                    ("M", "Toggle Sidebar"),
+                    ("F1", "Open Keyboard Shortcuts"),
+                    ("Esc", "Close / collapse"),
+                ],
+            ),
+            (
+                "Navigation",
+                &[
+                    ("Ctrl+H", "Open Homepage"),
+                    ("Ctrl+I", "Open Inbox"),
+                    ("Ctrl+T", "Open Today"),
+                    ("Ctrl+U", "Open Scheduled"),
+                    ("Ctrl+L", "Open Labels"),
+                    ("Ctrl+P", "Open Pinboard"),
+                    ("Ctrl+1…9", "Open the Nth Project"),
+                    ("Ctrl+PgDn / PgUp", "Next / Previous Project"),
+                ],
+            ),
+        ];
+        self.dialog_frame("shortcuts", 520., cx)
+            .max_h(px(640.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .h(px(46.))
+                    .px(px(12.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .justify_center()
+                            .text_sm()
+                            .font_weight(FontWeight::BOLD)
+                            .child("Keyboard Shortcuts"),
+                    )
+                    .child(
+                        ui::icon_button("shortcuts-close", "x", cx).on_click(
+                            cx.listener(|this, _, window, cx| this.close_modal(window, cx)),
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .id("shortcuts-scroll")
+                    .overflow_y_scroll()
+                    .px(px(16.))
+                    .pb(px(16.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.))
+                    .children(sections.iter().map(|(title, rows)| {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(t.text_muted)
+                                    .child(title.to_string()),
+                            )
+                            .children(rows.iter().map(|(k, d)| {
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .h(px(30.))
+                                    .child(div().flex_1().text_sm().child(d.to_string()))
+                                    .child(ui::kbd(k, cx))
+                            }))
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn render_about(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let t = theme(cx).clone();
+        self.dialog_frame("about", 360., cx)
+            .items_center()
+            .gap(px(8.))
+            .p(px(24.))
+            .child(
+                div()
+                    .size(px(64.))
+                    .rounded(px(16.))
+                    .bg(t.accent)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon("circle-check-big", px(36.), t.on_accent)),
+            )
+            .child(div().text_lg().font_weight(FontWeight::BOLD).child("Metis"))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(t.text_muted)
+                    .child(format!("Version {}", env!("CARGO_PKG_VERSION"))),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(t.text_muted)
+                    .child("Your light private project management system"),
+            )
+            .child(
+                div()
+                    .pt(px(8.))
+                    .text_xs()
+                    .text_color(t.text_placeholder)
+                    .child("Layout after Planify · chrome after Zed · built with GPUI"),
+            )
+            .child(
+                div()
+                    .id("about-close")
+                    .mt(px(12.))
+                    .px(px(16.))
+                    .py(px(6.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .bg(t.element_hover)
+                    .child("Close")
+                    .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx))),
+            )
+            .into_any_element()
+    }
+}
+
+// ----- quick find -----------------------------------------------------------
+
+#[derive(Clone)]
+pub enum SearchTarget {
+    View(crate::workspace::View),
+    Item(crate::store::Id),
+}
+
+pub struct SearchResult {
+    pub title: String,
+    pub kind: &'static str,
+    pub icon: &'static str,
+    pub color: gpui::Hsla,
+    pub target: SearchTarget,
+}
+
+impl Workspace {
+    fn search_results(&self, cx: &mut Context<Self>) -> Vec<SearchResult> {
+        let t = theme(cx).clone();
+        let query = self.find_input.read(cx).text().to_lowercase();
+        let matches = |s: &str| query.is_empty() || s.to_lowercase().contains(&query);
+        let mut out = Vec::new();
+        for v in ALL_VIEWS {
+            if matches(view_title(v)) {
+                out.push(SearchResult {
+                    title: view_title(v).into(),
+                    kind: "View",
+                    icon: view_icon(v),
+                    color: filter_color(v),
+                    target: SearchTarget::View(crate::workspace::View::Filter(v.into())),
+                });
+            }
+        }
+        for p in self
+            .store
+            .projects
+            .iter()
+            .filter(|p| !p.is_inbox && matches(&p.name))
+        {
+            out.push(SearchResult {
+                title: p.name.clone(),
+                kind: "Project",
+                icon: "folder",
+                color: item_color(&p.color),
+                target: SearchTarget::View(crate::workspace::View::Project(p.id)),
+            });
+        }
+        for l in self.store.labels.iter().filter(|l| matches(&l.name)) {
+            out.push(SearchResult {
+                title: format!("@{}", l.name),
+                kind: "Label",
+                icon: "tag",
+                color: item_color(&l.color),
+                target: SearchTarget::View(crate::workspace::View::Label(l.id)),
+            });
+        }
+        if !query.is_empty() {
+            for i in self
+                .store
+                .items
+                .iter()
+                .filter(|i| matches(&i.content) || matches(&i.description))
+            {
+                out.push(SearchResult {
+                    title: i.content.clone(),
+                    kind: if i.checked { "Completed" } else { "Task" },
+                    icon: if i.checked { "circle-check" } else { "circle" },
+                    color: t.priority_color(i.priority),
+                    target: SearchTarget::Item(i.id),
+                });
+            }
+        }
+        out.truncate(50);
+        out
+    }
+
+    pub fn open_first_search_result(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(r) = self.search_results(cx).into_iter().next() {
+            self.open_search_target(r.target, window, cx);
+        }
+    }
+
+    fn open_search_target(
+        &mut self,
+        target: SearchTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_modal(window, cx);
+        match target {
+            SearchTarget::View(view) => self.navigate(view, window, cx),
+            SearchTarget::Item(id) => {
+                let Some(item) = self.store.item(id).cloned() else {
+                    return;
+                };
+                let view = if item.project_id == self.store.inbox_id() {
+                    crate::workspace::View::Filter("inbox".into())
+                } else {
+                    crate::workspace::View::Project(item.project_id)
+                };
+                self.navigate(view, window, cx);
+                if !item.checked {
+                    self.toggle_expanded(id, window, cx);
+                } else {
+                    self.show_completed = true;
+                }
+            }
+        }
+    }
+}
