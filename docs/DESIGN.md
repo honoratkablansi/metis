@@ -1,32 +1,26 @@
 # Metis: Design Document
 
 > Your light private project management system.
-> **UI shell modelled on [Zed](https://github.com/zed-industries/zed). Feature baseline modelled on [Planify](https://github.com/alainm23/planify).**
+> **Layout, features and preferences modelled on [Planify](https://github.com/alainm23/planify). Window chrome (side panel, header, status bar) modelled on [Zed](https://github.com/zed-industries/zed).**
 > Stack: Rust + GPUI. Local-first and private. No network sync in v1.
 
-Status: draft v0.1 (2026-11-18)
-
-> **Update (same day):** the first implementation follows **Planify's layout**
-> (sidebar with filter cards and "On This Computer", content header with the
-> window controls, floating `+`, inline task cards, optional details sidebar)
-> and **Planify's full Preferences dialog**, drawn with Zed's chrome and a Zed
-> status bar. It uses **one SQLite store plus a single `Workspace` view**
-> instead of the multi-crate dock/panel architecture sketched below. Zed-style
-> docks, the command palette and tabs/splits are still future work. See
-> `README.md` for what works today.
+Status: v0.2 (2026-11-18). This version describes the first implementation on
+branch `feat/gpui-planify-layout`. Items marked ✅ are built and were checked
+by hand in a headless session. ⏳ marks planned work.
 
 ---
 
 ## 1. Goals and non-goals
 
 **Goals**
-- A fast, keyboard-first desktop task manager whose window chrome (title bar, side panel, status bar, command palette) looks and behaves like Zed.
+- A fast, keyboard-first desktop task manager that **looks and is arranged like Planify**, drawn with Zed's flat, dense chrome.
 - Feature parity with Planify's core, which is the minimum a task manager must do (§4).
-- Local-first and private: one SQLite file on disk, no account, no telemetry.
-- Light: starts in under 200 ms and stays idle at near-zero CPU.
+- **The same Preferences dialog as Planify**: the same pages, options, wording and defaults (§5).
+- Local-first and private: one SQLite file on disk, no account, no telemetry, no network calls.
+- Light: starts quickly and stays idle at near-zero CPU.
 
 **Non-goals (v1)**
-- Cloud sync (Todoist / CalDAV / Nextcloud). The data model keeps `source_id` / `sync_id` fields so sync can be added later.
+- Cloud sync (Todoist / Nextcloud / CalDAV). The Accounts page exists only as a placeholder.
 - Collaboration and sharing.
 - Midnight / blockchain integration (deliberately deferred).
 - Mobile.
@@ -37,246 +31,255 @@ Status: draft v0.1 (2026-11-18)
 
 | Concern | Choice | Notes |
 |---|---|---|
-| UI framework | `gpui = "0.2.2"` (crates.io, published from the Zed repo) | Official upstream. Pin the exact version. |
-| Components | **Our own `metis_ui` crate**, ported in spirit from Zed's `crates/ui` (Button, IconButton, Label, Icon, ListItem, ContextMenu, Tooltip, Divider, Indicator) | `gpui-component 0.10` depends on a fork (`gpui-pre =0.3.12`), not `gpui`. Mixing them would split the ecosystem, so we avoid it unless we find we need its heavy widgets (date picker, rich text). Re-evaluate at M2. |
-| Storage | SQLite via `rusqlite` (bundled), migrations in code | Same shape as Planify's `Database.vala`. |
-| Async | GPUI's executor (`cx.background_spawn`) | DB writes run off the UI thread. |
-| Dates | `jiff` or `chrono` + a hand-written natural-language parser for quick-add | |
-| Notifications | `notify-rust` (Linux/macOS/Windows) | Used for reminders. |
-| Settings, keymap, themes | JSON files in `~/.config/metis/`, Zed-compatible format where practical | `settings.json`, `keymap.json`, `themes/*.json` |
+| UI framework | `gpui = "=0.2.2"` (crates.io) | Official upstream, version pinned. `gpui-component` was rejected because it depends on a fork (`gpui-pre`). |
+| Components | Home-grown helpers in `src/ui.rs` (icon button, switch, radio, checkbox, preference row/group, stepper, popover menu) | Modelled on Zed's `ui` crate. |
+| Text input | `src/text_input.rs`, adapted from GPUI's `examples/input.rs` (Apache-2.0) | Single-line. Emits `Submit` / `Cancel` / `Changed`. |
+| Storage | SQLite via `rusqlite` (bundled) | The whole dataset is cached in memory and every write goes straight to SQLite. |
+| Dates | `chrono` + a hand-written natural-language parser (`src/quick_parse.rs`) | |
+| Settings | `serde` JSON at `$XDG_CONFIG_HOME/metis/settings.json` | Mirrors Planify's GSettings schema. Missing keys fall back to Planify's defaults. |
+| Icons | Lucide (ISC), embedded with `rust-embed` | `assets/icons/` |
+| UI font | IBM Plex Sans (OFL), bundled | Zed's UI typeface. GPUI doesn't render bold for variable system fonts such as Adwaita Sans. |
+| Dev env | `shell.nix` (pkg-config, Vulkan, Wayland/X11, fontconfig, rustfmt, clippy) | |
 
-**Workspace layout**
+**Build note.** `gpui 0.2.2` → `zed-async-tar` → `xattr 0.2.3` uses
+`libc::ENOATTR`, which recent `libc` no longer exports on Linux.
+`vendor/xattr` is a copy of that crate, patched to use `ENODATA` on
+Linux/Android and wired in through `[patch.crates-io]`.
+
+**Source layout (single crate)**
 
 ```
-metis/
-  Cargo.toml              # workspace
-  crates/
-    metis/                # binary: app init, menus, actions, window
-    workspace/            # Workspace, Dock, Panel trait, StatusBar, TitleBar, ModalLayer
-    metis_ui/             # component library (Zed-ui-style)
-    theme/                # theme registry, colours, one dark + one light theme
-    store/                # domain model + SQLite repository + change events
-    views/                # Inbox/Today/Scheduled/Project/Label/Filter views
-    command_palette/      # palette + quick find
-    quick_add/            # quick-add modal + NL date parser
+src/
+  main.rs          app init, assets + fonts, key bindings, window (client-side decorations)
+  workspace.rs     Workspace view: state, actions/keymap, navigation, editing, menus, toasts,
+                   backups, window frame + resize edges, window controls
+  sidebar.rs       Planify sidebar: header, filter cards / list, "On This Computer"
+  content.rs       content header, all views, task row, inline task card, details panel, Quick Add submit
+  preferences.rs   Preferences dialog (all pages) + Quick Add, Quick Find, New Project/Section,
+                   Keyboard Shortcuts, About modals
+  status_bar.rs    Zed-style status bar
+  store.rs         domain model + SQLite + seed data + JSON backup (+ unit tests)
+  settings.rs      Settings (Planify schema), view ids/titles/icons
+  theme.rs         Light / Dark / Dark Blue palettes, accents, priority & filter colours
+  quick_parse.rs   natural-language parser (+ unit tests)
+  text_input.rs    single-line input
+  ui.rs            component helpers, popover menu model
 ```
 
 ---
 
-## 3. UI shell (the Zed part)
+## 3. UI (Planify layout, Zed chrome)
 
-Reference code in Zed: `crates/title_bar/src/title_bar.rs`, `crates/workspace/src/{workspace.rs, dock.rs, status_bar.rs, modal_layer.rs, pane.rs}`, `crates/command_palette`, `crates/ui/src/components`.
-
-### 3.1 Window anatomy
+### 3.1 Window anatomy ✅
 
 ```
-┌──────────────────────────────────────────────────────────────────────────┐
-│ ☰  Metis ▾ │ Work / Q4 Launch ▾                 ⌕ Search   ⚙  ●  ─ □ ✕  │ ← Title bar (client-side, 34px)
-├────────────┬─────────────────────────────────────────────┬───────────────┤
-│ ▸ Inbox  12│  Today                       ≡ List ▾  ⋯     │ Task detail    │
-│ ▸ Today   4│ ─────────────────────────────────────────── │ (right dock,   │
-│ ▸ Scheduled│  ○ Write design doc        P1  #work  Today │  optional)     │
-│ ▸ Pinned   │  ○ Review PR               P2         Today │               │
-│ ▸ Labels   │    └ ○ check tests                          │  Title         │
-│ ▸ Completed│  ── Overdue ─────────────────────────────── │  Description   │
-│            │  ○ Pay invoice             P1        Nov 15 │  Due · Repeat  │
-│ PROJECTS  +│                                             │  Priority      │
-│ ▾ ● Work   │  + Add task                                 │  Labels        │
-│     Q4 …   │                                             │  Reminders     │
-│ ▸ ● Home   │                                             │  Subtasks      │
-│            │                                             │               │
-│ FILTERS   +│                                             │               │
-├────────────┴─────────────────────────────────────────────┴───────────────┤
-│ ◧  ✓ 4 due today  ⚠ 1 overdue            Saved · Local     ⌘K  ◨  ◫ │ ← Status bar (26px)
-└──────────────────────────────────────────────────────────────────────────┘
+┌ ⌕   Metis   ☰ ──────┬ ◧ ·········· (drag) ·········· ⇅ ⋮   ─ □ ✕ ┐
+│ ┌Inbox  1┐┌Today  3┐ │ 🚀 Meet Metis                               │ Task Details   ─ □ ✕
+│ └────────┘└────────┘ │ description                                 │ (optional;
+│ ┌Sched. 4┐┌Labels  ┐ │ ○ Tap this task  ▤                          │  window controls
+│ └────────┘└────────┘ │   📅 Tomorrow                                │  move here when
+│ On This Computer   + │ ○ Create a project ▤ 📌   ⊙ 0/1              │  it is open)
+│ ──────────────────── │     ○ Give it a colour and an emoji          │
+│ 🚀 Meet Metis     10 │ + Add tasks                                 │
+│                      │ ▾ Tune your setup  2                        │
+│                      │ ─────────────────────────────────────  (+) │
+├──────────────────────┴─────────────────────────────────────────────┤
+│ ◧ ★ 1 today ⏰ 1 overdue            ⤓ Local · metis.db  ☾ Dark  ⌨ F1 ⚙ │
+└────────────────────────────────────────────────────────────────────┘
 ```
 
-### 3.2 Title bar, after Zed's `TitleBar`
-- Client-side decorations on Linux (Wayland/X11) and Windows. On macOS the native traffic lights sit inset, as in Zed's `platform_titlebar`.
-- **Left:** application menu (☰ on Linux/Windows, like Zed's `application_menu.rs`; native menu bar on macOS), then a **workspace switcher** (the database/"space", similar to Zed's project name), then a **breadcrumb** of the active view (`Project / Section`) that opens a picker when clicked (like Zed's recent-projects popover).
-- **Right:** search trigger (opens Quick Find), sync/save indicator, settings, window controls.
-- Height 34px, uses `title_bar.background` from the theme, and is draggable everywhere that isn't a button.
+- **Client-side decorations** with a 1px border. You can resize from any edge. The empty header areas move the window (double-click maximises, right-click opens the window menu). The round minimise/maximise/close buttons follow Planify. If the compositor forces server-side decorations, these buttons are hidden.
 
-### 3.3 Docks and panels, after Zed's `Dock` and `Panel` trait
-- Three docks: **left**, **right**, **bottom**, each holding one or more `Panel`s. They can be resized by dragging, and the size is saved per panel.
-- We port Zed's `Panel` trait in a slimmed-down form: `persistent_name`, `position`, `size`, `icon`, `toggle_action`, `activation_priority`.
-- Panels in v1:
-  | Panel | Default dock | Toggle |
-  |---|---|---|
-  | **Navigator** (sidebar) | left | `ctrl-b` |
-  | **Task Detail** | right | `ctrl-alt-b` / `space` on a selected task |
-  | **Activity / History** (later) | bottom | `ctrl-j` |
-- The **centre** is a pane showing the active view. v1 has a single pane. Tabs and splits (Zed's `pane_group`) can come later, e.g. Today next to a project.
+### 3.2 Sidebar ✅ (Planify's `Layouts/Sidebar.vala`)
+- **Header:** Quick Find button · "Metis" title (also a drag area) · ☰ menu (Preferences `Ctrl+,`, Keyboard Shortcuts `F1`, About).
+- **Filters:** Planify's coloured **cards in a 2-column grid** (icon, title, count), or a **compact list** when "List View for Filters" is on. You choose which views show and in what order (Preferences → Sidebar).
+- **"On This Computer":** projects with an emoji or colour dot and an open-task count. Subprojects sit behind a chevron. `+` creates a project.
+- Width comes from `pane_position` (default 260px). Drag the divider (as in Zed's dock resize) or use Preferences → Sidebar.
 
-### 3.4 Navigator panel (the side panel)
-Planify's sidebar content, drawn in Zed's project-panel style: dense 24px rows, indent guides, chevron disclosure, hover and selected states from the theme, full keyboard navigation (`up/down`, `left/right` to collapse/expand, `enter` to open, `F2` to rename).
+### 3.3 Content area ✅
+- **Header:** sidebar toggle · drag area · sort/view menu (Show Completed Tasks) · ⋮ menu (Add Task, Add Section) · window controls.
+- **Title row:** emoji or tinted view icon + bold title. Projects also show their description.
+- **Floating `+` button** (Planify) opens Quick Add for the current project or view.
+- **Empty state:** large check icon, "Add Some Tasks", "Press 'a' to create a new task".
 
-Sections:
-1. **Views:** Inbox, Today, Scheduled, Pinned, Labels, Completed, each with a count badge. Users can reorder or hide them (Planify allows this).
-2. **Favourites:** projects marked favourite.
-3. **Projects:** a tree (projects with subprojects) showing a colour dot or emoji and a progress ring. Drag to reorder or nest. `+` opens a new project.
-4. **Filters:** saved filters (priority, label, date range, Repeating, Unlabelled, Anytime, Tomorrow), like the filter set in Planify's `core/Objects/Filters`.
-5. Archived projects sit behind a "Show archived" toggle.
+### 3.4 Task row and editors ✅
+- **Row:** a round checkbox ringed in the priority colour (P1 red, P2 orange, P3 blue, P4 muted). Next to the title: a note icon if there's a description and a pin icon if pinned. A meta line shows the due chip (red when overdue, green for today), subtask progress `n/m`, label chips, and the project name in cross-project views. Subtasks are indented.
+- **Inline card** (Planify's expanding editor): editable title and description, then a toolbar with a **Date** menu (Today / Tomorrow / This Weekend / Next Week / No Date), **Labels** (toggle checklist), **Priority** flag menu, **Move to** project, and ⋮ (Complete, Delete). Plus **Add Subtasks**. Edits are saved on Enter, on collapse (Esc) and when you navigate away.
+- **Details sidebar:** the right-hand panel used when "Open Tasks in Sidebar View" or "Always Show Details Sidebar" is on. It shows title, description, project, date, priority, labels, the date added (respecting the clock format) and the same toolbar.
+- **"Single Task Focus Mode"** limits the inline editor to one card at a time.
 
-### 3.5 Status bar, after Zed's `StatusBar` + `StatusItemView`
-- A left and a right item group. Each item implements a `StatusItemView` trait and can be hidden from its right-click menu (Zed's `HideStatusItem`).
-- **Left:** left-dock toggle button, a "N due today" summary, an overdue warning (clicking it opens Scheduled → Overdue), and a progress readout for the current view (`3/8 done`).
-- **Right:** save state (`Saved · Local`), active filter or sort chip, command palette hint (`⌘K`), right-dock and bottom-dock toggle buttons.
-- Height 26px, small text (`LabelSize::Small`), muted colours, and no borders except a top 1px divider.
+### 3.5 Status bar ✅ (Zed `StatusBar` style)
+26px tall, small muted text, 1px top border.
+- **Left:** sidebar toggle · "N today" (opens Today) · "N overdue" in red.
+- **Right:** "Local · metis.db" (opens Backups) · theme chip (cycles Light → Dark → Dark Blue) · `F1` shortcuts · settings gear.
+- It can be hidden (Preferences → Sidebar → Show Status Bar).
 
-### 3.6 Modal layer
-Like Zed's `ModalLayer`: one modal at a time, centred near the top, dismissed with `esc`.
-- **Command palette** (`ctrl-shift-p` / `cmd-shift-p`): fuzzy-searches every registered action and shows its key binding, like Zed's `command_palette`.
-- **Quick Find** (`ctrl-p` / `cmd-k`): fuzzy search across tasks, projects, labels and filters, like Planify's QuickFind and Zed's file finder.
-- **Quick Add** (`ctrl-n` / `q`): a one-line task entry with natural-language parsing (§4.3).
-- Pickers: date, project, label, priority.
+### 3.6 Modals and popovers ✅
+One modal at a time over a dimmed backdrop. Esc goes back one Preferences page, or closes the modal. Popover menus are anchored at the click point and snapped to the window.
+- **Quick Add:** live preview chips for the date, priority, labels and an unknown `#project`. The footer shows the target project / section / parent task.
+- **Quick Find:** searches views, projects, labels and task titles/descriptions. Enter opens the first result.
+- **New Project** (name + colour), **New Section**, **Keyboard Shortcuts**, **About**.
 
-### 3.7 Visual language
-- Zed defaults: an "One Dark"-style dark theme plus a light theme. Fonts: system UI font for the interface and an optional monospace font for counts and dates. Base text 14px; small text 12px.
-- Theme tokens follow Zed's theme schema names (`background`, `surface.background`, `elevated_surface.background`, `border`, `border.variant`, `text`, `text.muted`, `element.hover`, `element.selected`, `status_bar.background`, `title_bar.background`, `panel.background`, accents). Zed themes can then be adapted with little work.
-- Priorities use theme status colours (P1 error, P2 warning, P3 info, P4 muted), matching how Planify maps priorities to colours.
-- Keep it minimal: no shadows except on elevated surfaces (modals and popovers), 4px corner radius, and icons from a single set (Lucide, like Zed).
+### 3.7 Visual language ✅
+- Three styles, as in Planify: **Light**, **Dark** and **Dark Blue**. They're built on Zed's One Light / One Dark palettes: flat panels, 1px borders, muted secondary text, and shadows only on elevated surfaces.
+- Accent colours from GNOME's set (Blue, Teal, Green, Yellow, Orange, Red, Pink, Purple, Slate).
+- **Font size** scales the GPUI rem (80–160%).
+- "Use System Settings" follows the OS light/dark preference via `window.appearance()` and reacts to changes.
 
-### 3.8 Keyboard model
-Everything goes through GPUI **actions** with **key contexts** (`Workspace`, `Navigator`, `TaskList`, `TaskDetail`, `QuickAdd`), as in Zed. Default keymap:
+### 3.8 Keyboard ✅ (Planify's `shortcuts.ui`)
+Single-letter keys only fire outside text inputs (`Workspace && !TextInput`).
 
-| Action | Linux/Win | macOS |
-|---|---|---|
-| Command palette | `ctrl-shift-p` | `cmd-shift-p` |
-| Quick find | `ctrl-p` | `cmd-p` |
-| Quick add | `ctrl-n` | `cmd-n` |
-| Toggle left / right dock | `ctrl-b` / `ctrl-alt-b` | `cmd-b` / `cmd-alt-b` |
-| Go to Inbox / Today / Scheduled | `g i` / `g t` / `g s` | same |
-| Complete task | `ctrl-enter` / `x` | `cmd-enter` / `x` |
-| Edit task | `enter` | `enter` |
-| Set priority 1–4 | `1`–`4` in TaskList | same |
-| Set due date | `t` (opens date picker) | same |
-| Move task | `m` (opens project picker) | same |
-| Indent / outdent (subtask) | `tab` / `shift-tab` | same |
-| Delete | `delete` | `cmd-backspace` |
-| Undo / redo | `ctrl-z` / `ctrl-shift-z` | `cmd-z` / `cmd-shift-z` |
+| Key | Action |
+|---|---|
+| `A` | New task (Quick Add) |
+| `P` | New project |
+| `S` | New section in the current project |
+| `M` | Toggle sidebar |
+| `Ctrl+F` / `Ctrl+K` | Quick Find |
+| `Ctrl+,` | Preferences |
+| `F1` | Keyboard shortcuts |
+| `Ctrl+Q` | Quit |
+| `Ctrl+H` | Home view |
+| `Ctrl+I` / `Ctrl+T` / `Ctrl+U` / `Ctrl+L` / `Ctrl+P` | Inbox / Today / Scheduled / Labels / Pinboard |
+| `Ctrl+1…9` | Nth project |
+| `Ctrl+PgDn` / `Ctrl+PgUp` | Next / previous project |
+| `Esc` | Close menu → back/close modal → collapse card → close details |
+| In inputs | `Enter` save/submit, `Esc` cancel, `Ctrl+A/C/X/V`, `Home`/`End`, arrows, `Shift+arrows` |
 
-Users can override any binding in `~/.config/metis/keymap.json`.
+⏳ Planned: a Zed-style command palette, task-list keyboard navigation (move up/down, `1`–`4` for priority, `Tab` to indent), and a user `keymap.json`.
 
 ---
 
 ## 4. Functionality (the Planify part)
 
-Reference code in Planify: `core/Objects/*`, `core/Objects/Filters/*`, `core/Services/Database.vala`, `src/Views/*`, `src/Dialogs/QuickAdd.vala`.
-
-### 4.1 Domain model
+### 4.1 Domain model ✅ (`src/store.rs`)
 
 ```rust
-struct Project  { id, name, description, color, emoji, icon_style /*progress|emoji*/,
-                  parent_id: Option<Id>, child_order, is_inbox, is_favorite, is_archived,
-                  collapsed, view_style /*List|Board*/, sort_by, sort_order, show_completed,
-                  source_id, sync_id /* reserved for future sync */ }
-struct Section  { id, project_id, name, description, section_order, collapsed, is_archived, hidden }
-struct Item     { id, project_id, section_id: Option<Id>, parent_id: Option<Id>,
-                  content, description /*markdown*/, priority /*1..=4, 4 = none*/,
-                  due: Option<DueDate>, deadline: Option<Date>, pinned, checked,
-                  completed_at, added_at, updated_at, child_order, day_order, collapsed,
-                  labels: Vec<LabelId> }
-struct DueDate  { date: DateTime /*date-only or with time*/, recurrence: Option<Recurrence> }
-struct Recurrence { kind /*minutely|hourly|daily|weekly|monthly|yearly*/, interval,
-                    weekdays, count, end: Option<Date>, last_day_of_month, from_completion }
-struct Label    { id, name, color, item_order, is_favorite }
-struct Reminder { id, item_id, kind /*absolute|relative*/, due: DateTime, mm_offset, fired_at }
-struct Attachment { id, item_id, file_path, file_name, file_type, file_size }
-struct ObjectEvent { id, object_type, object_id, event_type, event_date, payload } // change history
+struct Project { id, name, description, color, emoji, parent_id: Option<Id>, child_order,
+                 is_inbox, is_favorite, is_archived, collapsed }
+struct Section { id, project_id, name, section_order, collapsed }
+struct Item    { id, project_id, section_id: Option<Id>, parent_id: Option<Id>, content,
+                 description, priority /*1..=4, 4 = none*/, due: Option<NaiveDate>, pinned,
+                 checked, completed_at, added_at, child_order, labels: Vec<Id> }
+struct Label   { id, name, color }
 ```
 
-- **Inbox** is a real project with `is_inbox = true`. It can't be deleted.
-- Deletion is soft (`is_deleted`) and recoverable with undo. A real purge happens when the trash is emptied.
-- Every change goes through the `Store`. The store writes to SQLite and broadcasts typed events (`ItemAdded`, `ItemUpdated`, `ItemMoved`, …). Views subscribe to these, much like Planify's Store signals, which map naturally onto GPUI's `EventEmitter` / `cx.subscribe`.
-- Every mutation also produces an `ObjectEvent` row. This drives undo/redo and the task history (Planify's `ItemChangeHistory`).
+- SQLite tables: `projects`, `sections`, `items`, `labels`, `item_labels`. Foreign keys use `ON DELETE CASCADE`, so deleting a task deletes its subtasks. WAL journal mode.
+- **Inbox** is a real project (`is_inbox = 1`).
+- First run seeds an Inbox task, a **"Meet Metis"** project with two sections, sample priorities, dates, labels, a pinned task and a subtask (the counterpart of Planify's "Meet Planify"), and the labels `work` / `home` / `errand`.
+- New tasks go to the start or end of the list (Preferences → New Task Position).
 
-### 4.2 Views
+⏳ Planned: due times and deadlines, recurrence, reminders, attachments, an `ObjectEvent` change log (full undo/redo and history), soft delete/trash, project archiving UI, favourites, drag-to-reorder.
 
-| View | Contents | Planify ref |
+### 4.2 Views ✅
+
+| View | Contents |
+|---|---|
+| **Inbox** | Inbox project: its tasks, then sections |
+| **Today** | **Overdue** group + due today |
+| **Scheduled** | Week strip (respects "Start of the Week", dot = tasks due) + upcoming tasks grouped by day |
+| **Labels** | Label list with counts → label view |
+| **Pinboard** | Pinned tasks |
+| **Completed** | Completed tasks, newest first |
+| **Tomorrow / Anytime / Unlabeled / All Tasks** | Filters as in Planify |
+| **Project** | Root tasks, "Add tasks", then collapsible sections |
+
+Tasks added from Today or Tomorrow get that date. Tasks added from a label view get that label.
+
+⏳ Planned: Board (kanban) view, per-view sorting, drag & drop, multi-select, a month calendar in Scheduled, Repeating and Priority filters.
+
+### 4.3 Task capabilities
+
+- ✅ Create, edit (title and description), complete with an optional **Undo** toast, delete
+- ✅ Subtasks (nested), with progress `n/m` on the parent
+- ✅ Sections, subprojects (shown in the sidebar)
+- ✅ Due date (date only), priority P1–P4, labels, pin, move between projects
+- ✅ **Quick Add natural language** (`smart_date_recognition`):
+  `today`/`tod`, `tomorrow`/`tmr`, weekday names (next occurrence), `next <weekday>`, `next week`, `in N days|weeks`, `p1`–`p4`, `#Project`, `@label` (created if missing). Covered by unit tests.
+- ✅ Search (Quick Find) across titles and descriptions
+- ⏳ Due times, recurrence, reminders/notifications, multi-line Markdown descriptions, attachments, duplicate / copy as text, productivity summary
+
+### 4.4 Data and privacy ✅
+- DB: `$XDG_DATA_HOME/metis/metis.db`. Settings: `$XDG_CONFIG_HOME/metis/settings.json`. Override both with `METIS_DATA_DIR` / `METIS_CONFIG_DIR`, which tests and headless runs use.
+- Settings are written to a temp file and then renamed, so a crash never leaves a half-written file.
+- **Backups:** a JSON export of all projects, sections, items and labels to `$XDG_DATA_HOME/metis/backups/` (or a custom folder). One runs automatically on the first launch of each day, and old ones are pruned to "Backups to Keep".
+- No network access.
+- ⏳ Restore from backup, import from Planify, encryption at rest.
+
+---
+
+## 5. Preferences (Planify's dialog) ✅ UI, mixed behaviour
+
+A 480×640 dialog with a list of pages. Each page has a back button and a close button. Options are grouped in rounded boxes with switch, combo (popover), radio, checkbox and stepper rows.
+
+| Page | Options | Behaviour |
 |---|---|---|
-| **Inbox** | Tasks in the inbox project, with sections | `Filters/Inbox.vala` |
-| **Today** | Overdue (collapsible) + due today, ordered by `day_order` | `Views/Today.vala` |
-| **Scheduled** | Upcoming tasks grouped by day, with Overdue first. Week strip and month toggle. | `Views/Scheduled/*` |
-| **Pinned** (Pinboard) | All pinned tasks | `Filters/Pinboard.vala` |
-| **Labels** | List of labels, then the tasks for one label | `Views/Label/*` |
-| **Completed** | Completed tasks grouped by completion date, with "uncomplete" and "delete" actions | `Dialogs/CompletedTasks.vala` |
-| **Project** | Sections + tasks. **List** or **Board** (kanban columns = sections) view. | `Views/Project/{List,Board}.vala` |
-| **Filter** | Priority / Tomorrow / Anytime / Repeating / Unlabelled / All | `Filters/*` |
-
-Every list view supports:
-- Sort by manual order, due date, priority, name or date added (ascending or descending), and an optional show-completed toggle.
-- Drag & drop: reorder, move between sections, drop onto a project in the Navigator, drop onto a day in Scheduled.
-- Multi-select (`shift`/`ctrl` click, `shift-up/down`) with bulk complete, move, label, prioritise or delete.
-- Inline editing: `enter` edits the title in place, `space` opens the Task Detail panel.
-
-### 4.3 Task capabilities (minimum bar)
-- [ ] Create, edit, complete, uncomplete and delete, with undo
-- [ ] **Subtasks** with unlimited nesting, collapsible, and a progress count on the parent
-- [ ] **Sections** within projects; **subprojects**
-- [ ] **Due date**, optional time, and **deadline**
-- [ ] **Recurrence** (daily/weekly/monthly/yearly, interval, weekdays, end by date or count, "from completion"). Completing a recurring task moves it to the next occurrence.
-- [ ] **Priority** P1–P4
-- [ ] **Labels** (many-to-many), coloured, with autocomplete
-- [ ] **Reminders**, absolute or relative to the due date, delivered as desktop notifications. They are rescheduled at midnight, as in Planify's `TimeMonitor`.
-- [ ] **Pin** a task
-- [ ] **Description** in Markdown, plus **attachments** (local file references)
-- [ ] **Move** between projects and sections; **duplicate**; **copy as text**
-- [ ] **Quick Add natural language**: `Pay rent tomorrow 9am every month p1 #home @bills`
-  - date/time tokens: `today`, `tomorrow`, `next mon`, `in 3 days`, `nov 20`, `9am`, `18:30`
-  - `every …` → recurrence; `p1`–`p4` → priority; `#project` / `#project/section`; `@label`; `!` → pin
-  - recognised tokens are highlighted in the input before it's submitted
-- [ ] **Search** across title, description and labels
-- [ ] **Productivity summary** (completed per day/week). This one is a stretch goal.
-
-### 4.4 Data and privacy
-- DB path: `$XDG_DATA_HOME/metis/metis.db` (and the platform equivalents on macOS and Windows).
-- **Backup/restore**: export everything to a single JSON file (Planify's `BackupManager`). Import from a Planify backup JSON is a stretch goal.
-- No network access at all in v1. Encryption at rest (SQLCipher) is an option to look at in M5.
+| **Accounts** | Todoist, Nextcloud, CalDAV | placeholder ("local-only") |
+| **Home View** | any filter or project | ✅ |
+| **General** | Projects: Sort by (Custom / Alphabetically), Ordered (Asc / Desc) | ✅ |
+| | DE Integration: Run on Startup | writes/removes `~/.config/autostart/metis.desktop` (not yet tested on a real login) |
+| | Run in Background | ⏳ saved only (needs a tray) |
+| | Date and Time: Clock Format, Start of the Week, Smart Date Recognition | ✅ |
+| **Task Settings** | Task Completion (Instantly / with Undo), Default Priority, Cross Out Completed Tasks, New Task Position, Always Show Completed Sub-Tasks, Open Tasks in Sidebar View, Single Task Focus Mode, Always Show Details Sidebar | ✅ |
+| | Task Complete Tone, Enable Markdown Formatting, Enable Spell Checking | ⏳ saved only |
+| | Reminders: Enabled, Automatic reminders (At due time … 3 hours before) | ⏳ saved only |
+| **Sidebar** | Show Task Count, Sidebar Width, List View for Filters, Show Status Bar (Metis), Views (show/hide + order) | ✅ |
+| **Appearance** | Use System Settings, Light / Dark / Dark Blue, Accent Color, Font Size | ✅ |
+| | Use System Accent Color | ⏳ saved only |
+| **Calendar Events** | Show Calendar Events | placeholder |
+| **Quick Add** | Save Last Selected Project, Keep Adding, Keep Task Properties | ✅ |
+| **Backups** | Automatic Daily Backup, Backups to Keep, Backup Location, Create Backup Now, Recent Backups | ✅ |
 
 ---
 
-## 5. Architecture
+## 6. Architecture (as built)
 
 ```
-                    ┌────────────── metis (bin) ──────────────┐
-                    │ App init · keymap · menus · settings     │
-                    └───────────────┬─────────────────────────┘
-                                    │
-          ┌─────────────────────────▼──────────────────────────┐
-          │ workspace: Workspace(Entity)                        │
-          │  ├ TitleBar   ├ Dock{left,right,bottom}<Panel>      │
-          │  ├ center Pane<View>  ├ StatusBar<StatusItemView>   │
-          │  └ ModalLayer (palette, quick find, quick add)      │
-          └───────┬─────────────────────────┬──────────────────┘
-                  │ subscribe(StoreEvent)   │ actions
-          ┌───────▼────────┐        ┌───────▼────────┐
-          │ views / panels │ ─────▶ │ store (Entity)  │──▶ SQLite (background thread)
-          └────────────────┘ calls  │ in-memory index │──▶ ObjectEvent log (undo)
-                                    └────────────────┘
+main.rs ── App: assets/fonts, globals {Settings, Theme}, key bindings, window
+   │
+   ▼
+Workspace (single GPUI Entity, Render)
+   ├─ Store (owned; in-memory Vec cache, write-through SQLite)
+   ├─ navigation: View { Filter(id) | Project(id) | Label(id) }
+   ├─ UI state: sidebar_open, expanded cards, detail_item, menu, modal, toast
+   ├─ TextInput entities: title, description, quick add, find, name
+   └─ render → sidebar.rs | content.rs (+ details) | status_bar.rs | modal | menu | toast
 ```
 
-- `Store` is a GPUI `Entity` that holds the in-memory model (hash maps keyed by id, plus ordered child lists). It's the single source of truth for the UI. Writes are applied to memory first and then saved to SQLite asynchronously.
-- Views are cheap to rebuild. They derive filtered and sorted lists from the store whenever a `StoreEvent` arrives.
-- Long lists render with GPUI's `uniform_list` (as in Zed's project panel), so even 10k tasks stay smooth.
+- **Single owner.** `Workspace` owns the `Store` and draws everything through `impl Workspace` blocks split across modules. There's no cross-entity event plumbing. Each mutation calls the store, then `cx.notify()`.
+- **Globals.** `Settings` and `Theme` are GPUI globals. `Workspace::update_settings` changes them, saves to disk and runs `Theme::sync` (palette + rem size + refresh).
+- **Write-through store.** Each mutation runs SQL and then reloads the cache. This is simple and fast at personal-task scale.
+- **Async.** Used only for timers (dismissing the toast). DB I/O is synchronous.
+
+⏳ When the data or the views grow: split into crates (`store`, `ui`, `workspace`), make `Store` an `Entity` with `EventEmitter`, use `uniform_list` for long lists, move writes to a background thread, and adopt Zed's `Dock`/`Panel` model for the details panel and future panels.
 
 ---
 
-## 6. Milestones
+## 7. Testing
 
-| # | Scope | Done when |
+- `nix-shell --run 'cargo test'`: store (seeding, add/complete/delete, subtask cascade, labels round-trip, new-task position) and parser (full example, weekdays/relative dates, smart dates off, non-priority `p` words).
+- `cargo clippy --all-targets` is clean.
+- **Manual UI check (headless):** headless sway + lavapipe (software Vulkan) + grim screenshots, with a persistent virtual keyboard and pointer for input. Checked: navigation, inline card editing (title/priority/date), Quick Add parsing and submit, Scheduled grouping, completion toast, Quick Find, every Preferences page, theme switching, list view for filters, details sidebar, and data/settings surviving a restart.
+- ⏳ GPUI `TestAppContext` tests for workspace behaviour.
+
+---
+
+## 8. Milestones
+
+| # | Scope | Status |
 |---|---|---|
-| **M0** | Workspace setup, gpui window, theme loading, `metis_ui` basics (Button, Label, Icon, ListItem) | An empty themed window opens on Linux |
-| **M1: Shell** | Title bar, left/right docks with resize, status bar with items, modal layer, command palette, keymap | Zed-like empty shell; docks toggle; palette runs actions |
-| **M2: Core data** | Store + SQLite + migrations, Inbox project, Navigator tree, Inbox/Project list view, create/edit/complete/delete, undo | Tasks can be managed, and they survive a restart |
-| **M3: Planning** | Due dates, recurrence, priority, labels, Today/Scheduled/Pinned/Labels/Completed views, sections, subtasks, Task Detail panel | Planify's core views are at parity |
-| **M4: Speed** | Quick Add NL parser, Quick Find, drag & drop, multi-select, board view, reminders | Planify's daily-driver features are at parity |
-| **M5: Polish** | Backup/restore, settings UI, light theme, productivity summary, packaging (Flatpak/AppImage, dmg, msi) | Releasable 0.1 |
+| **M0** | gpui window, theme, assets, fonts, component helpers | ✅ |
+| **M1** | Planify layout + Zed chrome: sidebar, header, window controls/resize, status bar, modals, popovers, keymap | ✅ (command palette ⏳) |
+| **M2** | Store + SQLite, Inbox, projects/sections, create/edit/complete/delete, completion undo | ✅ (full undo/redo ⏳) |
+| **M3** | Dates, priority, labels, pin, subtasks; Today/Scheduled/Labels/Pinboard/Completed + filters; details sidebar | ✅ (times, recurrence ⏳) |
+| **M4** | Quick Add NL, Quick Find ✅; drag & drop, multi-select, board view, reminders ⏳ | partly done |
+| **M5** | Preferences ✅, backups ✅; restore, productivity summary, packaging (Flatpak/AppImage, dmg, msi) ⏳ | partly done |
 
 ---
 
-## 7. Open questions
-1. **Component library:** keep `metis_ui` home-grown (the recommendation), or adopt `gpui-component` and its `gpui-pre` fork for ready-made date pickers and rich text? Decide at M2, when the date picker is needed.
-2. **macOS:** use the native menu bar plus inset traffic lights (Zed's approach) and the ☰ menu on Linux/Windows? (Recommended: yes.)
-3. **Multiple "spaces":** should the title-bar switcher open separate DB files (e.g. Work and Personal), or is it just a project picker in v1?
-4. **Tabs/splits in the centre pane:** worth bringing over Zed's `pane_group` in v1, or leave it for later?
+## 9. Open questions
+1. **Component library:** keep the home-grown helpers, or adopt `gpui-component` (and its `gpui-pre` fork) for a real date picker and multi-line/rich text? This becomes pressing with due times and Markdown descriptions.
+2. **Zed docks vs Planify panels:** keep the details panel as a simple right column, or move to Zed's `Dock`/`Panel` model (resizable, with bottom-dock room for history)?
+3. **Multiple "spaces":** support separate database files (e.g. Work and Personal)?
+4. **macOS:** native menu bar with inset traffic lights (Zed's approach) instead of the drawn controls?
+5. **Tabs/splits** in the content area (Zed's `pane_group`), e.g. Today beside a project?
