@@ -9,6 +9,7 @@
 
 mod board;
 mod cli;
+mod connector;
 mod content;
 mod detail;
 mod import;

@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Metis · Notarize</title>
+<style>
+  :root { color-scheme: light dark; --fg: #1f2328; --muted: #656d76; --bg: #f6f8fa; --card: #fff; --line: #d0d7de; --accent: #6e56cf; --ok: #1a7f37; --bad: #cf222e; }
+  @media (prefers-color-scheme: dark) { :root { --fg: #e6edf3; --muted: #9198a1; --bg: #0d1117; --card: #161b22; --line: #30363d; --accent: #a78bfa; --ok: #3fb950; --bad: #f85149; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.5 system-ui, sans-serif; color: var(--fg); background: var(--bg); display: grid; place-items: start center; min-height: 100vh; padding: 48px 16px; }
+  main { width: min(560px, 100%); background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 24px 28px; }
+  h1 { font-size: 13px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); margin: 0 0 6px; }
+  h2 { font-size: 20px; margin: 0 0 16px; overflow-wrap: anywhere; }
+  dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; margin: 0 0 20px; font-size: 13px; }
+  dt { color: var(--muted); }
+  dd { margin: 0; font-family: ui-monospace, monospace; overflow-wrap: anywhere; }
+  #status { padding: 12px 14px; border-radius: 8px; background: var(--bg); border: 1px solid var(--line); margin: 0 0 16px; }
+  #status[data-state="done"] { border-color: var(--ok); color: var(--ok); }
+  #status[data-state="error"], #status[data-state="no-wallet"] { border-color: var(--bad); color: var(--bad); }
+  #wallets { display: grid; gap: 8px; margin: 0 0 12px; }
+  button { font: inherit; cursor: pointer; border-radius: 8px; border: 1px solid var(--line); background: var(--card); color: var(--fg); padding: 10px 14px; text-align: left; display: flex; gap: 10px; align-items: center; }
+  button:hover:not(:disabled) { border-color: var(--accent); }
+  button:disabled { opacity: .5; cursor: default; }
+  button img { width: 24px; height: 24px; }
+  .note { font-size: 13px; color: var(--muted); margin: 8px 0 0; }
+  #tx { font-family: ui-monospace, monospace; font-size: 12px; overflow-wrap: anywhere; }
+</style>
+<script type="module" src="/notarize.js?token=__METIS_TOKEN__"></script>
+</head>
+<body>
+<main>
+  <h1>Metis · Notarize on Midnight</h1>
+  <h2 id="title">…</h2>
+  <dl>
+    <dt>What</dt><dd id="kind">…</dd>
+    <dt>Network</dt><dd id="network">…</dd>
+    <dt>Contract</dt><dd id="contract">…</dd>
+    <dt>Commitment</dt><dd id="commitment">…</dd>
+  </dl>
+  <p id="status" data-state="loading">Loading…</p>
+  <div id="wallets"></div>
+  <div id="install" hidden>
+    <p class="note">Lace: install it from <a href="https://www.lace.io/" target="_blank" rel="noopener noreferrer">lace.io</a>, enable Midnight, pick the network above.</p>
+    <button type="button" id="retry">Check again</button>
+  </div>
+  <div id="result" hidden>
+    <p class="note">Transaction</p>
+    <p id="tx"></p>
+  </div>
+  <p class="note">Only the commitment, a random-looking 32-byte value, is published. The task's content and its salt stay in Metis. The wallet pays the fee.</p>
+  <p class="note" id="deadline"></p>
+  <p class="note" id="close-hint" hidden>You can close this page.</p>
+  <noscript><p>This page needs JavaScript (it talks to your Midnight wallet extension).</p></noscript>
+</main>
+</body>
+</html>

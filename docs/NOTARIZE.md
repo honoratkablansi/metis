@@ -294,3 +294,151 @@ Each phase ends with `cargo test`, clippy clean, and doc updates (DESIGN.md §1 
 7. **Reply size.** Every check downloads the contract's whole state, which grows with each notarization. Replies are capped at 64 MB. Revisit before N4, for example by asking the indexer for less or by checking a Merkle-tree contract instead of a set.
 8. **CI not yet run with the Midnight crates.** The Windows build relies on `AWS_LC_SYS_PREBUILT_NASM=1` (from the aws-lc-sys docs), and neither the Windows nor the Ubuntu 22.04 build has been run with these dependencies. Confirm with a manual workflow run before the next release.
 9. **Rootless Docker and the proof server's downloads.** On the development machine (rootless Docker), containers on the compose network lost outbound DNS and HTTPS for a while, so the proof server couldn't fetch its parameters and exited or hung. The parameters had to be fetched on the host and copied in. Users may hit the same: N3 should name it when proving times out, and the docs should show how to fill the cache.
+
+---
+
+## 12. Option D: notarize through the user's browser wallet ✔ (local devnet, test wallet)
+
+Branch `feat/notarize-d-lace`. Metis holds no seed and runs no wallet, prover, Node or Docker. The user's browser wallet (Lace, or any wallet with the Midnight DApp Connector API 4.x) proves, pays the fee and submits. Metis only computes the commitment and checks the result with the indexer.
+
+### How it works
+
+1. Metis stores the notarization (`notary::prepare_on`, as in N2).
+2. It starts a small HTTP server on `127.0.0.1`, on a random port, for this one notarization (`src/connector.rs`). It opens the system browser at `http://127.0.0.1:<port>/notarize?token=<64 hex>`.
+3. The page (`midnight/connector/`) finds the wallets under `window.midnight`, and the user picks one. It calls `connect(networkId)` and checks `getConfiguration().networkId`.
+4. The page reads the contract state through the wallet's indexer and stops early if the commitment is already there.
+5. It builds the `notarize` call with midnight-js 5.0.1 (`submitCallTx`) and the compiled contract, which is bundled into the page. Keys and ZKIR come from Metis under `/zk/`.
+   - Proving goes through the wallet: `dappConnectorProofProvider` → `getProvingProvider`.
+   - Balancing and the fee go through `balanceUnsealedTransaction`, and submission through `submitTransaction` (`dappConnectorWalletProviders`).
+   - All three come from `@midnight-ntwrk/midnight-js-dapp-connector-proof-provider` 5.0.1. Nothing had to be written by hand.
+6. Before the wallet submits, the page sends Metis the transaction hash (`POST /submitting`), and Metis records the row as `submitted`. So if the page is closed after that, Metis still knows what to look for.
+7. When the transaction is in a block, the page posts `/done` and says the user can close it.
+8. Metis doesn't take the page's word for it. It looks the transaction up with the indexer (N1's `contract_action` and `commitment_in_state`) and only then marks the row `confirmed`, with the indexer's block and time. Then it exports the proof file.
+
+The ledger's `Transaction.transactionHash()`, which the page computes before submitting, equals the hash the indexer reports ✔ (checked in every e2e run).
+
+### Server and security
+
+- **Plain `std::net`, no new crate.** One thread per connection (at most 32), `Connection: close`, 16 KB header limit and 64 KB body limit. It only has to serve one local page and a few JSON posts, so an HTTP crate wasn't worth adding.
+- **Token:** 32 random bytes from the OS, new for every notarization. Every request needs it, in the query (`?token=`) or in an `X-Metis-Token` header. It's compared in constant time. The page sends it as a header, and the HTML has it written into its script URL.
+- **Host must be `127.0.0.1:<port>`.** That stops DNS rebinding.
+- **POSTs need `Origin: http://127.0.0.1:<port>` and `Content-Type: application/json`.** Requests with `Sec-Fetch-Site` `cross-site` or `same-site` are refused, and no CORS headers are ever sent. So another web page, or another port on 127.0.0.1 (same-site, but a different origin), can't drive the session even if it learned the token.
+- **Only this session is served.** After `/done` or `/failed`, every request gets 410 Gone. When Metis stops waiting, the server is gone.
+- **Response headers:** `Cache-Control: no-store`, `Referrer-Policy: no-referrer` (so the token never leaks in a Referer), `nosniff`, and `X-Frame-Options: DENY`. The page also gets a CSP: scripts and WebAssembly from itself only (`'wasm-unsafe-eval'`), network requests to Metis and to any http(s)/ws(s) URL. The indexer is whichever one the wallet is configured with, so Metis can't list it in advance.
+- **Integrity of the keys:** the page pins the SHA-256 of `contract-manifest.json` at build time (`FetchZkConfigProvider` with `verify: 'require'` and `expectedManifestHash`). So it refuses keys that don't match the contract it bundles. Metis builds the artifacts into its binary (`include_bytes!`, 230 KB).
+- **Opening the browser:** with the OS's own opener (`xdg-open`, `open`, or `rundll32 url.dll,FileProtocolHandler` on Windows; not `cmd /c start`, which interprets characters in the URL). That's three lines per platform, so no `open`/`webbrowser` crate. If it fails, Metis prints the URL.
+- **What the page reports, and how Metis handles it:**
+
+  | Case | Page | Metis |
+  |---|---|---|
+  | No wallet in the browser | says so, with a Lace link and **Check again**; reports a status | keeps waiting until the timeout or the page is closed |
+  | User declines (connect, or signing/fee) | `REJECTED` (DApp Connector `Rejected`/`PermissionRejected`) | row `failed`, exit 1 |
+  | Wallet on another network | `WRONG_NETWORK` (from `connect`, or from `getConfiguration`) | row `failed`, exit 1 |
+  | Commitment already on-chain | `ALREADY_NOTARIZED` | row `failed`, exit 1 |
+  | No such contract | `NO_CONTRACT` | row `failed`, exit 1 |
+  | Not enough DUST | `NO_FUNDS` (`InsufficientFunds`) | row `failed`, exit 1 |
+  | Page closed or reloaded | `POST /closed` (`keepalive`) | before submitting: gives up after 15 s unless the page comes back (a reload); after submitting: checks with the indexer |
+  | Nobody finishes in time (`--timeout`, default 600 s) | shows a countdown | before submitting: `failed` "timed out"; after: checks with the indexer |
+  | Submitted but the indexer doesn't show it within 180 s | — | row stays `submitted` with a note, exit 3 |
+
+  midnight-js wraps a wallet's rejection in `ProviderFailedError` and drops the connector's `code`. So the page wraps the wallet and remembers the last error it threw, and classifies that error first.
+
+### The page bundle
+
+- `midnight/connector/`: TypeScript, with exact pins: midnight-js 5.0.1 (`contracts`, `dapp-connector-proof-provider`, `fetch-zk-config-provider`, `indexer-public-data-provider`, `protocol`, `types`, `utils`), `@midnightntwrk/dapp-connector-api` 4.1.0, `@midnightntwrk/ledger-v9` 1.0.2, `compact-runtime` 0.21.0 and `compact-js` 3.0.2. The build uses esbuild 0.28.2.
+- `npm ci && npm run build` writes `dist/`:
+  - `notarize.html`: 3 KB.
+  - `notarize.js`: one ES module, 1.06 MB minified, 0.38 MB gzipped.
+  - The ledger-v9 and onchain-runtime-v4 WebAssembly: 10.6 MB + 1.5 MB, about 5.3 MB gzipped.
+  - `files.json`: the list Metis serves.
+- **Built at build time, not committed.** It's 13 MB of generated binaries, reproducible from the pinned lockfile. Metis reads `dist/` at run time: from `--page-dir`, else `$METIS_CONNECTOR_DIR`, else `connector/` next to the executable, else the source tree. Size doesn't matter over loopback. Shipping it (embedded with `rust-embed`, or next to the binary) is N3 work.
+- **Two build details:**
+  - The Midnight WASM packages are wasm-bindgen "bundler" builds (`import * as wasm from "x.wasm"`). A small esbuild plugin turns each one into a module that fetches the file (keeping `?token=`), instantiates it with its imports, and re-exports its exports, using top-level await. `instantiateStreaming` is needed because Chrome refuses synchronous compiles over 8 MB on the main thread.
+  - midnight-js's two dynamic imports, both for the ledger-8 runtime (`./v8.js`, `./engine.js`), are replaced by a module that throws. Bundled, they made esbuild wrap the shared modules in lazy async initialisers, which deadlocked on the WASM's top-level await (the page hung with no request made). The build prints what it replaced. Node's `assert`, needed by `@subsquid/scale-codec` under the wallet SDK's address format, gets a 3-line shim.
+- `npm test` (vitest 5.1.1) runs unit tests of wallet discovery, icon sanitising, error classification and the Metis client. `npm run typecheck` runs `tsc --noEmit`.
+
+### CLI (development)
+
+```sh
+metis notarize --task <id> --browser --network undeployed --contract <hex> \
+  [--indexer <url>] [--timeout <secs>] [--no-open] [--page-dir <dir>] [--out <file>]
+```
+
+Unlike `--dev-sidecar`, it isn't limited to `undeployed`, because there is no seed to protect: the user confirms in their own wallet. `--indexer` is needed for the shifted devnet ports. `--no-open` prints the URL (`page http://127.0.0.1:…`) instead of opening it; the e2e test uses it. The URL holds the token, so treat it as a secret until the session ends.
+
+### Running the end-to-end test
+
+```sh
+cd midnight/connector && npm ci
+export PLAYWRIGHT_BROWSERS_PATH=$(nix-build '<nixpkgs>' -A playwright-driver.browsers --no-out-link)
+WALLETS=/path/to/wallets.json WALLET=D nix-shell ../../shell.nix --run 'node e2e/e2e.mjs'
+```
+
+- **What it does:**
+  - Syncs the funded devnet wallet, deploys a fresh notary contract (unless `CONTRACT` is set), and imports one task into a throwaway `METIS_DATA_DIR`.
+  - For each scenario, it starts `metis notarize --browser --no-open` and opens the printed URL in headless Chromium.
+  - It checks the page, Metis's exit code and output, the proof file, and `metis verify-proof`.
+- **Options:** `METIS_BIN` skips `cargo build`. `ONLY=happy,token,…` picks scenarios. `VERBOSE=1` shows Metis's and the page's output.
+- **The test wallet** (`e2e/wallet-bridge.mjs`): testkit-js 5.0.1's `DAppConnectorWalletAdapter` runs in Node, seed-backed and proving in-process with zkir-v3. It's offered to the page as `window.midnight["metis-test-wallet"]` by a Playwright init script, and every call goes through `exposeBinding`.
+  - Bytes and bigints cross the bridge as `{$bytes}`/`{$bigint}`.
+  - `getProvingProvider(keyMaterialProvider)` keeps the page's key provider in the page, and Node reads keys back with `page.evaluate`. The `ProvingProvider` stays in Node behind a handle.
+  - Errors are rebuilt in the page with their DApp Connector `type`/`code`/`reason`.
+  - A `behaviour` option makes the wallet decline (at connect or at balancing) or sit on another network.
+- **Browser on NixOS:** Playwright's own downloaded browsers don't run on NixOS. What works is `playwright-core` pinned to **1.56.1**, the version of nixpkgs' `playwright-driver`, with `PLAYWRIGHT_BROWSERS_PATH` set to nixpkgs' `playwright-driver.browsers` (chromium revision 1194, Chromium 141.0.7390.37, headless shell). Elsewhere, `npx playwright-core install chromium` into a cache dir, or `CHROMIUM=/path/to/chrome`.
+- **Last run (2026-11-19, wallet D, 140 s in all, exit 0):**
+  - Wallet sync 32 s. Deploy 24.5 s, contract `ef1dd96c8973424ea6ad5efd8526a2b13e1f898bcf7d814fc4759d301de89b35`.
+  - **Happy path:** ✔, 36 s from `metis` start to the confirmed row, block 1439.
+    - page open 1.8 s, connect and checks 1.6 s
+    - proving in the wallet 8 s (in-process WASM, warm parameter cache)
+    - balancing with the DUST fee 3.6 s
+    - the wallet's `submitTransaction` until it returned 20 s
+    - indexer confirmation 1 s
+    - `verify-proof` ✔ Valid.
+  - **Token:** wrong or missing token 403 (page, `/session`, `/zk/…`). POST without Origin 403. A cross-origin page holding the token was blocked.
+  - **User declines** at connect, and at balancing after proving: `REJECTED`, exit 1, nothing submitted.
+  - **Wrong network**, from `connect` and from `getConfiguration`: `WRONG_NETWORK`, exit 1.
+  - **No wallet:** the page says so and Metis is told. When the page is closed, Metis gives up after the 15 s grace (exit 1).
+  - **Timeout** with nobody opening the page: exit 1, and the server is gone.
+  - The seed appears in no output or testkit log.
+- `cargo test` covers the server (token, Host, Origin, `Sec-Fetch-Site`, content type, 409 on a second transaction, 410 after the end, file names) and `confirm` against a fake indexer.
+
+### Manual test with real Lace
+
+This can't be automated reliably (a browser extension, its own UI and approvals). Procedure:
+
+1. Install Lace from https://www.lace.io/ in Chrome or Chromium, create or restore a wallet, and enable Midnight in Lace's settings.
+2. **Network:** use Preview (`--network preview`), which Lace documents.
+   - The local devnet is uncertain: Lace's docs contradict each other about `undeployed`.
+   - If Lace offers a custom or local network, its defaults are node `localhost:9944` and indexer `localhost:8088`. Our devnet is on **19944 / 18088 / 16300**, so either enter those ports or start a devnet on the default ports.
+3. **Proving:** Lace uses a proof server at `localhost:6300` by default. Either run one (`docker run -p 6300:6300 midnightntwrk/proof-server:9.0.2`, or the devnet's on 16300 if Lace lets you set the URL), or turn on Lace's WASM prover (opt-in in its settings).
+4. Fund the Lace wallet with tNIGHT (Preview faucet) and wait until it has DUST.
+5. Have a notary contract on that network, and run:
+   ```sh
+   metis notarize --task <id> --browser --network preview --contract <hex>
+   ```
+   Metis opens the default browser. Use the one with Lace, or pass `--no-open` and paste the URL. It must be `http://127.0.0.1:…`: Lace injects only into http(s) pages, not `file://` or embedded webviews.
+6. **Expected:**
+   - The page shows the task title and lists "Lace (API 4.x)".
+   - Click it. Lace asks to connect, then to approve the transaction and its fee.
+   - The page shows "Notarized in block N…".
+   - Metis prints `✔ notarized in block N … confirmed by the indexer` and writes the proof.
+   - `metis verify-proof <file>` says ✔ Valid.
+7. **Also try:**
+   - Reject in Lace: the page shows `REJECTED` and Metis exits 1.
+   - Lace on another network: `WRONG_NETWORK`.
+   - Close the tab before approving: Metis gives up after 15 s.
+
+### Limits and what's unverified
+
+- **Not run against real Lace.** Unknown:
+  - Lace's actual `apiVersion` string (the page needs major 4).
+  - Its error codes for a rejection.
+  - Whether it injects on `127.0.0.1` pages.
+  - Whether its `getProvingProvider` works with these keys.
+  - Whether its `balanceUnsealedTransaction` takes this transaction.
+  - Its devnet support.
+- **The indexer must allow CORS** for the page's origin. The devnet's indexer 4.4.101 does ✔. Preview's indexer is unverified.
+- **Paths not exercised end to end:** "page closed after submitting" (Metis then confirms by the announced hash) and `ALREADY_NOTARIZED`/`NO_CONTRACT`/`NO_FUNDS` from a real wallet. They're covered by unit tests and code review only.
+- **Proving is the wallet's business.** With Lace's default (a local proof server), the user still needs a proof server. Only Lace's WASM prover makes Option D Docker-free.
+- **The wallet picks the transaction's TTL.** The DApp Connector takes none (midnight-dapp-connector-api#102).
+- **Shipping the page** (13 MB) with the app, and a GUI entry point, are N3 work.

@@ -8,6 +8,7 @@
 //! metis verify-proof [--offline] [--indexer <url>] <file>   check a .metis-proof.json file
 //! metis notarize --dry-run --task <id>|--project <id>
 //! metis notarize --task <id>|--project <id> --dev-sidecar <main.js> --dev-config <file> [--out <file>]
+//! metis notarize --task <id>|--project <id> --browser --network <id> --contract <hex> [options]
 //! ```
 
 use std::io::{BufRead as _, IsTerminal as _, Write as _};
@@ -17,6 +18,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, anyhow, bail};
 use serde_json::{Value, json};
 
+use crate::connector::{self, Confirmation, Event, PageFiles, SessionInfo};
 use crate::import::{FileKind, OnExisting, detect_file, read_planify_file};
 use crate::indexer;
 use crate::notary::{self, ProofFile, Target};
@@ -54,6 +56,17 @@ Development (local Midnight devnet only, see docs/NOTARIZE.md):
         --dev-sidecar     the built sidecar (midnight/sidecar/dist/main.js), run with `node`
         --dev-config      JSON file with the sidecar's init parameters, seed included;
                           networkId must be \"undeployed\"
+        --out <file>      where to write the proof (default notarization-<id>.metis-proof.json)
+  metis notarize --task <id> | --project <id> --browser --network <id> --contract <hex> [options]
+                                              notarize through a browser wallet (Lace): Metis serves a
+                                              page on 127.0.0.1 and opens it; the wallet proves, pays
+                                              and submits; Metis checks the result with the indexer
+        --network <id>    the network the wallet must be on (undeployed, preview, preprod)
+        --contract <hex>  the notary contract address
+        --indexer <url>   indexer GraphQL URL for the check (default: the network's)
+        --timeout <secs>  how long to wait for the page (default 600)
+        --no-open         print the page's URL instead of opening the browser
+        --page-dir <dir>  the built page (default: $METIS_CONNECTOR_DIR, else midnight/connector/dist)
         --out <file>      where to write the proof (default notarization-<id>.metis-proof.json)
 ";
 
@@ -485,7 +498,9 @@ fn verify_proof_to(
 
 fn notarize(args: &[String]) -> i32 {
     const USAGE: &str = "usage: metis notarize --dry-run --task <id> | --project <id>\n       \
-                         metis notarize --task <id> | --project <id> --dev-sidecar <main.js> --dev-config <file> [--out <file>]";
+                         metis notarize --task <id> | --project <id> --dev-sidecar <main.js> --dev-config <file> [--out <file>]\n       \
+                         metis notarize --task <id> | --project <id> --browser --network <id> --contract <hex> \
+                         [--indexer <url>] [--timeout <secs>] [--no-open] [--page-dir <dir>] [--out <file>]";
     let target = match args
         .iter()
         .position(|a| a == "--task" || a == "--project")
@@ -503,6 +518,36 @@ fn notarize(args: &[String]) -> i32 {
             .position(|a| a == flag)
             .map(|at| args.get(at + 1).map(String::as_str))
     };
+    if args.iter().any(|a| a == "--browser") {
+        let mut opts = BrowserOptions {
+            open: !args.iter().any(|a| a == "--no-open"),
+            ..BrowserOptions::default()
+        };
+        for (flag, slot) in [
+            ("--network", &mut opts.network),
+            ("--contract", &mut opts.contract),
+            ("--indexer", &mut opts.indexer),
+            ("--page-dir", &mut opts.page_dir),
+            ("--out", &mut opts.out),
+            ("--timeout", &mut opts.timeout),
+        ] {
+            match value(flag) {
+                Some(Some(v)) if !v.starts_with("--") => *slot = Some(v.to_string()),
+                Some(_) => {
+                    eprintln!("{flag} needs a value\n{USAGE}");
+                    return 2;
+                }
+                None => {}
+            }
+        }
+        return match browser_notarize(target, &opts) {
+            Ok(code) => code,
+            Err(err) => {
+                eprintln!("metis: {err:#}");
+                1
+            }
+        };
+    }
     if let Some(sidecar) = value("--dev-sidecar") {
         let (Some(sidecar), Some(Some(config))) = (sidecar, value("--dev-config")) else {
             eprintln!("{USAGE}");
@@ -653,6 +698,293 @@ fn dev_notarize(
         .notarization(pending.id)
         .context("the notarization disappeared")?;
     let path = out.map_or_else(
+        || PathBuf::from(format!("notarization-{}.metis-proof.json", pending.id)),
+        PathBuf::from,
+    );
+    let proof = serde_json::to_vec_pretty(&notary::export_proof(n))?;
+    std::fs::write(&path, proof).with_context(|| format!("writing {}", path.display()))?;
+    println!("proof written to {}", path.display());
+    Ok(code)
+}
+
+#[derive(Default)]
+struct BrowserOptions {
+    network: Option<String>,
+    contract: Option<String>,
+    indexer: Option<String>,
+    page_dir: Option<String>,
+    out: Option<String>,
+    timeout: Option<String>,
+    open: bool,
+}
+
+/// How long a closed page may take to come back (a reload) before Metis gives up.
+const PAGE_GONE_GRACE: Duration = Duration::from_secs(15);
+/// After the page is done (or gone after submitting), how long the indexer
+/// may take to show the transaction.
+const CONFIRM_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// `metis notarize --browser`: Option D. Metis stores the notarization,
+/// serves the notarize page on 127.0.0.1, opens the browser and waits for
+/// the page's reports. The wallet proves, pays and submits; Metis records the
+/// transaction, then confirms it with the indexer before marking it confirmed.
+fn browser_notarize(target: Target, opts: &BrowserOptions) -> anyhow::Result<i32> {
+    let network = opts
+        .network
+        .as_deref()
+        .context("--browser needs --network <id> (undeployed, preview or preprod)")?;
+    if network.is_empty()
+        || !network
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        bail!("--network {network:?} is not a network id");
+    }
+    let contract = opts
+        .contract
+        .as_deref()
+        .context("--browser needs --contract <hex address>")?
+        .trim_start_matches("0x")
+        .to_ascii_lowercase();
+    notary::from_hex32(&contract).context("--contract must be a 32-byte hex address")?;
+    let endpoint = match &opts.indexer {
+        Some(url) => indexer::Endpoint::custom(url)?,
+        None => indexer::Endpoint::for_network(network)?,
+    };
+    let timeout = match &opts.timeout {
+        Some(t) => Duration::from_secs(
+            t.parse::<u64>()
+                .ok()
+                .filter(|s| (1..=24 * 3600).contains(s))
+                .context("--timeout must be a number of seconds")?,
+        ),
+        None => Duration::from_secs(600),
+    };
+    let page_dir = PageFiles::locate(opts.page_dir.as_deref().map(Path::new));
+    let page = PageFiles::load(&page_dir)?;
+
+    let mut store =
+        Store::open_default().with_context(|| format!("opening {}", Store::db_path().display()))?;
+    let pending = notary::prepare_on(&mut store, target, network, &contract)?;
+    let row = store
+        .notarization(pending.id)
+        .context("the notarization disappeared")?;
+    let what = notary::verify_offline(&notary::export_proof(row))?;
+    println!(
+        "notarization {}: commitment {} on {network}, contract {contract}",
+        pending.id,
+        notary::to_hex(&pending.commitment)
+    );
+
+    let started = Instant::now();
+    let deadline = started + timeout;
+    let deadline_ms = chrono::Utc::now().timestamp_millis()
+        + i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX);
+    let server = connector::Server::start(
+        page,
+        &SessionInfo {
+            network: network.to_string(),
+            contract: contract.clone(),
+            commitment: pending.commitment,
+            title: what.title.clone(),
+            kind: what.kind.as_str().to_string(),
+            deadline_ms,
+        },
+    )?;
+    let url = server.url();
+    // The URL holds the session token: printed for --no-open (and as a fallback), never logged elsewhere.
+    if opts.open {
+        match connector::open_browser(&url) {
+            Ok(()) => println!(
+                "opened the notarize page in your browser (waiting up to {} s)",
+                timeout.as_secs()
+            ),
+            Err(e) => println!("couldn't open a browser ({e:#}); open this page yourself:"),
+        }
+    } else {
+        println!(
+            "open this page in a browser with a Midnight wallet (waiting up to {} s):",
+            timeout.as_secs()
+        );
+    }
+    println!("page {url}");
+    let _ = std::io::stdout().flush();
+
+    let fail = |store: &mut Store, why: &str| -> anyhow::Result<()> {
+        store.update_notarization(
+            pending.id,
+            NotarizationStatus::Failed,
+            &NotarizationTx::default(),
+            Some(why),
+        )
+    };
+    // The transaction to look up: the page's final word if it has one,
+    // else the hash it announced before submitting.
+    let mut submitted: Option<String> = None;
+    let mut done: Option<String> = None;
+    let mut gone_since: Option<Instant> = None;
+    let mut outcome: Option<(i32, String)> = None;
+    while done.is_none() && outcome.is_none() {
+        let now = Instant::now();
+        if now >= deadline {
+            if submitted.is_some() {
+                println!(
+                    "stopped waiting for the page; checking the submitted transaction with the indexer"
+                );
+                break;
+            }
+            outcome = Some((
+                1,
+                format!(
+                    "timed out after {} s: the page never sent a transaction",
+                    timeout.as_secs()
+                ),
+            ));
+            break;
+        }
+        if let Some(since) = gone_since
+            && now.duration_since(since) >= PAGE_GONE_GRACE
+        {
+            if submitted.is_some() {
+                println!(
+                    "the page was closed after submitting; checking the transaction with the indexer"
+                );
+                break;
+            }
+            outcome = Some((
+                1,
+                "the page was closed before a transaction was sent".to_string(),
+            ));
+            break;
+        }
+        let Some(event) = server.next_event(Duration::from_millis(250).min(deadline - now)) else {
+            continue;
+        };
+        match event {
+            Event::Opened => {
+                gone_since = None;
+                println!("page opened");
+            }
+            Event::Status { phase, message } => println!("page: [{phase}] {message}"),
+            Event::Submitting { tx_hash, tx_id } => {
+                store.update_notarization(
+                    pending.id,
+                    NotarizationStatus::Submitted,
+                    &NotarizationTx {
+                        tx_hash: Some(tx_hash.clone()),
+                        ..NotarizationTx::default()
+                    },
+                    None,
+                )?;
+                println!("page: submitting transaction {tx_hash} (id {tx_id})");
+                submitted = Some(tx_hash);
+            }
+            Event::Done {
+                tx_hash,
+                block_height,
+                ..
+            } => {
+                println!("page: transaction {tx_hash} is in block {block_height}");
+                done = Some(tx_hash);
+            }
+            Event::Failed { code, message } => {
+                eprintln!("page: \u{2718} {message} ({code})");
+                if submitted.is_some() {
+                    println!(
+                        "the page failed after submitting; checking the transaction with the indexer"
+                    );
+                    break;
+                }
+                outcome = Some((1, format!("{message} ({code})")));
+            }
+            Event::Closed => {
+                println!("page closed or reloading");
+                gone_since = Some(Instant::now());
+            }
+        }
+    }
+    server.finish();
+    drop(server);
+
+    let code = match (outcome, done.or(submitted)) {
+        (Some((code, why)), _) => {
+            fail(&mut store, &why)?;
+            eprintln!("\u{2718} not notarized: {why}");
+            code
+        }
+        (None, None) => unreachable!("the loop ends with an outcome or a transaction"),
+        (None, Some(tx_hash)) => {
+            println!("checking transaction {tx_hash} with the indexer at {endpoint}…");
+            match connector::confirm(
+                &endpoint,
+                &contract,
+                &tx_hash,
+                &pending.commitment,
+                Instant::now() + CONFIRM_TIMEOUT,
+                Duration::from_secs(2),
+            ) {
+                Confirmation::Confirmed {
+                    tx_hash,
+                    block_height,
+                    block_time_ms,
+                } => {
+                    store.update_notarization(
+                        pending.id,
+                        NotarizationStatus::Confirmed,
+                        &NotarizationTx {
+                            tx_hash: Some(tx_hash.clone()),
+                            block_height: Some(block_height),
+                            block_time_ms: Some(block_time_ms),
+                        },
+                        None,
+                    )?;
+                    println!(
+                        "\u{2714} notarized in block {block_height} ({}), transaction {tx_hash}; confirmed by the indexer ({:.1} s from start)",
+                        indexer::format_block_time(block_time_ms),
+                        started.elapsed().as_secs_f64()
+                    );
+                    0
+                }
+                Confirmation::Rejected(why) => {
+                    store.update_notarization(
+                        pending.id,
+                        NotarizationStatus::Failed,
+                        &NotarizationTx {
+                            tx_hash: Some(tx_hash.clone()),
+                            ..NotarizationTx::default()
+                        },
+                        Some(&why),
+                    )?;
+                    eprintln!("\u{2718} not notarized: {why}");
+                    1
+                }
+                Confirmation::NotYet(last_error) => {
+                    let why = format!(
+                        "transaction {tx_hash} was submitted but the indexer hasn't shown it yet{}",
+                        last_error
+                            .map(|e| format!(" (last error: {e})"))
+                            .unwrap_or_default()
+                    );
+                    store.update_notarization(
+                        pending.id,
+                        NotarizationStatus::Submitted,
+                        &NotarizationTx {
+                            tx_hash: Some(tx_hash),
+                            ..NotarizationTx::default()
+                        },
+                        Some(&why),
+                    )?;
+                    eprintln!("? {why}; it stays \"submitted\"");
+                    3
+                }
+            }
+        }
+    };
+
+    let n = store
+        .notarization(pending.id)
+        .context("the notarization disappeared")?;
+    let path = opts.out.as_ref().map_or_else(
         || PathBuf::from(format!("notarization-{}.metis-proof.json", pending.id)),
         PathBuf::from,
     );
