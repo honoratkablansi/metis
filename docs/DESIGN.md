@@ -4,7 +4,7 @@
 > **Layout, features and preferences modelled on [Planify](https://github.com/alainm23/planify). Window chrome (side panel, header, status bar) modelled on [Zed](https://github.com/zed-industries/zed).**
 > Stack: Rust + GPUI + gpui-component. Local-first and private. No network sync.
 
-Status: **v0.3.3** (2026-11-19), branch `feat/gpui-component` (built on `feat/gpui-planify-layout`).
+Status: **v0.3.4** (2026-11-19), branch `feat/gpui-component` (built on `feat/gpui-planify-layout`).
 Items marked ✅ are built and were checked by hand in a headless session. ⏳ marks planned work.
 
 | Version | Highlights |
@@ -14,6 +14,7 @@ Items marked ✅ are built and were checked by hand in a headless session. ⏳ m
 | v0.3 | gpui-component adopted. M4 cleared: drag & drop, multi-select, board view, due times and reminders. Restore from backup, import from Planify, Summary & Productivity, macOS native chrome |
 | v0.3.1 | Planify backup files: listed automatically, drag & drop onto the window, `metis import-planify` command line; subtasks with a missing parent reported; empty backups refused |
 | v0.3.2 | Imports recognise tasks that already exist and **ask whether to replace or skip them**; `metis restore` asks before replacing all tasks; backups never overwrite each other |
+| v0.3.4 | List rows show date/labels **on the title line**; Labels card shows its count; **board restyled like Planify** (uniform cards, pills, cropped descriptions) |
 | v0.3.3 | **Restore accepts Planify backups** (Cancel / Import Instead / Restore) in the app and on the command line; restore refuses if the safety backup fails; messages wrap |
 
 ---
@@ -102,7 +103,7 @@ src/
 
 ### 3.2 Sidebar ✅
 - **Header:** Quick Find · "Metis" (drag area) · ☰ menu (Preferences, Summary & Productivity, Keyboard Shortcuts, About).
-- **Filters:** coloured **cards in a 2-column grid**, or a **list** ("List View for Filters"). You pick which views show and in what order. Cards are drop targets (§4.5).
+- **Filters:** coloured **cards in a 2-column grid**, or a **list** ("List View for Filters"), each with its count (Labels shows the number of labels). You pick which views show and in what order. Cards are drop targets (§4.5).
 - **"On This Computer":** projects (emoji or colour dot, open count), with subprojects under a chevron. `+` creates a project. Drop tasks on a project to move them there.
 - Width comes from `pane_position` (default 260px). Drag the divider or use Preferences → Sidebar.
 
@@ -113,12 +114,18 @@ src/
 - No tabs or splits (decided).
 
 ### 3.4 Task row, inline card, details panel ✅
-- **Row:** a priority-coloured round checkbox · title · note and pin icons · meta line with the due chip (date, plus time if set, red when overdue, green today, ⏰ if a reminder is pending), subtask progress `n/m`, labels, and the project name in cross-project views. Subtasks are indented. Rows can be dragged and selected (§4.5, §4.6).
+- **Row (one line):** a priority-coloured round checkbox · title (truncated) · note and pin icons · then, right next to the title, the due chip (date, plus time if set, red when overdue, green today, ⏰ if a reminder is pending), labels, subtask progress `n/m`, and the project name (right-aligned) in cross-project views. Subtasks are indented. Rows can be dragged and selected (§4.5, §4.6).
 - **Inline card** (Planify's expanding editor): title (Input) and auto-growing multi-line description (Input), then a toolbar with a **DatePicker** (calendar, Today / Tomorrow / Weekend / Next week presets, clear), **Time** menu, **Reminders** menu, **Labels**, **Priority**, **Move to** (project or section), and ⋮ (Complete, Delete). Plus **Add Subtasks**. Edits save on Enter, on blur, on collapse and when you navigate away. "Single Task Focus Mode" keeps one card open at a time.
 - **Details panel:** a simple right-hand column (decided: no Zed dock model). It shows title, description, project, date/time, priority, labels, reminders, the date added and the same toolbar. It's used when "Open Tasks in Sidebar View" or "Always Show Details Sidebar" is on, and always in board view.
 
 ### 3.5 Board view ✅
-Per project (and Inbox), toggled with the header button, the View menu or `B`, and stored in `projects.view_style`. Columns are **"No Section"** plus one per section, plus an **"Add Section"** ghost column. Each column scrolls on its own and has an "Add task" row. Cards show the title, a description excerpt, the due chip, subtasks, labels and the pin. A click opens the details panel; Ctrl/Shift-click selects. Cards drag within and across columns.
+Laid out like Planify's board. Per project (and Inbox), toggled with the header button, the View menu, a column's ⋮ menu or `B`, and stored in `projects.view_style`.
+- **Columns** (340px, no background): one per section, plus **"No Section"** only when it has tasks, plus an "Add Section" ghost column. The header has a coloured accent bar (the project colour), the name, the open-task count and a ⋮ menu (Add Task, Add Section, List View). Each column scrolls on its own and ends with "Add tasks".
+- **Cards all have the same height (106px).** Each has a square priority checkbox, a title clamped to two lines, a description cut to one line, and a pill row along the bottom:
+  - a date pill ("Today, 20:00" in green, "Tomorrow, 14:00", "Nov 22, 18:00", red when overdue, ⏰ if a reminder is pending);
+  - the first label as a tinted pill, then "+N" for the rest (tinted like the next label);
+  - subtask progress and a pin.
+- A click opens the details panel. Ctrl/Shift-click selects. Cards drag within and across columns.
 
 ### 3.6 Status bar ✅
 26px, muted, top border. **Left:** sidebar toggle · "N today" · "N overdue". **Right:** **daily goal "2/5 done"** (opens Summary & Productivity) · "Local · metis.db" (opens Backups) · theme chip (cycles Light → Dark → Dark Blue) · `F1` · settings. Can be hidden.
