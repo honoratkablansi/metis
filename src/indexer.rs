@@ -124,6 +124,22 @@ impl Endpoint {
         })
     }
 
+    /// Treat the value of query parameter `key` (e.g. Blockfrost's
+    /// `project_id`) as a secret: blanked out of error messages.
+    pub fn with_secret_query(mut self, key: &str) -> Self {
+        let needle = format!("{key}=");
+        if let Some(at) = self.url.find(&needle) {
+            let value: String = self.url[at + needle.len()..]
+                .chars()
+                .take_while(|c| *c != '&' && *c != '#')
+                .collect();
+            if !value.is_empty() {
+                self.secret = Some(value);
+            }
+        }
+        self
+    }
+
     /// `text` with the secret, if any, blanked out.
     fn redact(&self, text: &str) -> String {
         match &self.secret {

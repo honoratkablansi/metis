@@ -147,7 +147,7 @@ impl Workspace {
     }
 
     /// One property tile: icon, bold label, muted value; opens a menu.
-    fn tile(
+    pub(crate) fn tile(
         &self,
         key: &'static str,
         icon_name: &'static str,
@@ -280,6 +280,12 @@ impl Workspace {
                         ];
                         items.extend(this.move_menu(id));
                         items.push(MenuItem::Separator);
+                        if let Some(entry) =
+                            this.notarize_menu_entry(crate::notary::Target::Task(id), cx)
+                        {
+                            items.push(entry);
+                            items.push(MenuItem::Separator);
+                        }
                         items.push(
                             MenuItem::entry("Delete Task", move |this, window, cx| {
                                 this.close_details(window, cx);
@@ -451,6 +457,7 @@ impl Workspace {
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.open_menu_below("tile-deadline", false, deadline_menu(id), window, cx)
             }));
+        let notarized = self.notarize_tile(id, cx);
         let grid_row = |a: AnyElement, b: AnyElement| {
             div()
                 .flex()
@@ -476,7 +483,7 @@ impl Workspace {
             ))
             .child(grid_row(
                 deadline.into_any_element(),
-                div().into_any_element(),
+                notarized.unwrap_or_else(|| div().into_any_element()),
             ));
 
         // ----- description

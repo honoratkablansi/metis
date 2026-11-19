@@ -1,7 +1,7 @@
 // The real Backend: a wallet SDK wallet plus midnight-js providers.
 
 import { mkdirSync } from 'node:fs';
-import type { Backend, Config, TxInfo, WalletStatus } from './service.js';
+import type { Backend, Config, SubmittedTx, TxInfo, WalletStatus } from './service.js';
 import {
   address,
   balances,
@@ -70,9 +70,9 @@ export class MidnightBackend implements Backend {
     return isNotarized(providers, notary, contractAddress, commitment);
   }
 
-  notarize(contractAddress: string, commitment: Uint8Array): Promise<TxInfo> {
+  notarize(contractAddress: string, commitment: Uint8Array, onSubmitted?: (tx: SubmittedTx) => void): Promise<TxInfo> {
     const { providers, notary } = this.parts();
-    return notarize(providers, notary, contractAddress, commitment);
+    return notarize(providers, notary, contractAddress, commitment, onSubmitted);
   }
 
   async registerDust(): Promise<{ txId: string; utxos: number } | undefined> {

@@ -97,7 +97,12 @@ fn nav_row(
         .child(icon(icon_name, px(16.), t.text))
         .child(ui::row_text(title, subtitle.map(SharedString::from), cx))
         .child(icon("chevron-right", px(16.), t.text_muted))
-        .on_click(cx.listener(move |this, _, _, cx| {
+        .on_click(cx.listener(move |this, _, window, cx| {
+            if page == PrefPage::Midnight {
+                // Loads the page's inputs and refreshes its status.
+                this.open_modal(Modal::Preferences(page), window, cx);
+                return;
+            }
             this.modal = Some(Modal::Preferences(page));
             cx.notify();
         }))
@@ -123,6 +128,7 @@ impl Workspace {
             PrefPage::CalendarEvents => self.prefs_calendar(cx),
             PrefPage::QuickAdd => self.prefs_quick_add(cx),
             PrefPage::Backups => self.prefs_backups(cx),
+            PrefPage::Midnight => self.prefs_midnight(cx),
         };
         let _ = window;
         div()
@@ -148,8 +154,8 @@ impl Workspace {
                     .flex_shrink_0()
                     .child(div().w(px(28.)).when(page != PrefPage::Main, |d| {
                         d.child(ui::icon_button("prefs-back", "chevron-left", cx).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.modal = Some(Modal::Preferences(PrefPage::Main));
+                            cx.listener(move |this, _, _, cx| {
+                                this.modal = Some(Modal::Preferences(page.parent()));
                                 cx.notify();
                             }),
                         ))
@@ -198,7 +204,7 @@ impl Workspace {
                     "p-accounts",
                     "cloud",
                     "Accounts",
-                    Some("Sync your favorite to-do providers".into()),
+                    Some("Sync providers, Midnight Notarize".into()),
                     PrefPage::Accounts,
                     cx,
                 )],
@@ -292,14 +298,32 @@ impl Workspace {
             .opacity(0.6)
             .into_any_element()
         };
+        let notarize = cx.global::<Settings>().notarize.enabled;
         vec![
+            group(
+                Some("Notarize"),
+                vec![nav_row(
+                    "acc-midnight",
+                    "stamp",
+                    "Midnight",
+                    Some(if notarize {
+                        "On · prove a task existed, without publishing it".into()
+                    } else {
+                        "Off · prove a task existed, without publishing it".into()
+                    }),
+                    PrefPage::Midnight,
+                    cx,
+                )],
+                cx,
+            )
+            .into_any_element(),
             group(Some("Accounts"), vec![row("acc-todoist", "Todoist", cx), row("acc-nextcloud", "Nextcloud", cx), row("acc-caldav", "CalDAV", cx)], cx)
                 .into_any_element(),
             div()
                 .px(px(4.))
                 .text_xs()
                 .text_color(t.text_muted)
-                .child("Your tasks are stored only on this computer. Sync providers will plug into the same data model later.")
+                .child("Your tasks are stored only on this computer. Sync providers will plug into the same data model later. Notarize, when on, publishes only fingerprints.")
                 .into_any_element(),
         ]
     }
@@ -1089,6 +1113,9 @@ impl Workspace {
             Modal::Productivity => (self.render_productivity_dialog(window, cx), false),
             Modal::ConfirmRestore(path) => (self.render_confirm_restore(path, cx), false),
             Modal::ConfirmImport(path) => (self.render_confirm_import(path, cx), false),
+            Modal::Notarize(target) => (self.render_notarize_dialog(target, cx), false),
+            Modal::RecoveryPhrase => (self.render_recovery_phrase(cx), false),
+            Modal::RestorePhrase => (self.render_restore_phrase(cx), false),
         };
         Some(
             div()
@@ -1116,7 +1143,7 @@ impl Workspace {
         )
     }
 
-    fn dialog_frame(
+    pub(crate) fn dialog_frame(
         &self,
         id: &'static str,
         width: f32,
@@ -1970,7 +1997,7 @@ impl Workspace {
 // ----- productivity, restore and import dialogs -----------------------------
 
 impl Workspace {
-    fn dialog_header(
+    pub(crate) fn dialog_header(
         &self,
         title: &'static str,
         close_id: &'static str,

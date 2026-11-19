@@ -127,6 +127,8 @@ pub enum PrefPage {
     CalendarEvents,
     QuickAdd,
     Backups,
+    /// Accounts → Midnight (Notarize).
+    Midnight,
 }
 
 impl PrefPage {
@@ -142,6 +144,15 @@ impl PrefPage {
             PrefPage::CalendarEvents => "Calendar Events",
             PrefPage::QuickAdd => "Quick Add",
             PrefPage::Backups => "Backups",
+            PrefPage::Midnight => "Midnight",
+        }
+    }
+
+    /// Where the back button goes.
+    pub fn parent(self) -> PrefPage {
+        match self {
+            PrefPage::Midnight => PrefPage::Accounts,
+            _ => PrefPage::Main,
         }
     }
 }
@@ -168,6 +179,12 @@ pub enum Modal {
     ConfirmRestore(PathBuf),
     /// Add a Planify database/backup to the current data.
     ConfirmImport(PathBuf),
+    /// Confirm notarizing a task or project.
+    Notarize(crate::notary::Target),
+    /// Show the Notarize wallet's recovery phrase (after a warning).
+    RecoveryPhrase,
+    /// Replace the Notarize wallet from a recovery phrase.
+    RestorePhrase,
 }
 
 /// Reminder chosen in the add dialog, applied once the task exists.
@@ -313,6 +330,8 @@ pub struct Workspace {
     >,
     /// Description box in the details panel shown tall.
     pub description_expanded: bool,
+    /// Notarize on Midnight (`notarize_ui.rs`).
+    pub notarize: crate::notarize_ui::NotarizeUi,
     toast_counter: u64,
 
     pub title_input: Entity<InputState>,
@@ -437,6 +456,13 @@ impl Workspace {
             Theme::sync(window, cx);
         }));
 
+        // Stop the Notarize sidecar when the app quits.
+        subscriptions.push(cx.on_app_quit(|this, _| {
+            this.notarize_quit();
+            async {}
+        }));
+        let notarize = crate::notarize_ui::NotarizeUi::new(window, cx);
+
         let settings = cx.global::<Settings>().clone();
         let mut this = Self {
             store,
@@ -458,6 +484,7 @@ impl Workspace {
             productivity_range: 7,
             anchors: Default::default(),
             description_expanded: false,
+            notarize,
             toast_counter: 0,
             title_input,
             description_input,
@@ -475,6 +502,8 @@ impl Workspace {
         this.run_automatic_backup(cx);
         this.refresh_backup_list(cx);
         this.start_reminder_loop(cx);
+        // Starts nothing while Notarize is off.
+        this.notarize_sync(cx);
         this
     }
 
@@ -1092,6 +1121,15 @@ impl Workspace {
         if matches!(modal, Modal::Preferences(PrefPage::Backups)) {
             self.refresh_backup_list(cx);
         }
+        if matches!(modal, Modal::Preferences(PrefPage::Midnight))
+            && !matches!(self.modal, Some(Modal::Preferences(PrefPage::Midnight)))
+        {
+            self.notarize_load_inputs(window, cx);
+            self.notarize_refresh_status(cx);
+        }
+        if !matches!(modal, Modal::RecoveryPhrase) {
+            self.notarize.phrase = None;
+        }
         let refocus = !matches!(
             (&self.modal, &modal),
             (Some(Modal::NewProject { .. }), Modal::NewProject { .. })
@@ -1111,6 +1149,7 @@ impl Workspace {
     pub fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.modal = None;
         self.import_preview = None;
+        self.notarize.phrase = None;
         window.focus(&self.focus_handle);
         cx.notify();
     }
@@ -1129,7 +1168,14 @@ impl Workspace {
         } else if let Some(Modal::Preferences(page)) = self.modal
             && page != PrefPage::Main
         {
-            self.modal = Some(Modal::Preferences(PrefPage::Main));
+            self.modal = Some(Modal::Preferences(page.parent()));
+            cx.notify();
+        } else if matches!(
+            self.modal,
+            Some(Modal::RecoveryPhrase | Modal::RestorePhrase)
+        ) {
+            self.notarize.phrase = None;
+            self.modal = Some(Modal::Preferences(PrefPage::Midnight));
             cx.notify();
         } else if self.modal.is_some() {
             self.close_modal(window, cx);
@@ -1436,23 +1482,39 @@ impl Workspace {
                     checked,
                     shortcut,
                     danger,
+                    disabled,
                     handler,
                 } => {
                     let handler = handler.clone();
                     let color = if *danger { t.danger } else { t.text };
+                    let enabled = disabled.is_none();
+                    let label = match disabled {
+                        None => div().flex_1().child(label.clone()),
+                        Some(reason) => {
+                            div().flex_1().flex().flex_col().child(label.clone()).child(
+                                div()
+                                    .text_xs()
+                                    .text_color(t.text_muted)
+                                    .child(reason.clone()),
+                            )
+                        }
+                    };
                     entries.push(
                         div()
                             .id(("menu-item", ix))
                             .flex()
                             .items_center()
                             .gap(px(8.))
-                            .h(px(30.))
+                            .min_h(px(30.))
+                            .py(px(4.))
                             .px(px(10.))
                             .rounded(px(6.))
-                            .cursor_pointer()
                             .text_sm()
                             .text_color(color)
-                            .hover(|s| s.bg(t.element_hover))
+                            .when(enabled, |d| {
+                                d.cursor_pointer().hover(|s| s.bg(t.element_hover))
+                            })
+                            .when(!enabled, |d| d.opacity(0.55))
                             .when_some(*checked, |d, on| {
                                 d.child(
                                     div()
@@ -1464,11 +1526,14 @@ impl Workspace {
                             .when_some(*icon_name, |d, name| {
                                 d.child(icon(name, px(16.), icon_color.unwrap_or(t.text_muted)))
                             })
-                            .child(div().flex_1().child(label.clone()))
+                            .child(label)
                             .when_some(*shortcut, |d, keys| {
                                 d.child(div().text_xs().text_color(t.text_muted).child(keys))
                             })
                             .on_click(cx.listener(move |this, _, window, cx| {
+                                if !enabled {
+                                    return;
+                                }
                                 this.menu = None;
                                 handler(this, window, cx);
                                 cx.notify();

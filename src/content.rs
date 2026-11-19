@@ -196,6 +196,11 @@ impl Workspace {
                                 .icon("list", None)
                                 .shortcut("S"),
                             );
+                            if let Some(entry) = this
+                                .notarize_menu_entry(crate::notary::Target::Project(project), cx)
+                            {
+                                items.push(entry);
+                            }
                         }
                         items.push(MenuItem::Separator);
                         items.push(
@@ -1283,22 +1288,23 @@ impl Workspace {
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
                     let pos = click_point(window);
-                    this.open_menu(
-                        pos,
-                        vec![
-                            MenuItem::entry("Complete", move |this, _, cx| {
-                                this.toggle_checked(id, cx)
-                            })
+                    let mut items = vec![
+                        MenuItem::entry("Complete", move |this, _, cx| this.toggle_checked(id, cx))
                             .icon("circle-check", None),
-                            MenuItem::Separator,
-                            MenuItem::entry("Delete Task", move |this, _, cx| {
-                                this.delete_item(id, cx)
-                            })
+                        MenuItem::Separator,
+                    ];
+                    if let Some(entry) =
+                        this.notarize_menu_entry(crate::notary::Target::Task(id), cx)
+                    {
+                        items.push(entry);
+                        items.push(MenuItem::Separator);
+                    }
+                    items.push(
+                        MenuItem::entry("Delete Task", move |this, _, cx| this.delete_item(id, cx))
                             .icon("trash-2", None)
                             .danger(),
-                        ],
-                        cx,
-                    )
+                    );
+                    this.open_menu(pos, items, cx)
                 })),
             )
             .into_any_element()

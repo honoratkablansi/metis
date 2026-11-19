@@ -27,14 +27,14 @@ Items marked ✅ are built and were checked by hand in a headless session. ⏳ m
 - A fast, keyboard-first desktop task manager that **looks and is arranged like Planify**, drawn with Zed's flat, dense chrome.
 - Feature parity with Planify's core (§4).
 - **The same Preferences dialog as Planify**: the same pages, options, wording and defaults (§5).
-- Local-first and private: one SQLite file on disk, no account, no telemetry, no network calls. The one exception is `metis verify-proof`, which reads from a public Midnight indexer (Notarize, N1).
+- Local-first and private: one SQLite file on disk, no account, no telemetry, no network calls unless you enable Notarize (it then talks to a Midnight node and indexer and a local proof server). The other exception is `metis verify-proof`, which reads from a public Midnight indexer (Notarize, N1).
 - Light: starts quickly and stays idle at near-zero CPU.
 
 **Non-goals**
 - Cloud sync (Todoist / Nextcloud / CalDAV). The Accounts page is a placeholder.
 - Multiple "spaces" or databases (decided: no).
 - Collaboration and mobile (deferred).
-- Midnight integration beyond the opt-in **Notarize** feature, which is designed in [NOTARIZE.md](NOTARIZE.md) (in progress on `feat/midnight-notarize`).
+- Midnight integration beyond the opt-in **Notarize** feature (off by default), which is designed in [NOTARIZE.md](NOTARIZE.md). In the app since N3.
 
 ---
 
@@ -62,9 +62,13 @@ Items marked ✅ are built and were checked by hand in a headless session. ⏳ m
 ```
 src/
   main.rs          app init, assets + fonts, gpui-component init, Root window
-  cli.rs           command line: import-planify, restore, backup, verify-proof, notarize --dry-run
+  cli.rs           command line: import-planify, restore, backup, verify-proof, notarize
   notary.rs        Notarize: canonical snapshots, commitments, proof files, offline checks
   indexer.rs       Notarize: indexer GraphQL lookup, contract state decoding, on-chain checks
+  sidecar.rs       Notarize: JSON-RPC client for the Node sidecar (overlapping calls, notifications)
+  notarize.rs      Notarize: sidecar process management, settings → config, errors, records, resume
+  notarize_ui.rs   Notarize UI: Preferences → Midnight, dialog, details tile, status bar item
+  seed.rs          Notarize: wallet seed in the OS keyring, recovery phrase
   platform.rs      macOS native menu bar + inset traffic lights vs. drawn chrome elsewhere
   workspace.rs     Workspace view: state, actions/keymap, navigation, editing, selection,
                    drag & drop, reminder loop, menus, toasts, backup/restore/import, window frame
@@ -287,7 +291,7 @@ Opened from the status bar goal chip, the ☰/View menu, or ⋮. It shows **Toda
   - Subtasks are linked to their parent and inherit its project and section. A subtask whose parent isn't in the file is kept as a normal task, and the summary says so.
   - Labels are merged by name. Absolute reminders are kept. Deleted and trashed rows are skipped.
   - Everything runs in one transaction: a failure changes nothing. To undo an import, restore the safety backup written just before it.
-- No network access, except `metis verify-proof` reading from a Midnight indexer. ⏳ Encryption at rest.
+- No network access, except Notarize when it's turned on and `metis verify-proof` reading from a Midnight indexer. ⏳ Encryption at rest.
 
 ---
 

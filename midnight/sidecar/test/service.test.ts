@@ -46,7 +46,12 @@ function mockBackend(over: Partial<Backend> = {}) {
 
 async function session(backend: Backend, init: Record<string, unknown> | null = initParams()) {
   const logs: string[] = [];
-  const svc = createService(backend, (m) => logs.push(m));
+  const notes: { method: string; params: Record<string, unknown> }[] = [];
+  const svc = createService(
+    backend,
+    (m) => logs.push(m),
+    (method, params) => notes.push({ method, params }),
+  );
   let id = 0;
   const rpc = async (method: string, params?: unknown) => {
     const line = JSON.stringify({ jsonrpc: '2.0', id: ++id, method, ...(params === undefined ? {} : { params }) });
@@ -56,7 +61,7 @@ async function session(backend: Backend, init: Record<string, unknown> | null = 
     const r = await rpc('init', init);
     expect(r.error).toBeUndefined();
   }
-  return { rpc, svc, logs };
+  return { rpc, svc, logs, notes };
 }
 
 describe('init', () => {
@@ -143,6 +148,18 @@ describe('notarize', () => {
     expect(r).toMatchObject({ txHash: 'aa', txId: 'bb', blockHeight: 42, blockTimeMs: 1_795_000_000_000 });
     expect(r.timingsMs).toEqual({ sync: expect.any(Number), total: expect.any(Number) });
     expect(m.backend.isNotarized).toHaveBeenCalledWith(CONTRACT, Uint8Array.from(Buffer.from(C1, 'hex')));
+  });
+
+  it('sends a submitted notification with the hash before the answer', async () => {
+    const m = mockBackend({
+      notarize: vi.fn(async (_c: string, _k: Uint8Array, onSubmitted?: (tx: { txHash: string; txId: string }) => void) => {
+        onSubmitted?.({ txHash: 'aa', txId: 'bb' });
+        return { txHash: 'aa', txId: 'bb', blockHeight: 42 };
+      }),
+    });
+    const { rpc, notes } = await session(m.backend);
+    expect((await rpc('notarize', { commitment: C1 })).result).toMatchObject({ txHash: 'aa', blockHeight: 42 });
+    expect(notes).toEqual([{ method: 'submitted', params: { commitment: C1, txHash: 'aa', txId: 'bb' } }]);
   });
 
   it('checks membership first and does not submit a known commitment', async () => {

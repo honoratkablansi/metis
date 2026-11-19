@@ -46,6 +46,12 @@ export type TxInfo = {
   timingsMs?: Record<string, number>;
 };
 
+/** A transaction handed to the node, not yet in a block. */
+export type SubmittedTx = { txHash: string; txId: string };
+
+/** Sends a JSON-RPC notification (no id, no answer) to Metis. */
+export type Notify = (method: string, params: Record<string, unknown>) => void;
+
 /** What the sidecar needs from Midnight. `main.ts` wires the real one. */
 export interface Backend {
   start(config: Config, seed: Uint8Array): Promise<{ address: string }>;
@@ -55,7 +61,11 @@ export interface Backend {
   proofServerUp(): Promise<boolean>;
   /** `null`: no contract at that address. */
   isNotarized(contractAddress: string, commitment: Uint8Array): Promise<boolean | null>;
-  notarize(contractAddress: string, commitment: Uint8Array): Promise<TxInfo>;
+  /**
+   * Submit and wait until the transaction is in a block. `onSubmitted` is
+   * called once the transaction is handed to the node, before inclusion.
+   */
+  notarize(contractAddress: string, commitment: Uint8Array, onSubmitted?: (tx: SubmittedTx) => void): Promise<TxInfo>;
   registerDust(): Promise<{ txId: string; utxos: number } | undefined>;
   deploy(): Promise<TxInfo & { contractAddress: string }>;
   stop(): Promise<void>;
@@ -189,7 +199,7 @@ export type Service = {
   close(): Promise<void>;
 };
 
-export function createService(backend: Backend, log: (msg: string) => void = () => {}): Service {
+export function createService(backend: Backend, log: (msg: string) => void = () => {}, notify: Notify = () => {}): Service {
   let config: Config | null = null;
   let address: string | null = null;
   let starting: Promise<void> | null = null;
@@ -335,7 +345,12 @@ export function createService(backend: Backend, log: (msg: string) => void = () 
         }
         await proofServer(c);
         try {
-          const tx = await backend.notarize(contract, commitment);
+          // Tell Metis the transaction hash before waiting for inclusion, so
+          // it can look the transaction up if either side restarts meanwhile.
+          const commitmentHex = Buffer.from(commitment).toString('hex');
+          const tx = await backend.notarize(contract, commitment, (s) =>
+            notify('submitted', { commitment: commitmentHex, txHash: s.txHash, txId: s.txId }),
+          );
           const done = Date.now();
           log(`notarized in block ${tx.blockHeight} (tx ${tx.txHash})`);
           return {

@@ -18,6 +18,9 @@
 //   NODE_URL          default ws://127.0.0.1:19944
 //   INDEXER_URL       default http://127.0.0.1:18088/api/v4/graphql
 //   PROOF_SERVER_URL  default http://127.0.0.1:16300
+//   SIDECAR_MAIN      the sidecar's main.js to run (e.g. midnight/sidecar/bundle/main.js
+//                     from `npm run bundle`); default: `npm run build`, then dist/main.js
+//   SIDECAR_ONLY=1    run only part 1 (no cargo build, no Metis)
 //   KEEP_TMP=1        keep the temporary directory
 
 import { spawn, spawnSync } from 'node:child_process';
@@ -31,6 +34,8 @@ import { fileURLToPath } from 'node:url';
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, '..', '..');
 const sidecarDir = join(repo, 'midnight', 'sidecar');
+const sidecarMain = process.env.SIDECAR_MAIN ? resolve(process.env.SIDECAR_MAIN) : join(sidecarDir, 'dist', 'main.js');
+const sidecarOnly = process.env.SIDECAR_ONLY === '1';
 const env = {
   wallets: process.env.WALLETS ?? join(here, 'wallets.json'),
   wallet: process.env.WALLET ?? 'A',
@@ -75,6 +80,15 @@ async function health() {
 }
 
 function build() {
+  if (process.env.SIDECAR_MAIN) {
+    if (!existsSync(sidecarMain)) die(`no sidecar at ${sidecarMain}`);
+    say(`sidecar: ${sidecarMain}`);
+  } else buildSidecar();
+  if (sidecarOnly) return null;
+  return buildMetis();
+}
+
+function buildSidecar() {
   if (!existsSync(join(sidecarDir, 'node_modules'))) {
     say('sidecar: npm ci');
     if (spawnSync('npm', ['ci', '--no-fund', '--no-audit'], { cwd: sidecarDir, stdio: 'inherit' }).status !== 0) die('npm ci failed');
@@ -83,6 +97,9 @@ function build() {
   if (spawnSync('npm', ['run', 'build', '--silent'], { cwd: sidecarDir, stdio: ['ignore', 'ignore', 'inherit'] }).status !== 0) {
     die('sidecar build failed');
   }
+}
+
+function buildMetis() {
   if (process.env.METIS_BIN) return resolve(process.env.METIS_BIN);
   say('metis: cargo build');
   const r = spawnSync('cargo', ['build', '--message-format=json-render-diagnostics'], {
@@ -112,7 +129,7 @@ function walletSeed() {
 
 class Sidecar {
   constructor() {
-    this.child = spawn('node', [join(sidecarDir, 'dist', 'main.js')], { stdio: ['pipe', 'pipe', 'pipe'] });
+    this.child = spawn('node', [sidecarMain], { stdio: ['pipe', 'pipe', 'pipe'] });
     this.nextId = 1;
     this.waiting = new Map();
     this.stderr = [];
@@ -249,7 +266,7 @@ async function metisLeg(bin, seed, contract, tmp) {
   const proof = join(tmp, 'task.metis-proof.json');
   say('metis notarize --dev-sidecar');
   const t = Date.now();
-  const n = metis(bin, dataDir, ['notarize', '--task', String(id), '--dev-sidecar', join(sidecarDir, 'dist', 'main.js'), '--dev-config', config, '--out', proof]);
+  const n = metis(bin, dataDir, ['notarize', '--task', String(id), '--dev-sidecar', sidecarMain, '--dev-config', config, '--out', proof]);
   const notarizeMs = Date.now() - t;
   console.log(n.out.trim().replace(/^/gm, '      '));
   check(n.code === 0 && existsSync(proof), 'metis notarize --dev-sidecar', `${notarizeMs} ms${n.code === 0 ? '' : `; ${n.err.trim().split('\n').filter((l) => !l.startsWith('[metis-sidecar]')).join(' / ')}`}`);
@@ -306,23 +323,25 @@ try {
   const built = build();
   // The cargo target dir may be shared with other checkouts: use a private copy.
   const bin = join(tmp, 'metis');
-  copyFileSync(built, bin);
-  chmodSync(bin, 0o755);
+  if (built) {
+    copyFileSync(built, bin);
+    chmodSync(bin, 0o755);
+  }
   const { seed, address } = walletSeed();
   say(`wallet ${env.wallet}: ${address}`);
 
   const a = await sidecarLeg(seed, tmp);
-  const b = await metisLeg(bin, seed, a.contract, tmp);
+  const b = sidecarOnly ? null : await metisLeg(bin, seed, a.contract, tmp);
 
   console.log('\nSummary');
   console.log(`  contract        ${a.contract}`);
   console.log(`  sidecar tx      ${a.tx?.txHash} (block ${a.tx?.blockHeight})`);
-  console.log(`  metis tx        ${b.proof.tx_hash} (block ${b.proof.block_height}, ${new Date(b.proof.block_time_ms).toISOString()})`);
+  if (b) console.log(`  metis tx        ${b.proof.tx_hash} (block ${b.proof.block_height}, ${new Date(b.proof.block_time_ms).toISOString()})`);
   console.log(`  wallet sync     ${a.timings.syncMs} ms`);
   console.log(`  deploy          ${a.timings.deployMs} ms`);
   console.log(`  notarize        ${a.timings.notarizeMs} ms: ${JSON.stringify(a.timings.notarize)}`);
   console.log(`  repeat check    ${a.timings.repeatMs} ms`);
-  console.log(`  metis notarize  ${b.notarizeMs} ms (process start, sync, prove, submit, inclusion)`);
+  if (b) console.log(`  metis notarize  ${b.notarizeMs} ms (process start, sync, prove, submit, inclusion)`);
   console.log(`  fees paid       deploy ${a.deployFee}, notarize ${a.tx?.feePaid} (SPECK, from the indexer)`);
   console.log(failures === 0 ? '\nALL PASSED' : `\n${failures} FAILED`);
 } finally {
