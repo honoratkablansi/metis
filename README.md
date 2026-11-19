@@ -23,10 +23,19 @@ and makes no network calls.
 | Board | Task details |
 |---|---|
 | ![Board view](docs/screenshots/board.png) | ![Task details](docs/screenshots/details.png) |
-| **Quick Add** | **Scheduled (dark)** |
-| ![Quick Add](docs/screenshots/quick-add.png) | ![Scheduled view, dark theme](docs/screenshots/scheduled-dark.png) |
+| **Quick Add** | **Scheduled** |
+| ![Quick Add](docs/screenshots/quick-add.png) | ![Scheduled view](docs/screenshots/scheduled.png) |
 
-## Run
+## Download
+
+Each [release](https://github.com/honoratkablansi/metis/releases) has a Linux
+`.AppImage` and a Windows `.exe`.
+
+```sh
+chmod +x metis-*-x86_64.AppImage && ./metis-*-x86_64.AppImage
+```
+
+## Build from source
 
 ```sh
 nix-shell --run 'cargo run --release'   # run

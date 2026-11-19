@@ -1,9 +1,9 @@
 //! Platform-specific window chrome.
 //!
 //! - **macOS:** native menu bar and the system traffic lights, inset into the
-//!   sidebar header (Zed's approach). Metis draws no window buttons and no ☰ menu.
-//! - **Linux / Windows:** client-side decorations; Metis draws round window
-//!   buttons (Planify style) and offers the ☰ application menu.
+//!   title bar (Zed's approach). Metis draws no window buttons and no ☰ menu.
+//! - **Linux / Windows:** Metis draws the title bar, its window buttons and the
+//!   ☰ application menu (see `title_bar.rs`).
 //!
 //! The menus are installed on every platform: macOS shows them in the menu
 //! bar, the other platforms keep them for the key-binding hints.
@@ -28,8 +28,8 @@ pub fn titlebar_options() -> TitlebarOptions {
     TitlebarOptions {
         title: Some("Metis".into()),
         appears_transparent: true,
-        // Centred vertically in the 46px sidebar header.
-        traffic_light_position: NATIVE_CHROME.then(|| point(px(14.), px(15.))),
+        // Centred vertically in the 34px title bar (as in Zed).
+        traffic_light_position: NATIVE_CHROME.then(|| point(px(9.), px(10.))),
     }
 }
 

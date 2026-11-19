@@ -24,7 +24,6 @@ use gpui::{
 use gpui_component::date_picker::{DatePickerEvent, DatePickerState};
 use gpui_component::input::{InputEvent, InputState};
 
-use crate::platform::NATIVE_CHROME;
 use crate::settings::{AUTO_REMINDER_CHOICES, CompleteTask, Settings};
 use crate::store::{DueReminder, Id, Item, Store, ViewStyle};
 use crate::theme::Theme;
@@ -1743,7 +1742,7 @@ impl Render for Workspace {
                 let panel = self.render_detail_panel(window, cx);
                 div()
                     .absolute()
-                    .top_0()
+                    .top(crate::title_bar::TITLE_BAR_HEIGHT)
                     .left_0()
                     .right_0()
                     .bottom(px(if settings.show_status_bar { 26. } else { 0. }))
@@ -1907,6 +1906,7 @@ impl Render for Workspace {
                     },
                 )
             })
+            .child(self.render_title_bar(window, cx))
             .child(main)
             .when(settings.show_status_bar, |d| {
                 d.child(self.render_status_bar(window, cx))
@@ -1938,51 +1938,21 @@ impl Workspace {
             .id(id)
             .flex_1()
             .h_full()
+            // Windows hit-tests this as the caption (move, snap, double-click).
+            .window_control_area(gpui::WindowControlArea::Drag)
             .on_mouse_down(MouseButton::Left, |ev, window, cx| {
-                if ev.click_count == 2 {
-                    window.zoom_window();
-                } else {
-                    window.start_window_move();
+                if cfg!(not(windows)) {
+                    if ev.click_count == 2 {
+                        window.zoom_window();
+                    } else {
+                        window.start_window_move();
+                    }
                 }
                 cx.stop_propagation();
             })
             .on_mouse_down(MouseButton::Right, |ev, window, _| {
                 window.show_window_menu(ev.position);
             })
-    }
-
-    /// Planify-style round window buttons (only when we draw the chrome).
-    pub fn window_controls(&self, window: &Window, cx: &mut Context<Self>) -> Option<gpui::Div> {
-        if NATIVE_CHROME || !matches!(window.window_decorations(), Decorations::Client { .. }) {
-            return None;
-        }
-        Some(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .pl(px(8.))
-                .child(
-                    ui::window_button("win-min", "minus", cx)
-                        .on_click(|_, window, _| window.minimize_window()),
-                )
-                .child(
-                    ui::window_button(
-                        "win-max",
-                        if window.is_maximized() {
-                            "copy"
-                        } else {
-                            "square"
-                        },
-                        cx,
-                    )
-                    .on_click(|_, window, _| window.zoom_window()),
-                )
-                .child(
-                    ui::window_button("win-close", "x", cx)
-                        .on_click(|_, window, _| window.remove_window()),
-                ),
-        )
     }
 }
 

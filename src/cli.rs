@@ -52,9 +52,11 @@ pub fn run(args: &[String]) -> Option<i32> {
 }
 
 /// Ask on the terminal; returns the lower-cased first letter of the answer.
-/// `None` when there is no terminal to ask on.
+/// `None` when there is no terminal to ask on. Release builds on Windows never
+/// ask: they are GUI apps, so the shell does not wait for them and would read
+/// the answer itself. The caller then asks for `--replace`/`--skip-existing`/`--yes`.
 fn ask(question: &str) -> Option<char> {
-    if !std::io::stdin().is_terminal() {
+    if cfg!(all(windows, not(debug_assertions))) || !std::io::stdin().is_terminal() {
         return None;
     }
     print!("{question} ");

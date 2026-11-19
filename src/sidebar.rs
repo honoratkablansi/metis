@@ -1,4 +1,4 @@
-//! Planify's sidebar: header (search · title · menu), filter cards and the
+//! Planify's sidebar: filter cards and the
 //! "On This Computer" project list, drawn as a Zed side panel.
 
 use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div, prelude::*, px, relative};
@@ -6,8 +6,8 @@ use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div, prelude::
 use crate::settings::{Settings, view_icon, view_title};
 use crate::store::Id;
 use crate::theme::{filter_color, item_color};
-use crate::ui::{self, MenuItem, icon, theme};
-use crate::workspace::{DraggedTasks, Modal, PrefPage, View, Workspace, click_point};
+use crate::ui::{self, icon, theme};
+use crate::workspace::{DraggedTasks, Modal, View, Workspace};
 
 impl Workspace {
     pub fn render_sidebar(
@@ -17,76 +17,6 @@ impl Workspace {
     ) -> impl IntoElement {
         let t = theme(cx).clone();
         let settings = cx.global::<Settings>().clone();
-
-        let header = div()
-            .flex()
-            .items_center()
-            .h(px(46.))
-            .px(px(8.))
-            // macOS: leave room for the inset traffic lights.
-            .when(crate::platform::NATIVE_CHROME, |d| {
-                d.pl(crate::platform::TRAFFIC_LIGHT_INSET)
-            })
-            .gap(px(4.))
-            .flex_shrink_0()
-            .child(
-                ui::icon_button("sidebar-search", "search", cx)
-                    .tooltip(|w, cx| tooltip("Quick Find  Ctrl+F", w, cx))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_modal(Modal::QuickFind, window, cx)
-                    })),
-            )
-            .child(
-                Workspace::drag_region("sidebar-drag")
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(t.text)
-                            .child("Metis"),
-                    ),
-            )
-            // macOS has the native menu bar instead of the ☰ menu.
-            .when(!crate::platform::NATIVE_CHROME, |d| {
-                d.child(
-                    ui::icon_button("sidebar-menu", "menu", cx).on_click(cx.listener(
-                        |this, _, window, cx| {
-                            let pos = click_point(window);
-                            this.open_menu(
-                                pos,
-                                vec![
-                                    MenuItem::entry("Preferences", |this, window, cx| {
-                                        this.open_modal(
-                                            Modal::Preferences(PrefPage::Main),
-                                            window,
-                                            cx,
-                                        )
-                                    })
-                                    .shortcut("Ctrl+,"),
-                                    MenuItem::entry(
-                                        "Summary & Productivity",
-                                        |this, window, cx| {
-                                            this.open_modal(Modal::Productivity, window, cx)
-                                        },
-                                    ),
-                                    MenuItem::Separator,
-                                    MenuItem::entry("Keyboard Shortcuts", |this, window, cx| {
-                                        this.open_modal(Modal::Shortcuts, window, cx)
-                                    })
-                                    .shortcut("F1"),
-                                    MenuItem::entry("About Metis", |this, window, cx| {
-                                        this.open_modal(Modal::About, window, cx)
-                                    }),
-                                ],
-                                cx,
-                            );
-                        },
-                    )),
-                )
-            });
 
         let views: Vec<String> = settings.views_order_visible.clone();
         let filters: AnyElement = if settings.filters_list_view {
@@ -171,13 +101,12 @@ impl Workspace {
             .bg(t.panel)
             .border_r_1()
             .border_color(t.border)
-            .child(header)
             .child(
                 div()
                     .id("sidebar-scroll")
                     .flex_1()
                     .overflow_y_scroll()
-                    .pt(px(6.))
+                    .pt(px(10.))
                     .pb(px(12.))
                     .child(filters)
                     .child(source_header)

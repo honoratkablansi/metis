@@ -3,6 +3,10 @@
 //! Planify's layout and feature set, Zed's window chrome, built with GPUI and
 //! gpui-component.
 
+// Release builds on Windows are GUI apps: no console window behind Metis.
+// `attach_parent_console` keeps CLI output working from a terminal.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod board;
 mod cli;
 mod content;
@@ -17,6 +21,7 @@ mod sidebar;
 mod status_bar;
 mod store;
 mod theme;
+mod title_bar;
 mod ui;
 mod workspace;
 
@@ -54,7 +59,23 @@ impl AssetSource for Assets {
     }
 }
 
+/// When started from a terminal on Windows, write to that terminal.
+/// A GUI-subsystem process has no console of its own, so without this the
+/// CLI commands and logs would print nothing. Fails quietly when launched
+/// from Explorer or a shortcut.
+#[cfg(windows)]
+fn attach_parent_console() {
+    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+    // SAFETY: plain Win32 call with a constant argument.
+    unsafe {
+        AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
 fn main() {
+    #[cfg(windows)]
+    attach_parent_console();
+
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
