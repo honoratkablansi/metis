@@ -10,6 +10,10 @@ use crate::store::Store;
 use crate::theme::{ACCENTS, Appearance, accent_hex, filter_color, item_color};
 use crate::ui::{self, MenuItem, combo_value, group, icon, pref_row, stepper, switch, theme};
 use crate::workspace::{Modal, PrefPage, Workspace, click_point};
+use gpui_component::Disableable as _;
+use gpui_component::Sizable as _;
+use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::input::Input;
 
 type W = Workspace;
 
@@ -264,7 +268,7 @@ impl Workspace {
                         "p-backups",
                         "hard-drive-download",
                         "Backups",
-                        Some("Backup and restore your data".into()),
+                        Some("Backup, restore, import from Planify".into()),
                         PrefPage::Backups,
                         cx,
                     ),
@@ -860,20 +864,29 @@ impl Workspace {
         } else {
             self.backups
                 .iter()
-                .take(8)
+                .take(10)
                 .enumerate()
                 .map(|(ix, name)| {
+                    let path = Workspace::backup_dir(cx).join(name);
                     pref_row(
                         ("backup", ix),
                         name.clone(),
                         None,
-                        icon("file-text", px(14.), t.text_muted),
+                        Button::new(("restore", ix))
+                            .label("Restore")
+                            .small()
+                            .ghost()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.modal = Some(Modal::ConfirmRestore(path.clone()));
+                                cx.notify();
+                            })),
                         cx,
                     )
                     .into_any_element()
                 })
                 .collect()
         };
+        let planify_db = crate::import::find_planify_db();
         vec![
             group(
                 None,
@@ -926,6 +939,64 @@ impl Workspace {
                 .into_any_element(),
             group(Some("Recent Backups"), backups, cx).into_any_element(),
             div()
+                .flex()
+                .justify_end()
+                .child(
+                    Button::new("restore-file")
+                        .label("Restore from File…")
+                        .small()
+                        .outline()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.pick_file("Restore", Modal::ConfirmRestore, cx)
+                        })),
+                )
+                .into_any_element(),
+            group(
+                Some("Import from Planify"),
+                vec![
+                    pref_row(
+                        "planify-db",
+                        "Planify on this computer",
+                        Some(
+                            planify_db
+                                .as_ref()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_else(|| "No Planify database found".into())
+                                .as_str(),
+                        ),
+                        Button::new("planify-import-db")
+                            .label("Import")
+                            .small()
+                            .primary()
+                            .disabled(planify_db.is_none())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(path) = planify_db.clone() {
+                                    this.modal = Some(Modal::ConfirmImport(path));
+                                    cx.notify();
+                                }
+                            })),
+                        cx,
+                    )
+                    .into_any_element(),
+                    pref_row(
+                        "planify-file",
+                        "Planify backup or database file",
+                        Some("A .json backup from Planify's Backups page, or a database.db"),
+                        Button::new("planify-import-file")
+                            .label("Choose File…")
+                            .small()
+                            .outline()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.pick_file("Import", Modal::ConfirmImport, cx)
+                            })),
+                        cx,
+                    )
+                    .into_any_element(),
+                ],
+                cx,
+            )
+            .into_any_element(),
+            div()
                 .px(px(4.))
                 .text_xs()
                 .text_color(t.text_muted)
@@ -969,6 +1040,9 @@ impl Workspace {
             }
             Modal::Shortcuts => (self.render_shortcuts(cx), false),
             Modal::About => (self.render_about(cx), false),
+            Modal::Productivity => (self.render_productivity_dialog(window, cx), false),
+            Modal::ConfirmRestore(path) => (self.render_confirm_restore(path, cx), false),
+            Modal::ConfirmImport(path) => (self.render_confirm_import(path, cx), false),
         };
         Some(
             div()
@@ -1036,7 +1110,7 @@ impl Workspace {
     ) -> AnyElement {
         let t = theme(cx).clone();
         let s = cx.global::<Settings>().clone();
-        let text = self.quick_input.read(cx).text().to_string();
+        let text = self.quick_input.read(cx).value().to_string();
         let parsed =
             crate::quick_parse::parse(&text, crate::store::today(), s.smart_date_recognition);
         let target = parsed
@@ -1088,7 +1162,12 @@ impl Workspace {
                             .border_2()
                             .border_color(t.priority_color(prio)),
                     )
-                    .child(div().flex_1().text_base().child(self.quick_input.clone())),
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_base()
+                            .child(Input::new(&self.quick_input).appearance(false)),
+                    ),
             )
             .child(
                 div()
@@ -1198,7 +1277,11 @@ impl Workspace {
                     .border_b_1()
                     .border_color(t.border_variant)
                     .child(icon("search", px(16.), t.text_muted))
-                    .child(div().flex_1().child(self.find_input.clone())),
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.find_input).appearance(false)),
+                    ),
             )
             .child(
                 div()
@@ -1247,7 +1330,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = theme(cx).clone();
-        let can_submit = !self.name_input.read(cx).text().trim().is_empty();
+        let can_submit = !self.name_input.read(cx).value().trim().is_empty();
         self.dialog_frame("name-dialog", 420., cx)
             .child(
                 div()
@@ -1268,7 +1351,7 @@ impl Workspace {
                     .border_1()
                     .border_color(t.accent)
                     .bg(t.background)
-                    .child(self.name_input.clone()),
+                    .child(Input::new(&self.name_input).appearance(false)),
             )
             .when_some(color, |d, current| {
                 d.child(
@@ -1336,7 +1419,7 @@ impl Workspace {
     }
 
     pub fn submit_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name = self.name_input.read(cx).text().trim().to_string();
+        let name = self.name_input.read(cx).value().trim().to_string();
         if name.is_empty() {
             return;
         }
@@ -1525,7 +1608,7 @@ pub struct SearchResult {
 impl Workspace {
     fn search_results(&self, cx: &mut Context<Self>) -> Vec<SearchResult> {
         let t = theme(cx).clone();
-        let query = self.find_input.read(cx).text().to_lowercase();
+        let query = self.find_input.read(cx).value().to_lowercase();
         let matches = |s: &str| query.is_empty() || s.to_lowercase().contains(&query);
         let mut out = Vec::new();
         for v in ALL_VIEWS {
@@ -1614,5 +1697,231 @@ impl Workspace {
                 }
             }
         }
+    }
+}
+
+// ----- productivity, restore and import dialogs -----------------------------
+
+impl Workspace {
+    fn dialog_header(
+        &self,
+        title: &'static str,
+        close_id: &'static str,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        div()
+            .flex()
+            .items_center()
+            .h(px(46.))
+            .px(px(12.))
+            .flex_shrink_0()
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .justify_center()
+                    .text_sm()
+                    .font_weight(FontWeight::BOLD)
+                    .child(title),
+            )
+            .child(
+                ui::icon_button(close_id, "x", cx)
+                    .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx))),
+            )
+    }
+
+    fn render_productivity_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let body = self.render_productivity(window, cx);
+        self.dialog_frame("productivity", 760., cx)
+            .max_h(px(720.))
+            .bg(theme(cx).background)
+            .child(self.dialog_header("Summary & Productivity", "productivity-close", cx))
+            .child(
+                div()
+                    .id("productivity-scroll")
+                    .overflow_y_scroll()
+                    .px(px(16.))
+                    .pb(px(16.))
+                    .child(body),
+            )
+            .into_any_element()
+    }
+
+    fn confirm_buttons(
+        &self,
+        action: &'static str,
+        danger: bool,
+        on_confirm: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let confirm = Button::new("confirm-ok")
+            .label(action)
+            .on_click(cx.listener(move |this, _, window, cx| on_confirm(this, window, cx)));
+        div()
+            .flex()
+            .justify_end()
+            .gap(px(8.))
+            .p(px(16.))
+            .child(
+                Button::new("confirm-cancel")
+                    .label("Cancel")
+                    .ghost()
+                    .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx))),
+            )
+            .child(if danger {
+                confirm.danger()
+            } else {
+                confirm.primary()
+            })
+    }
+
+    fn render_confirm_restore(
+        &mut self,
+        path: std::path::PathBuf,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = theme(cx).clone();
+        // Preview the backup before touching anything.
+        let preview = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+        let count = |key: &str| {
+            preview
+                .as_ref()
+                .and_then(|v| v.get(key))
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0)
+        };
+        let valid = preview.as_ref().is_some_and(|v| {
+            v.get("version")
+                .and_then(|x| x.as_i64())
+                .is_some_and(|n| (1..=2).contains(&n))
+        });
+        let summary = if valid {
+            format!(
+                "{} projects · {} sections · {} tasks · {} labels",
+                count("projects"),
+                count("sections"),
+                count("items"),
+                count("labels")
+            )
+        } else {
+            "This file is not a Metis backup.".to_string()
+        };
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let target = path.clone();
+        self.dialog_frame("confirm-restore", 460., cx)
+            .child(self.dialog_header("Restore Backup", "restore-close", cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .px(px(16.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(icon("history", px(20.), t.accent))
+                            .child(div().text_sm().font_weight(FontWeight::BOLD).child(name)),
+                    )
+                    .child(div().text_sm().text_color(if valid { t.text } else { t.danger }).child(summary))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .p(px(10.))
+                            .rounded(px(8.))
+                            .bg(t.danger.opacity(0.1))
+                            .child(icon("triangle-alert", px(16.), t.danger))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(t.text)
+                                    .child("This replaces all current projects, tasks and labels. A backup of your current data is saved first, so you can restore it again from the list."),
+                            ),
+                    ),
+            )
+            .child(if valid {
+                self.confirm_buttons("Restore", true, move |this, window, cx| this.restore_backup(target.clone(), window, cx), cx)
+            } else {
+                div().flex().justify_end().p(px(16.)).child(
+                    Button::new("restore-invalid-close")
+                        .label("Close")
+                        .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx))),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_confirm_import(
+        &mut self,
+        path: std::path::PathBuf,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = theme(cx).clone();
+        let preview = crate::import::read_planify_file(&path);
+        let (summary, ok) = match &preview {
+            Ok(d) => (
+                format!(
+                    "{} projects · {} sections · {} tasks · {} labels · {} reminders",
+                    d.projects.iter().filter(|p| !p.inbox).count(),
+                    d.sections.len(),
+                    d.items.len(),
+                    d.labels.len(),
+                    d.reminders.len()
+                ),
+                true,
+            ),
+            Err(err) => (format!("{err:#}"), false),
+        };
+        let target = path.clone();
+        self.dialog_frame("confirm-import", 480., cx)
+            .child(self.dialog_header("Import from Planify", "import-close", cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .px(px(16.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(icon("file-up", px(20.), t.accent))
+                            .child(div().text_xs().text_color(t.text_muted).truncate().child(path.display().to_string())),
+                    )
+                    .child(div().text_sm().text_color(if ok { t.text } else { t.danger }).child(summary))
+                    .when(ok, |d| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(t.text_muted)
+                                .child("Planify's Inbox tasks go to your Inbox; other projects are added next to yours. Labels with the same name are merged. Your existing data is not changed, and the Planify file is only read."),
+                        )
+                    }),
+            )
+            .child(if ok {
+                self.confirm_buttons("Import", false, move |this, window, cx| this.import_planify(target.clone(), window, cx), cx)
+            } else {
+                div().flex().justify_end().p(px(16.)).child(
+                    Button::new("import-invalid-close")
+                        .label("Close")
+                        .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx))),
+                )
+            })
+            .into_any_element()
     }
 }

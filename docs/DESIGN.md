@@ -4,8 +4,9 @@
 > **Layout, features and preferences modelled on [Planify](https://github.com/alainm23/planify). Window chrome (side panel, header, status bar) modelled on [Zed](https://github.com/zed-industries/zed).**
 > Stack: Rust + GPUI. Local-first and private. No network sync in v1.
 
-Status: v0.2 (2026-11-18). This version describes the first implementation on
-branch `feat/gpui-planify-layout`. Items marked ✅ are built and were checked
+Status: v0.3 (2026-11-19), branch `feat/gpui-component` (built on
+`feat/gpui-planify-layout`). v0.3 adopts gpui-component, clears M4, and adds
+restore, Planify import and the productivity summary. Items marked ✅ are built and were checked
 by hand in a headless session. ⏳ marks planned work.
 
 ---
@@ -31,9 +32,10 @@ by hand in a headless session. ⏳ marks planned work.
 
 | Concern | Choice | Notes |
 |---|---|---|
-| UI framework | `gpui = "=0.2.2"` (crates.io) | Official upstream, version pinned. `gpui-component` was rejected because it depends on a fork (`gpui-pre`). |
-| Components | Home-grown helpers in `src/ui.rs` (icon button, switch, radio, checkbox, preference row/group, stepper, popover menu) | Modelled on Zed's `ui` crate. |
-| Text input | `src/text_input.rs`, adapted from GPUI's `examples/input.rs` (Apache-2.0) | Single-line. Emits `Submit` / `Cancel` / `Changed`. |
+| UI framework | `gpui = "=0.2.2"` (crates.io) | Official upstream, version pinned. |
+| Components | **`gpui-component = "=0.5.1"`**: Input (single and multi-line), DatePicker/Calendar, Switch, Button, BarChart, Progress, Root | 0.5.1 is the last release built on official `gpui 0.2.x`. 0.6+ moved to the `gpui-pre` fork (a Zed snapshot); moving there would mean porting the whole app. Its theme is synced to the Metis palette (`Theme::apply_to_components`). |
+| Own helpers | `src/ui.rs`: icon button, radio/checkbox indicators, preference row/group, stepper, popover menu | Modelled on Zed's `ui` crate, for things gpui-component styles differently. |
+| Notifications | `notify-rust` | Desktop notifications for reminders, plus an in-app toast. |
 | Storage | SQLite via `rusqlite` (bundled) | The whole dataset is cached in memory and every write goes straight to SQLite. |
 | Dates | `chrono` + a hand-written natural-language parser (`src/quick_parse.rs`) | |
 | Settings | `serde` JSON at `$XDG_CONFIG_HOME/metis/settings.json` | Mirrors Planify's GSettings schema. Missing keys fall back to Planify's defaults. |
@@ -51,8 +53,12 @@ Linux/Android and wired in through `[patch.crates-io]`.
 ```
 src/
   main.rs          app init, assets + fonts, key bindings, window (client-side decorations)
-  workspace.rs     Workspace view: state, actions/keymap, navigation, editing, menus, toasts,
-                   backups, window frame + resize edges, window controls
+  workspace.rs     Workspace view: state, actions/keymap, navigation, editing, selection,
+                   drag & drop, reminders loop, menus, toasts, backups/restore/import, window frame
+  platform.rs      macOS native menu bar + inset traffic lights vs. drawn chrome elsewhere
+  board.rs         Board (kanban) view
+  productivity.rs  Summary & Productivity dialog
+  import.rs        Planify importer (database or backup JSON) (+ unit tests)
   sidebar.rs       Planify sidebar: header, filter cards / list, "On This Computer"
   content.rs       content header, all views, task row, inline task card, details panel, Quick Add submit
   preferences.rs   Preferences dialog (all pages) + Quick Add, Quick Find, New Project/Section,
@@ -62,7 +68,6 @@ src/
   settings.rs      Settings (Planify schema), view ids/titles/icons
   theme.rs         Light / Dark / Dark Blue palettes, accents, priority & filter colours
   quick_parse.rs   natural-language parser (+ unit tests)
-  text_input.rs    single-line input
   ui.rs            component helpers, popover menu model
 ```
 
@@ -257,7 +262,7 @@ Workspace (single GPUI Entity, Render)
 
 ## 7. Testing
 
-- `nix-shell --run 'cargo test'`: store (seeding, add/complete/delete, subtask cascade, labels round-trip, new-task position) and parser (full example, weekdays/relative dates, smart dates off, non-priority `p` words).
+- `nix-shell --run 'cargo test'`: 19 tests. Store (seeding, add/complete/delete, due times, subtask cascade, labels, new-task position, move/reorder, explicit and automatic reminders, backup→restore round trip, rejection of bad backups, productivity counts and streak), parser (dates, weekdays, relative dates, times, smart dates off), and Planify import (a database using Planify's real schema, and a backup JSON).
 - `cargo clippy --all-targets` is clean.
 - **Manual UI check (headless):** headless sway + lavapipe (software Vulkan) + grim screenshots, with a persistent virtual keyboard and pointer for input. Checked: navigation, inline card editing (title/priority/date), Quick Add parsing and submit, Scheduled grouping, completion toast, Quick Find, every Preferences page, theme switching, list view for filters, details sidebar, and data/settings surviving a restart.
 - ⏳ GPUI `TestAppContext` tests for workspace behaviour.
@@ -272,14 +277,55 @@ Workspace (single GPUI Entity, Render)
 | **M1** | Planify layout + Zed chrome: sidebar, header, window controls/resize, status bar, modals, popovers, keymap | ✅ (command palette ⏳) |
 | **M2** | Store + SQLite, Inbox, projects/sections, create/edit/complete/delete, completion undo | ✅ (full undo/redo ⏳) |
 | **M3** | Dates, priority, labels, pin, subtasks; Today/Scheduled/Labels/Pinboard/Completed + filters; details sidebar | ✅ (times, recurrence ⏳) |
-| **M4** | Quick Add NL, Quick Find ✅; drag & drop, multi-select, board view, reminders ⏳ | partly done |
-| **M5** | Preferences ✅, backups ✅; restore, productivity summary, packaging (Flatpak/AppImage, dmg, msi) ⏳ | partly done |
+| **M4** | Quick Add NL (now with times), Quick Find, drag & drop, multi-select with bulk actions, board view, reminders (explicit + automatic, desktop notifications) | ✅ |
+| **M5** | Preferences, backups, restore from backup, import from Planify, productivity summary ✅; packaging (Flatpak/AppImage, dmg, msi) ⏳ | mostly done |
 
 ---
 
-## 9. Open questions
-1. **Component library:** keep the home-grown helpers, or adopt `gpui-component` (and its `gpui-pre` fork) for a real date picker and multi-line/rich text? This becomes pressing with due times and Markdown descriptions.
-2. **Zed docks vs Planify panels:** keep the details panel as a simple right column, or move to Zed's `Dock`/`Panel` model (resizable, with bottom-dock room for history)?
-3. **Multiple "spaces":** support separate database files (e.g. Work and Personal)?
-4. **macOS:** native menu bar with inset traffic lights (Zed's approach) instead of the drawn controls?
-5. **Tabs/splits** in the content area (Zed's `pane_group`), e.g. Today beside a project?
+## 9. Decisions (2026-11-19)
+1. **Component library:** gpui-component **adopted**, pinned to 0.5.1 (official GPUI). Porting to `gpui-pre` + gpui-component 0.10 is possible later.
+2. **Details panel:** stays a **simple right column** (no Zed dock model). Board cards always open in it.
+3. **Multiple "spaces":** **no**. One database.
+4. **macOS:** **native menu bar with inset traffic lights**. No drawn window buttons and no ☰ menu there. Linux/Windows keep client-side decorations and Planify-style buttons. Not yet tested on a Mac.
+5. **Content area:** stays as it is (no tabs/splits).
+
+## 10. v0.3 features
+
+### Drag & drop
+Tasks (or the whole multi-selection) can be dragged by their row or board card. A preview shows the title and "+N".
+
+| Drop on | Effect |
+|---|---|
+| a root task row / board card | insert before it, in its project and section |
+| a section header / "Add tasks" row / board column | move into that section (at the end) |
+| a project in the sidebar | move to that project (no section) |
+| Inbox / Today / Tomorrow / Anytime / Pinboard / Completed (sidebar) | move to Inbox / due today / tomorrow / clear date / pin / complete |
+| a day in Scheduled's two-week strip or a day heading | set that due date |
+| a label (Labels view) | add that label |
+
+Sibling order is rewritten densely (`Store::move_item`), and subtasks follow their parent across projects.
+
+### Multi-select
+`Ctrl`/`Cmd`-click toggles, `Shift`-click selects a range in on-screen order. A floating Zed-style bar offers Complete (with Undo), Date, Priority, Labels (toggle), Move and Delete. `Esc` clears the selection.
+
+### Board view
+Per project (and Inbox), toggled with the header button, the View menu or `B`, and stored in `projects.view_style`. Columns are "No Section" plus each section, and an "Add Section" ghost column. Planify's Board setting is kept on import.
+
+### Due times and reminders
+- Due dates can have a time (`items.due` = `YYYY-MM-DD[THH:MM]`). The toolbar has a calendar **DatePicker** (presets: Today, Tomorrow, Weekend, Next week), a **Time** menu and a **Reminders** menu.
+- Quick Add understands `9am`, `9:30pm`, `18:30`, `at 9`, `noon` (a time alone means today).
+- Reminders: explicit (`reminders` table; at due time, 30 min before, in 30 min / 1 h, tomorrow 9:00) and **automatic** (Preferences → Task Settings → Reminders: "At due time" … "3 hours before"; deduplicated via `auto_reminders_fired`). A 20-second loop fires due reminders as desktop notifications (`notify-rust`) plus a 15-second in-app toast. Reminders more than 24 h late are skipped.
+
+### Restore from backup
+Backup format v2 (adds due times, reminders, view style; v1 still restores). Restore is offered per backup and from a file. A confirmation dialog previews the counts. A safety backup of the current data is written first. The restore runs in one transaction with a foreign-key check, so a bad file changes nothing.
+
+### Import from Planify
+Reads Planify's SQLite database **read-only** (native or Flatpak path, auto-detected) or a Planify backup JSON. Mapping: Planify Inbox → Metis Inbox; other projects are appended (emoji, colour, favourite, archived, Board/List, subprojects); sections; tasks (Planify priority 4→P1 … 1→none; DueDate JSON → date + time, with midnight meaning no time; completion time; pinned; subtasks inherit the parent's section); labels merged by name; absolute reminders. Deleted and trashed rows are skipped. Everything happens in one transaction. A confirmation dialog previews the counts.
+
+### Summary & Productivity
+Opened from the status bar goal chip ("2/5 done"), the ☰ / View menu, or the ⋮ menu. It shows Today vs daily goal and This week vs weekly goal (Progress bars), a streak (consecutive days meeting the daily goal), open/overdue counts, a completed-tasks **BarChart** (7/14/30 days, today highlighted), a per-project breakdown for the week, and goal steppers (`daily_task_goal`, `weekly_task_goal`, defaults 5 / 25).
+
+### Known limitations
+- The gpui-component 0.5.1 calendar always starts weeks on Sunday. The Scheduled strip respects the setting.
+- macOS chrome is written but untested (built and tested on Linux/Wayland only).
+- Recurrence, Markdown rendering and the remaining "saved only" preferences are still to do.

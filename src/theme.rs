@@ -188,9 +188,58 @@ impl Theme {
     pub fn sync(window: &mut Window, cx: &mut App) {
         let settings = cx.global::<Settings>().clone();
         let theme = Theme::from_settings(&settings, Some(window.appearance()));
+        theme.apply_to_components(cx);
         cx.set_global(theme);
         window.set_rem_size(gpui::px(16.0 * settings.font_scale as f32));
         window.refresh();
+    }
+
+    /// Make gpui-component widgets (inputs, date picker, switches, buttons,
+    /// charts) use the Metis palette and accent.
+    fn apply_to_components(&self, cx: &mut App) {
+        use gpui_component::{Theme as CTheme, ThemeMode};
+        CTheme::change(
+            if self.is_dark {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            },
+            None,
+            cx,
+        );
+        let c = CTheme::global_mut(cx);
+        c.font_family = crate::workspace::UI_FONT.into();
+        c.radius = gpui::px(6.);
+        c.background = self.background;
+        c.foreground = self.text;
+        c.border = self.border;
+        c.input = self.border;
+        c.ring = self.accent;
+        c.caret = self.accent;
+        c.selection = self.accent.opacity(0.3);
+        c.popover = self.elevated;
+        c.popover_foreground = self.text;
+        c.muted = self.panel;
+        c.muted_foreground = self.text_muted;
+        c.accent = self.element_hover;
+        c.accent_foreground = self.text;
+        c.primary = self.accent;
+        c.primary_hover = self.accent.opacity(0.9);
+        c.primary_active = self.accent.opacity(0.8);
+        c.primary_foreground = self.on_accent;
+        c.secondary = self.element_hover;
+        c.secondary_hover = self.element_active;
+        c.secondary_active = self.element_active;
+        c.secondary_foreground = self.text;
+        c.danger = self.danger;
+        c.switch = self.element_active;
+        c.list_hover = self.element_hover;
+        c.list_active = self.element_selected;
+        c.progress_bar = self.accent;
+        c.slider_bar = self.accent;
+        c.chart_1 = self.accent;
+        c.chart_2 = self.accent.opacity(0.55);
+        c.overlay = self.overlay;
     }
 
     /// Colour for a priority checkbox ring (Planify convention).

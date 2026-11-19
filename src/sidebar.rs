@@ -7,7 +7,7 @@ use crate::settings::{Settings, view_icon, view_title};
 use crate::store::Id;
 use crate::theme::{filter_color, item_color};
 use crate::ui::{self, MenuItem, icon, theme};
-use crate::workspace::{Modal, PrefPage, View, Workspace, click_point};
+use crate::workspace::{DraggedTasks, Modal, PrefPage, View, Workspace, click_point};
 
 impl Workspace {
     pub fn render_sidebar(
@@ -23,6 +23,10 @@ impl Workspace {
             .items_center()
             .h(px(46.))
             .px(px(8.))
+            // macOS: leave room for the inset traffic lights.
+            .when(crate::platform::NATIVE_CHROME, |d| {
+                d.pl(crate::platform::TRAFFIC_LIGHT_INSET)
+            })
             .gap(px(4.))
             .flex_shrink_0()
             .child(
@@ -45,31 +49,44 @@ impl Workspace {
                             .child("Metis"),
                     ),
             )
-            .child(
-                ui::icon_button("sidebar-menu", "menu", cx).on_click(cx.listener(
-                    |this, _, window, cx| {
-                        let pos = click_point(window);
-                        this.open_menu(
-                            pos,
-                            vec![
-                                MenuItem::entry("Preferences", |this, window, cx| {
-                                    this.open_modal(Modal::Preferences(PrefPage::Main), window, cx)
-                                })
-                                .shortcut("Ctrl+,"),
-                                MenuItem::Separator,
-                                MenuItem::entry("Keyboard Shortcuts", |this, window, cx| {
-                                    this.open_modal(Modal::Shortcuts, window, cx)
-                                })
-                                .shortcut("F1"),
-                                MenuItem::entry("About Metis", |this, window, cx| {
-                                    this.open_modal(Modal::About, window, cx)
-                                }),
-                            ],
-                            cx,
-                        );
-                    },
-                )),
-            );
+            // macOS has the native menu bar instead of the ☰ menu.
+            .when(!crate::platform::NATIVE_CHROME, |d| {
+                d.child(
+                    ui::icon_button("sidebar-menu", "menu", cx).on_click(cx.listener(
+                        |this, _, window, cx| {
+                            let pos = click_point(window);
+                            this.open_menu(
+                                pos,
+                                vec![
+                                    MenuItem::entry("Preferences", |this, window, cx| {
+                                        this.open_modal(
+                                            Modal::Preferences(PrefPage::Main),
+                                            window,
+                                            cx,
+                                        )
+                                    })
+                                    .shortcut("Ctrl+,"),
+                                    MenuItem::entry(
+                                        "Summary & Productivity",
+                                        |this, window, cx| {
+                                            this.open_modal(Modal::Productivity, window, cx)
+                                        },
+                                    ),
+                                    MenuItem::Separator,
+                                    MenuItem::entry("Keyboard Shortcuts", |this, window, cx| {
+                                        this.open_modal(Modal::Shortcuts, window, cx)
+                                    })
+                                    .shortcut("F1"),
+                                    MenuItem::entry("About Metis", |this, window, cx| {
+                                        this.open_modal(Modal::About, window, cx)
+                                    }),
+                                ],
+                                cx,
+                            );
+                        },
+                    )),
+                )
+            });
 
         let views: Vec<String> = settings.views_order_visible.clone();
         let filters: AnyElement = if settings.filters_list_view {
@@ -232,9 +249,23 @@ impl Workspace {
                     })
                     .child(view_title(view)),
             )
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.navigate(View::Filter(view_owned.clone()), window, cx)
+            .on_click(cx.listener({
+                let view_owned = view_owned.clone();
+                move |this, _, window, cx| {
+                    this.navigate(View::Filter(view_owned.clone()), window, cx)
+                }
             }))
+            .when(droppable_view(&view_owned), |d| {
+                let accent = theme(cx).accent;
+                d.drag_over::<DraggedTasks>(move |s, _, _, _| {
+                    s.border_color(accent).bg(accent.opacity(0.25))
+                })
+                .on_drop(cx.listener(
+                    move |this, dragged: &DraggedTasks, _, cx| {
+                        this.drop_on_view(dragged, &view_owned, cx)
+                    },
+                ))
+            })
             .into_any_element()
     }
 
@@ -262,9 +293,17 @@ impl Workspace {
                 )
             },
         )
-        .on_click(cx.listener(move |this, _, window, cx| {
-            this.navigate(View::Filter(view_owned.clone()), window, cx)
+        .on_click(cx.listener({
+            let view_owned = view_owned.clone();
+            move |this, _, window, cx| this.navigate(View::Filter(view_owned.clone()), window, cx)
         }))
+        .when(droppable_view(&view_owned), |d| {
+            let accent = theme(cx).accent;
+            d.drag_over::<DraggedTasks>(move |s, _, _, _| s.bg(accent.opacity(0.25)))
+                .on_drop(cx.listener(move |this, dragged: &DraggedTasks, _, cx| {
+                    this.drop_on_view(dragged, &view_owned, cx)
+                }))
+        })
         .into_any_element()
     }
 
@@ -333,6 +372,14 @@ impl Workspace {
                     this.navigate(View::Project(id), window, cx)
                 }),
             )
+            // Drop tasks on a project to move them there.
+            .drag_over::<DraggedTasks>({
+                let accent = t.accent;
+                move |s, _, _, _| s.bg(accent.opacity(0.25))
+            })
+            .on_drop(cx.listener(move |this, dragged: &DraggedTasks, _, cx| {
+                this.drop_move(dragged, id, None, None, cx)
+            }))
             .into_any_element()
     }
 }
@@ -377,4 +424,12 @@ impl Render for Tooltip {
 pub fn tooltip(text: &str, _window: &mut Window, cx: &mut gpui::App) -> gpui::AnyView {
     let text = SharedString::from(text.to_string());
     cx.new(|_| Tooltip(text)).into()
+}
+
+/// Filters that accept dropped tasks (and what dropping means there).
+fn droppable_view(view: &str) -> bool {
+    matches!(
+        view,
+        "inbox" | "today" | "tomorrow" | "anytime" | "pinboard" | "completed"
+    )
 }
