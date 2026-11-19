@@ -79,15 +79,25 @@ restore that backup (Preferences → Backups, or `metis restore`).
 ## Layout
 
 ```
-┌ search · Metis · ☰ ─┬ ◧ ············· sort ⋮  ─ □ ✕ ┐
-│ [Inbox ] [Today   ] │ 🚀 Project title               │ Task Details
-│ [Sched.] [Labels  ] │ description                    │ (optional)
-│ On This Computer  + │ ○ task   · date · labels       │
-│   🚀 Meet Metis  10 │ ▾ Section                      │
-│                     │ + Add tasks              ( + ) │
-├─────────────────────┴────────────────────────────────┤
-│ ◧ ★ 2 today  ⏰ 1 overdue   Local · metis.db  Dark  F1 ⚙│
-└──────────────────────────────────────────────────────┘
+┌ search · Metis · ☰ ─┬ ◧ ········ ▦ sort ⋮  ─ □ ✕ ┐
+│ [Inbox 1] [Today 3] │ 🔁 Project title              │
+│ [Sched 4] [Labels 9]│ description                   │
+│ On This Computer  + │ ○ task  📅 Today  🏷 work      │  list view
+│   🚀 Meet Metis  10 │ ▾ Section                     │
+│   🔁 Weekly      11 │ + Add tasks             ( + ) │
+├─────────────────────┴───────────────────────────────┤
+│ ◧ ★ 2 today ⏰ 1 overdue  ◎ 2/5 done  Local · metis.db  F1 ⚙ │
+└─────────────────────────────────────────────────────┘
+
+Board view (B):                      Click a card → details sheet:
+│▌Section A 2  ⋮ │▌Section B 4  ⋮ │   ┌ 📌 ⋮ ⇥ ───────────────┐
+│ ☐ Full title …  │ ☐ Title         │   │ Title    [ … ]        │
+│   one-line desc │   one-line desc │   │ Properties  Status · Section
+│ [Today, 14:00]  │ [Nov 22] [🏷X]+1│   │   Date · Priority · Labels
+│ + Add tasks     │ + Add tasks     │   │   Reminders · Deadline │
+                                        │ Description · Sub-tasks │
+                                        │ Attachments            │
+                                        └────────────────────────┘
 ```
 
 ## Features
