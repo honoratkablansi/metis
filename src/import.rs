@@ -92,6 +92,8 @@ pub struct ImportReport {
     pub tasks: usize,
     pub labels: usize,
     pub reminders: usize,
+    /// Subtasks whose parent is not in the file; imported as normal tasks.
+    pub orphaned_subtasks: usize,
 }
 
 impl std::fmt::Display for ImportReport {
@@ -100,7 +102,17 @@ impl std::fmt::Display for ImportReport {
             f,
             "{} projects, {} sections, {} tasks, {} labels, {} reminders",
             self.projects, self.sections, self.tasks, self.labels, self.reminders
-        )
+        )?;
+        if self.orphaned_subtasks > 0 {
+            write!(
+                f,
+                " ({} subtask{} whose parent is missing kept as normal task{})",
+                self.orphaned_subtasks,
+                if self.orphaned_subtasks == 1 { "" } else { "s" },
+                if self.orphaned_subtasks == 1 { "" } else { "s" }
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -622,7 +634,11 @@ pub fn apply(store: &mut Store, data: &PlanifyData) -> Result<ImportReport> {
     }
     // Subtasks: link to parents and inherit the parent's project/section.
     for it in data.items.iter().filter(|i| !i.parent_id.is_empty()) {
-        if let (Some(id), Some(parent)) = (item_map.get(&it.id), item_map.get(&it.parent_id)) {
+        let Some(parent) = item_map.get(&it.parent_id) else {
+            report.orphaned_subtasks += 1;
+            continue;
+        };
+        if let Some(id) = item_map.get(&it.id) {
             tx.execute(
                 "UPDATE items SET parent_id=?2,
                    project_id=(SELECT project_id FROM items WHERE id=?2),
@@ -713,7 +729,8 @@ mod tests {
                 sections: 1,
                 tasks: 3,
                 labels: 1,
-                reminders: 1
+                reminders: 1,
+                orphaned_subtasks: 0,
             }
         );
 
@@ -764,15 +781,21 @@ mod tests {
             "items": [
                 {"id": "a", "content": "Report", "project_id": "p", "section_id": null, "parent_id": null,
                  "priority": 3, "due": "{\"date\":\"2026-12-01T00:00:00\"}", "checked": false,
-                 "is_deleted": false, "labels": ["work"], "added_at": "2026-11-18T08:00:00"}
+                 "is_deleted": false, "labels": ["work"], "added_at": "2026-11-18T08:00:00"},
+                {"id": "b", "content": "Orphan", "project_id": "p", "section_id": "", "parent_id": "gone",
+                 "priority": 1, "due": "", "checked": false, "is_deleted": false, "labels": []}
             ]
         });
         let mut s = store();
         let data = read_planify_backup(&json).unwrap();
         let report = apply(&mut s, &data).unwrap();
-        assert_eq!(report.tasks, 1);
+        assert_eq!(report.tasks, 2);
         let item = s.items.iter().find(|i| i.content == "Report").unwrap();
         assert_eq!(item.priority, 2);
+        assert_eq!(report.orphaned_subtasks, 1);
+        let orphan = s.items.iter().find(|i| i.content == "Orphan").unwrap();
+        assert_eq!(orphan.parent_id, None, "kept as a normal task");
+        assert_eq!(s.project(orphan.project_id).unwrap().name, "Work");
         assert_eq!(s.project(item.project_id).unwrap().name, "Work");
         assert_eq!(
             s.label(item.labels[0]).unwrap().name,

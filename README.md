@@ -34,6 +34,15 @@ lists them.
 nix-shell --run 'cargo test'
 ```
 
+### Command line
+
+```sh
+metis import-planify --dry-run "Planify backup ….json"   # preview
+metis import-planify "Planify backup ….json"             # import (adds to your data)
+metis restore metis-backup-….json                       # replace data (backs up first)
+metis backup
+```
+
 ## Layout
 
 ```

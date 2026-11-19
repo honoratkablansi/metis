@@ -53,6 +53,7 @@ Items marked ✅ are built and were checked by hand in a headless session. ⏳ m
 ```
 src/
   main.rs          app init, assets + fonts, gpui-component init, Root window
+  cli.rs           command line: import-planify, restore, backup
   platform.rs      macOS native menu bar + inset traffic lights vs. drawn chrome elsewhere
   workspace.rs     Workspace view: state, actions/keymap, navigation, editing, selection,
                    drag & drop, reminder loop, menus, toasts, backup/restore/import, window frame
@@ -224,6 +225,9 @@ Opened from the status bar goal chip, the ☰/View menu, or ⋮. It shows **Toda
   1. **Planify's own backups**, listed automatically on the Backups page (newest first, with date and task count), from Planify's `backups/` folder (native and Flatpak paths). Planify writes these daily and from its Backups page.
   2. **Choose File…**: any Planify backup `.json` or `database.db` (needs the desktop file-picker portal).
   3. **Drag and drop** a file onto the window. Planify files open the import confirmation; Metis backups open the restore confirmation.
+  4. **Command line** (no GUI or portal needed): `metis import-planify [--dry-run] <file>...`. `metis restore <file>` (writes a safety backup first) and `metis backup` also exist. Each command refuses the wrong kind of file and points to the right one.
+
+  A subtask whose parent isn't in the file (seen in real backups) is imported as a normal task, and the import summary says so.
 
   The database is opened **read-only**. Backup JSON is Planify's `BackupExporter` format: string ids, `labels` as label **names**, `due` as DueDate JSON, priority 4 = highest. Mapping:
   - Planify Inbox → Metis Inbox. Other projects are appended (emoji, colour, favourite, archived, Board/List, subprojects).
@@ -320,5 +324,5 @@ Root (gpui-component) ── Workspace (single GPUI Entity, Render)
 ## 10. Known limitations and next steps
 - The gpui-component 0.5.1 calendar always starts weeks on Sunday. The Scheduled strip respects the setting.
 - macOS chrome is untested. Linux/Wayland is the only platform tried so far.
-- The Planify importer was checked against 8 real Planify backup files (counts of tasks, dates and labels matched the files exactly) and a synthetic database. Drag-and-drop of files from a file manager hasn't been tried in the headless setup.
+- The Planify importer was checked against 11 real Planify backup files, including a hand-edited "updated tasks" export, (counts of tasks, dates and labels matched the files exactly) and a synthetic database. Drag-and-drop of files from a file manager hasn't been tried in the headless setup.
 - Next: recurrence, Markdown descriptions, command palette, keyboard navigation in lists, packaging, and possibly the move to gpui-component 0.10 / `gpui-pre`.
