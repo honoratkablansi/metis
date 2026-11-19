@@ -171,6 +171,68 @@ pub enum Modal {
     ConfirmImport(PathBuf),
 }
 
+/// Reminder chosen in the add dialog, applied once the task exists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReminderPreset {
+    AtDue,
+    Before30,
+    In30,
+    In1h,
+    Tomorrow9,
+}
+
+impl ReminderPreset {
+    pub const ALL: [ReminderPreset; 5] = [
+        Self::AtDue,
+        Self::Before30,
+        Self::In30,
+        Self::In1h,
+        Self::Tomorrow9,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AtDue => "At due time",
+            Self::Before30 => "30 minutes before",
+            Self::In30 => "In 30 minutes",
+            Self::In1h => "In 1 hour",
+            Self::Tomorrow9 => "Tomorrow 9:00",
+        }
+    }
+
+    /// When the reminder fires, given the task's due date and time.
+    pub fn resolve(self, due: Option<chrono::NaiveDateTime>) -> Option<chrono::NaiveDateTime> {
+        let now = crate::store::now();
+        let round = |dt: chrono::NaiveDateTime| {
+            use chrono::Timelike as _;
+            dt.with_second(0)
+                .and_then(|d| d.with_nanosecond(0))
+                .unwrap_or(dt)
+        };
+        match self {
+            Self::AtDue => due,
+            Self::Before30 => due.map(|d| d - chrono::Duration::minutes(30)),
+            Self::In30 => Some(round(now + chrono::Duration::minutes(30))),
+            Self::In1h => Some(round(now + chrono::Duration::hours(1))),
+            Self::Tomorrow9 => (crate::store::today() + chrono::Days::new(1)).and_hms_opt(9, 0, 0),
+        }
+    }
+}
+
+/// Properties picked in the add dialog's toolbar before the task exists.
+/// They win over what Quick Add parses from the typed text.
+#[derive(Clone, Debug, Default)]
+pub struct QuickDraft {
+    /// `Some` once the user picked a date in the toolbar (`Some(None)` = "No date").
+    pub due: Option<Option<NaiveDate>>,
+    pub due_time: Option<NaiveTime>,
+    pub priority: Option<u8>,
+    pub labels: Vec<Id>,
+    pub pinned: bool,
+    pub deadline: Option<NaiveDate>,
+    pub reminder: Option<ReminderPreset>,
+}
+
 pub struct Toast {
     pub message: SharedString,
     pub undo_uncheck: Vec<Id>,
@@ -246,6 +308,10 @@ pub struct Workspace {
     /// Task ids in on-screen order, rebuilt every frame (for shift-click ranges).
     pub visible_order: Vec<Id>,
     pub productivity_range: u64,
+    /// Element bounds recorded during paint, keyed by name (menu anchoring).
+    pub anchors: std::rc::Rc<
+        std::cell::RefCell<std::collections::HashMap<SharedString, gpui::Bounds<Pixels>>>,
+    >,
     /// Description box in the details panel shown tall.
     pub description_expanded: bool,
     toast_counter: u64,
@@ -253,6 +319,10 @@ pub struct Workspace {
     pub title_input: Entity<InputState>,
     pub description_input: Entity<InputState>,
     pub quick_input: Entity<InputState>,
+    /// Description field of the add dialog.
+    pub quick_description: Entity<InputState>,
+    /// Toolbar choices in the add dialog.
+    pub quick_draft: QuickDraft,
     pub find_input: Entity<InputState>,
     pub name_input: Entity<InputState>,
     pub due_picker: Entity<DatePickerState>,
@@ -282,7 +352,13 @@ impl Workspace {
                 .auto_grow(1, 8)
                 .placeholder("Add a description…")
         });
-        let quick_input = input("e.g. Pay rent friday 9am p1 #Home @bills", window, cx);
+        let quick_input = input("To-do name", window, cx);
+        let quick_description = cx.new(|cx| {
+            InputState::new(window, cx)
+                .multi_line(true)
+                .auto_grow(3, 8)
+                .placeholder("Add a description…")
+        });
         let find_input = input("Search tasks, projects and labels…", window, cx);
         let name_input = input("Name", window, cx);
         let due_picker = cx.new(|cx| DatePickerState::new(window, cx).date_format("%a %b %-d"));
@@ -381,11 +457,14 @@ impl Workspace {
             selection_anchor: None,
             visible_order: vec![],
             productivity_range: 7,
+            anchors: Default::default(),
             description_expanded: false,
             toast_counter: 0,
             title_input,
             description_input,
             quick_input,
+            quick_description,
+            quick_draft: QuickDraft::default(),
             find_input,
             name_input,
             due_picker,
@@ -937,8 +1016,55 @@ impl Workspace {
     ) {
         self.menu = Some(Menu {
             position,
+            anchor: gpui::Corner::TopLeft,
             items,
             min_width: px(200.),
+        });
+        cx.notify();
+    }
+
+    /// Invisible element that records where its parent was laid out, so a
+    /// menu can open right under it (see [`Workspace::open_menu_below`]).
+    pub fn track_anchor(&self, key: impl Into<SharedString>) -> impl IntoElement {
+        let key = key.into();
+        let anchors = self.anchors.clone();
+        gpui::canvas(
+            move |bounds, _, _| {
+                anchors.borrow_mut().insert(key, bounds);
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
+    }
+
+    /// Open a menu under the element tracked as `key`: left-aligned, or
+    /// right-aligned for elements in a right-hand column. Falls back to the
+    /// mouse position if the element hasn't been laid out yet.
+    pub fn open_menu_below(
+        &mut self,
+        key: &str,
+        align_right: bool,
+        items: Vec<MenuItem>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let bounds = self.anchors.borrow().get(key).copied();
+        let (position, anchor) = match bounds {
+            Some(b) if align_right => (
+                point(b.right(), b.bottom() + px(4.)),
+                gpui::Corner::TopRight,
+            ),
+            Some(b) => (point(b.left(), b.bottom() + px(4.)), gpui::Corner::TopLeft),
+            None => (click_point(window), gpui::Corner::TopLeft),
+        };
+        self.menu = Some(Menu {
+            position,
+            anchor,
+            items,
+            min_width: bounds
+                .map(|b| b.size.width.max(px(200.)))
+                .unwrap_or(px(200.)),
         });
         cx.notify();
     }
@@ -954,6 +1080,13 @@ impl Workspace {
             Modal::NewProject { .. } | Modal::NewSection { .. } => Some(self.name_input.clone()),
             _ => None,
         };
+        if matches!(modal, Modal::QuickAdd { .. })
+            && !matches!(self.modal, Some(Modal::QuickAdd { .. }))
+        {
+            self.quick_draft = QuickDraft::default();
+            self.quick_description
+                .update(cx, |i, cx| i.set_value("", window, cx));
+        }
         if matches!(modal, Modal::ConfirmImport(_)) {
             self.import_preview = None;
         }
@@ -1349,6 +1482,7 @@ impl Workspace {
         Some(
             deferred(
                 anchored()
+                    .anchor(menu.anchor)
                     .position(menu.position)
                     .snap_to_window_with_margin(px(8.))
                     .child(

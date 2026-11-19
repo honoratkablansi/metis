@@ -1147,6 +1147,9 @@ impl Workspace {
             )
     }
 
+    /// Add dialog (Planify's Quick Add): name, description, a toolbar for
+    /// date · labels · priority · reminders · deadline · pin, and a footer with
+    /// the target "Project → Section" and the send button.
     fn render_quick_add(
         &mut self,
         project: crate::store::Id,
@@ -1154,11 +1157,23 @@ impl Workspace {
         parent: Option<crate::store::Id>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        use crate::content::format_time;
         let t = theme(cx).clone();
         let s = cx.global::<Settings>().clone();
+        let clock = s.clock_format;
+        let draft = self.quick_draft.clone();
         let text = self.quick_input.read(cx).value().to_string();
         let parsed =
             crate::quick_parse::parse(&text, crate::store::today(), s.smart_date_recognition);
+
+        // What will be saved: toolbar choices win over parsed text.
+        let due = draft.due.unwrap_or(parsed.due);
+        let due_time = draft.due_time.or(parsed.due_time);
+        let priority = draft
+            .priority
+            .or(parsed.priority)
+            .unwrap_or(s.default_priority);
+        let label_count = draft.labels.len() + parsed.labels.len();
         let target = parsed
             .project
             .as_ref()
@@ -1171,144 +1186,350 @@ impl Workspace {
             .or_else(|| self.store.project(project))
             .cloned();
         let section_name = section
-            .and_then(|id| self.store.sections.iter().find(|s| s.id == id))
-            .map(|s| s.name.clone());
+            .and_then(|id| self.store.section(id))
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| "No Section".into());
         let parent_name = parent
             .and_then(|id| self.store.item(id))
             .map(|i| i.content.clone());
-        let chip = |icon_name: &'static str, label: String, color: gpui::Hsla| {
+        let date_label = match (due, due_time) {
+            (Some(d), Some(tm)) => format!(
+                "{}, {}",
+                crate::content::friendly_date(d),
+                format_time(tm, clock)
+            ),
+            (Some(d), None) => crate::content::friendly_date(d),
+            _ => "Date".to_string(),
+        };
+
+        let tool = |key: &'static str,
+                    icon_name: &'static str,
+                    active: bool,
+                    color: Option<gpui::Hsla>,
+                    _cx: &mut Context<Self>| {
             div()
+                .id(key)
+                .relative()
                 .flex()
                 .items_center()
-                .gap(px(5.))
-                .h(px(24.))
-                .px(px(8.))
+                .justify_center()
+                .size(px(30.))
                 .rounded(px(6.))
+                .cursor_pointer()
+                .when(active, |d| d.bg(t.element_selected))
+                .hover(|s| s.bg(t.element_hover))
+                .child(icon(
+                    icon_name,
+                    px(17.),
+                    color.unwrap_or(if active { t.accent } else { t.text }),
+                ))
+                .child(self.track_anchor(key))
+                .into_any_element()
+        };
+        let date_button = div()
+            .id("qa-date")
+            .relative()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .h(px(30.))
+            .px(px(6.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .hover(|s| s.bg(t.element_hover))
+            .text_sm()
+            .font_weight(FontWeight::BOLD)
+            .text_color(if due.is_some() { t.accent } else { t.text })
+            .child(icon(
+                "calendar-days",
+                px(16.),
+                if due.is_some() { t.accent } else { t.text },
+            ))
+            .child(date_label)
+            .child(self.track_anchor("qa-date"))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                let items = quick_date_menu(clock);
+                this.open_menu_below("qa-date", false, items, window, cx)
+            }));
+
+        let labels_tool = tool("qa-labels", "tag", label_count > 0, None, cx);
+        let priority_tool = tool(
+            "qa-priority",
+            "flag",
+            priority < 4,
+            (priority < 4).then(|| t.priority_color(priority)),
+            cx,
+        );
+        let reminder_tool = tool(
+            "qa-reminder",
+            "alarm-clock",
+            draft.reminder.is_some(),
+            None,
+            cx,
+        );
+        let deadline_tool = tool(
+            "qa-deadline",
+            "clock-fading",
+            draft.deadline.is_some(),
+            None,
+            cx,
+        );
+        let pin_tool = tool("qa-pin", "pin", draft.pinned, None, cx);
+
+        let editor =
+            div()
+                .flex()
+                .flex_col()
+                .mx(px(12.))
+                .rounded(px(10.))
                 .border_1()
                 .border_color(t.border_variant)
-                .text_xs()
-                .text_color(color)
-                .child(icon(icon_name, px(12.), color))
-                .child(label)
-        };
-        let prio = parsed.priority.unwrap_or(s.default_priority);
-        self.dialog_frame("quick-add", 560., cx)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .px(px(14.))
-                    .pt(px(14.))
-                    .pb(px(8.))
-                    .child(
-                        div()
-                            .size(px(18.))
-                            .rounded_full()
-                            .border_2()
-                            .border_color(t.priority_color(prio)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_base()
-                            .child(Input::new(&self.quick_input).appearance(false)),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(6.))
-                    .px(px(14.))
-                    .pb(px(12.))
-                    .pl(px(42.))
-                    .child(chip(
-                        "calendar-days",
-                        parsed
-                            .due
-                            .map(crate::content::friendly_date)
-                            .unwrap_or_else(|| "No date".into()),
-                        if parsed.due.is_some() {
-                            t.accent
-                        } else {
-                            t.text_muted
-                        },
-                    ))
-                    .child(chip(
-                        "flag",
-                        if prio == 4 {
-                            "No priority".into()
-                        } else {
-                            format!("Priority {prio}")
-                        },
-                        t.priority_color(prio),
-                    ))
-                    .children(parsed.labels.iter().map(|l| chip("tag", l.clone(), t.text)))
-                    .when(
-                        parsed.project.is_some()
-                            && target.as_ref().is_none_or(|p| {
-                                !p.name
-                                    .eq_ignore_ascii_case(parsed.project.as_deref().unwrap_or(""))
+                .bg(t.elevated)
+                .child(
+                    div()
+                        .px(px(4.))
+                        .py(px(4.))
+                        .border_b_1()
+                        .border_color(t.border_variant)
+                        .text_base()
+                        .child(Input::new(&self.quick_input).appearance(false)),
+                )
+                .child(
+                    div()
+                        .px(px(4.))
+                        .pt(px(4.))
+                        .text_sm()
+                        .child(Input::new(&self.quick_description).appearance(false)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.))
+                        .px(px(8.))
+                        .pb(px(8.))
+                        .child(date_button)
+                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .id("qa-labels-wrap")
+                                .child(labels_tool)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let items = this.quick_label_menu();
+                                    this.open_menu_below("qa-labels", false, items, window, cx)
+                                })),
+                        )
+                        .child(div().id("qa-priority-wrap").child(priority_tool).on_click(
+                            cx.listener(|this, _, window, cx| {
+                                let items = quick_priority_menu(theme(cx));
+                                this.open_menu_below("qa-priority", false, items, window, cx)
                             }),
-                        |d| {
-                            d.child(chip(
-                                "folder",
-                                format!(
-                                    "#{} (unknown)",
-                                    parsed.project.clone().unwrap_or_default()
-                                ),
-                                t.danger,
-                            ))
-                        },
-                    ),
-            )
+                        ))
+                        .child(div().id("qa-reminder-wrap").child(reminder_tool).on_click(
+                            cx.listener(|this, _, window, cx| {
+                                let current = this.quick_draft.reminder;
+                                let items = quick_reminder_menu(current);
+                                this.open_menu_below("qa-reminder", true, items, window, cx)
+                            }),
+                        ))
+                        .child(div().id("qa-deadline-wrap").child(deadline_tool).on_click(
+                            cx.listener(|this, _, window, cx| {
+                                let items = quick_deadline_menu();
+                                this.open_menu_below("qa-deadline", true, items, window, cx)
+                            }),
+                        ))
+                        .child(
+                            div()
+                                .id("qa-pin-wrap")
+                                .child(pin_tool)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.quick_draft.pinned = !this.quick_draft.pinned;
+                                    cx.notify();
+                                })),
+                        ),
+                );
+
+        let project_label = target.as_ref().map(|p| p.name.clone()).unwrap_or_default();
+        let project_emoji = target.as_ref().map(|p| p.emoji.clone()).unwrap_or_default();
+        let footer = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(16.))
+            .py(px(10.))
             .child(
                 div()
+                    .id("qa-target")
+                    .relative()
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .px(px(14.))
-                    .py(px(8.))
-                    .border_t_1()
-                    .border_color(t.border_variant)
-                    .bg(t.panel)
-                    .child(icon(
-                        if target.as_ref().is_some_and(|p| p.is_inbox) {
-                            "inbox"
-                        } else {
-                            "folder"
-                        },
-                        px(14.),
-                        target
-                            .as_ref()
-                            .map(|p| item_color(&p.color))
-                            .unwrap_or(t.text_muted),
-                    ))
+                    .px(px(4.))
+                    .py(px(2.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.element_hover))
+                    .text_sm()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(t.text_muted)
+                    .when(!project_emoji.is_empty(), |d| {
+                        d.child(project_emoji.clone())
+                    })
+                    .when(project_emoji.is_empty(), |d| {
+                        d.child(icon(
+                            if target.as_ref().is_some_and(|p| p.is_inbox) {
+                                "inbox"
+                            } else {
+                                "folder"
+                            },
+                            px(15.),
+                            t.text_muted,
+                        ))
+                    })
+                    .child(project_label)
+                    .child(icon("arrow-right", px(14.), t.text_muted))
+                    .child(section_name)
+                    .child(self.track_anchor("qa-target"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let items = this.quick_target_menu(parent);
+                        this.open_menu_below("qa-target", false, items, window, cx)
+                    })),
+            )
+            .child(div().flex_1())
+            .when_some(parent_name, |d, name| {
+                d.child(
+                    div()
+                        .id("qa-subtask")
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .max_w(px(200.))
+                        .text_xs()
+                        .text_color(t.text_muted)
+                        .child(icon("corner-down-right", px(16.), t.text_muted))
+                        .child(div().truncate().child(name.clone()))
+                        .tooltip(move |w, cx| {
+                            crate::sidebar::tooltip(&format!("Sub-task of “{name}”"), w, cx)
+                        }),
+                )
+            })
+            .child(
+                div()
+                    .id("qa-send")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(32.))
+                    .rounded(px(8.))
+                    .bg(t.accent)
+                    .cursor_pointer()
+                    .when(parsed.content.trim().is_empty(), |d| d.opacity(0.5))
+                    .hover(|s| s.opacity(0.9))
+                    .child(icon("send-horizontal", px(16.), t.on_accent))
+                    .tooltip(|w, cx| crate::sidebar::tooltip("Add  Enter", w, cx))
+                    .on_click(cx.listener(|this, _, window, cx| this.submit_quick_add(window, cx))),
+            );
+
+        self.dialog_frame("quick-add", 620., cx)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(4.))
+                    .px(px(10.))
+                    .pt(px(8.))
+                    .pb(px(6.))
                     .child(
-                        div().flex_1().text_xs().text_color(t.text_muted).child(
-                            [
-                                target.map(|p| p.name).unwrap_or_default(),
-                                section_name.unwrap_or_default(),
-                                parent_name.map(|p| format!("↳ {p}")).unwrap_or_default(),
-                            ]
-                            .into_iter()
-                            .filter(|s| !s.is_empty())
-                            .collect::<Vec<_>>()
-                            .join(" / "),
-                        ),
+                        ui::icon_button("qa-tips", "lightbulb", cx).tooltip(|w, cx| {
+                            crate::sidebar::tooltip(
+                                "Type naturally: “Pay rent friday 9am p2 #Home @bills” sets the date, time, priority, project and labels",
+                                w,
+                                cx,
+                            )
+                        }),
                     )
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(t.text_muted)
-                            .child("Enter to add · Esc to close"),
+                            .id("qa-close")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(24.))
+                            .rounded_full()
+                            .bg(t.element_hover)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.element_active))
+                            .child(icon("x", px(14.), t.text))
+                            .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx))),
                     ),
             )
+            .child(editor)
+            .child(footer)
             .into_any_element()
     }
 
+    /// Toggle labels for the add dialog (existing labels).
+    fn quick_label_menu(&self) -> Vec<MenuItem> {
+        let mut items = vec![MenuItem::Header("Labels".into())];
+        for label in &self.store.labels {
+            let lid = label.id;
+            items.push(
+                MenuItem::entry(label.name.clone(), move |this, _, cx| {
+                    let labels = &mut this.quick_draft.labels;
+                    if let Some(ix) = labels.iter().position(|l| *l == lid) {
+                        labels.remove(ix);
+                    } else {
+                        labels.push(lid);
+                    }
+                    cx.notify();
+                })
+                .icon("tag", Some(crate::theme::item_color(&label.color)))
+                .checked(self.quick_draft.labels.contains(&lid)),
+            );
+        }
+        items.push(MenuItem::Header(
+            "Type @name in the title to create a label".into(),
+        ));
+        items
+    }
+
+    /// Project / section picker for the add dialog.
+    fn quick_target_menu(&self, parent: Option<crate::store::Id>) -> Vec<MenuItem> {
+        let mut items = vec![MenuItem::Header("Add to".into())];
+        for p in self.store.projects.iter().filter(|p| !p.is_archived) {
+            let pid = p.id;
+            items.push(
+                MenuItem::entry(p.name.clone(), move |this, _, cx| {
+                    this.modal = Some(Modal::QuickAdd {
+                        project: pid,
+                        section: None,
+                        parent,
+                    });
+                    cx.notify();
+                })
+                .icon(
+                    if p.is_inbox { "inbox" } else { "folder" },
+                    Some(crate::theme::item_color(&p.color)),
+                ),
+            );
+            for sec in self.store.sections_of(p.id) {
+                let sid = sec.id;
+                items.push(
+                    MenuItem::entry(format!("    {}", sec.name), move |this, _, cx| {
+                        this.modal = Some(Modal::QuickAdd {
+                            project: pid,
+                            section: Some(sid),
+                            parent,
+                        });
+                        cx.notify();
+                    })
+                    .icon("list", None),
+                );
+            }
+        }
+        items
+    }
     fn render_quick_find(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx).clone();
         let results = self.search_results(cx);
@@ -2101,4 +2322,118 @@ impl Workspace {
             .child(buttons)
             .into_any_element()
     }
+}
+
+// ----- add dialog menus (edit `quick_draft`) --------------------------------
+
+fn quick_date_menu(clock: crate::settings::ClockFormat) -> Vec<MenuItem> {
+    use chrono::{Datelike, Days, Weekday};
+    let today = crate::store::today();
+    let next = |day: Weekday| {
+        let delta = (7 + day.num_days_from_monday() as i64
+            - today.weekday().num_days_from_monday() as i64)
+            % 7;
+        today + Days::new(if delta == 0 { 7 } else { delta as u64 })
+    };
+    let set = |label: &str, icon_name: &'static str, d: Option<chrono::NaiveDate>| {
+        MenuItem::entry(label.to_string(), move |this: &mut Workspace, _, cx| {
+            this.quick_draft.due = Some(d);
+            if d.is_none() {
+                this.quick_draft.due_time = None;
+            }
+            cx.notify();
+        })
+        .icon(icon_name, None)
+    };
+    let mut items = vec![
+        MenuItem::Header("Date".into()),
+        set("Today", "star", Some(today)),
+        set("Tomorrow", "sun", Some(today + Days::new(1))),
+        set("This Weekend", "calendar", Some(next(Weekday::Sat))),
+        set("Next Week", "calendar-days", Some(next(Weekday::Mon))),
+        MenuItem::Separator,
+        MenuItem::Header("Time".into()),
+    ];
+    for (h, m) in [(8, 0), (9, 0), (12, 0), (14, 0), (18, 0), (20, 0)] {
+        let tm = chrono::NaiveTime::from_hms_opt(h, m, 0).expect("valid time");
+        items.push(
+            MenuItem::entry(
+                crate::content::format_time(tm, clock),
+                move |this: &mut Workspace, _, cx| {
+                    this.quick_draft.due_time = Some(tm);
+                    if this.quick_draft.due.flatten().is_none() {
+                        this.quick_draft.due = Some(Some(crate::store::today()));
+                    }
+                    cx.notify();
+                },
+            )
+            .icon("clock", None),
+        );
+    }
+    items.push(MenuItem::Separator);
+    items.push(set("No Date", "x", None));
+    items
+}
+
+fn quick_priority_menu(t: &crate::theme::Theme) -> Vec<MenuItem> {
+    (1..=4u8)
+        .map(|p| {
+            let label = match p {
+                1 => "Priority 1: High",
+                2 => "Priority 2: Medium",
+                3 => "Priority 3: Low",
+                _ => "Priority 4: None",
+            };
+            MenuItem::entry(label, move |this: &mut Workspace, _, cx| {
+                this.quick_draft.priority = Some(p);
+                cx.notify();
+            })
+            .icon("flag", Some(t.priority_color(p)))
+        })
+        .collect()
+}
+
+fn quick_reminder_menu(current: Option<crate::workspace::ReminderPreset>) -> Vec<MenuItem> {
+    use crate::workspace::ReminderPreset;
+    let mut items = vec![MenuItem::Header("Reminder".into())];
+    for preset in ReminderPreset::ALL {
+        items.push(
+            MenuItem::entry(preset.label(), move |this: &mut Workspace, _, cx| {
+                this.quick_draft.reminder = Some(preset);
+                cx.notify();
+            })
+            .icon("alarm-clock", None)
+            .checked(current == Some(preset)),
+        );
+    }
+    items.push(MenuItem::Separator);
+    items.push(
+        MenuItem::entry("No Reminder", |this: &mut Workspace, _, cx| {
+            this.quick_draft.reminder = None;
+            cx.notify();
+        })
+        .icon("x", None),
+    );
+    items
+}
+
+fn quick_deadline_menu() -> Vec<MenuItem> {
+    use chrono::Days;
+    let today = crate::store::today();
+    let set = |label: &str, d: Option<chrono::NaiveDate>| {
+        MenuItem::entry(label.to_string(), move |this: &mut Workspace, _, cx| {
+            this.quick_draft.deadline = d;
+            cx.notify();
+        })
+        .icon(if d.is_some() { "clock-fading" } else { "x" }, None)
+    };
+    vec![
+        MenuItem::Header("Deadline".into()),
+        set("Today", Some(today)),
+        set("Tomorrow", Some(today + Days::new(1))),
+        set("In One Week", Some(today + Days::new(7))),
+        set("In Two Weeks", Some(today + Days::new(14))),
+        MenuItem::Separator,
+        set("No Deadline", None),
+    ]
 }

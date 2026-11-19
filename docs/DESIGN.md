@@ -4,7 +4,7 @@
 > **Layout, features and preferences modelled on [Planify](https://github.com/alainm23/planify). Window chrome (side panel, header, status bar) modelled on [Zed](https://github.com/zed-industries/zed).**
 > Stack: Rust + GPUI + gpui-component. Local-first and private. No network sync.
 
-Status: **v0.3.5** (2026-11-19), branch `feat/gpui-component` (built on `feat/gpui-planify-layout`).
+Status: **v0.3.6** (2026-11-19), branch `feat/gpui-component` (built on `feat/gpui-planify-layout`).
 Items marked ✅ are built and were checked by hand in a headless session. ⏳ marks planned work.
 
 | Version | Highlights |
@@ -14,6 +14,7 @@ Items marked ✅ are built and were checked by hand in a headless session. ⏳ m
 | v0.3 | gpui-component adopted. M4 cleared: drag & drop, multi-select, board view, due times and reminders. Restore from backup, import from Planify, Summary & Productivity, macOS native chrome |
 | v0.3.1 | Planify backup files: listed automatically, drag & drop onto the window, `metis import-planify` command line; subtasks with a missing parent reported; empty backups refused |
 | v0.3.2 | Imports recognise tasks that already exist and **ask whether to replace or skip them**; `metis restore` asks before replacing all tasks; backups never overwrite each other |
+| v0.3.6 | Panel menus **anchored to their tile** (same place wherever you click); **Planify-style add dialog** (name, description, toolbar, Project → Section footer, send); **sub-tasks as cards** with description and tooltip |
 | v0.3.5 | Board cards **fit their content** (full title, one-line description, tags right below); **Planify-style details panel** sliding over the content (Title, Properties tiles, Description, Sub-tasks, Attachments); new **deadlines** and **attachments** |
 | v0.3.4 | List rows show date/labels **on the title line**; Labels card shows its count; **board restyled like Planify** (uniform cards, pills, cropped descriptions) |
 | v0.3.3 | **Restore accepts Planify backups** (Cancel / Import Instead / Restore) in the app and on the command line; restore refuses if the safety backup fails; messages wrap |
@@ -120,9 +121,9 @@ src/
 - **Details panel** (`src/detail.rs`, Planify's `ItemSidebarView`): a 360px sheet that slides over the dimmed content when you click a card or row (click outside or press Esc to close). With "Always Show Details Sidebar" it's a fixed right column instead, holding the window controls.
   - **Top bar:** pin · ⋮ (Complete / Mark as Not Done, Move to project or section, Delete) · close.
   - **Title** in a box.
-  - **Properties** tiles, two per row, each opening a menu: **Status** (click toggles), **Section**, **Date** (date presets, times, no date), **Priority** ("Priority 4: None"…), **Labels**, **Reminders**, **Deadline** (Today, Tomorrow, Next Week, In Two Weeks, End of Month, none).
+  - **Properties** tiles, two per row, each opening a menu **anchored to the tile**: under it, left-aligned in the left column and right-aligned in the right column, so it appears in the same place wherever you click (`Workspace::track_anchor` records bounds while painting, `open_menu_below` positions the menu). Menus: **Status** (click toggles), **Section**, **Date** (date presets, times, no date), **Priority** ("Priority 4: None"…), **Labels**, **Reminders**, **Deadline** (Today, Tomorrow, Next Week, In Two Weeks, End of Month, none).
   - **Description** in a box, with an expand toggle.
-  - **Sub-tasks:** list with checkboxes (a click opens the subtask), + adds one.
+  - **Sub-tasks:** each sub-task is its own card: checkbox, title, and the description cut to one line (full text in a tooltip on hover). A click opens the sub-task. + opens the add dialog as a sub-task.
   - **Attachments:** list (a click opens the file, × removes it, missing files flagged). + uses the file picker, or drop files onto the box.
 
 ### 3.5 Board view ✅
@@ -139,7 +140,13 @@ Laid out like Planify's board. Per project (and Inbox), toggled with the header 
 
 ### 3.7 Modals, popovers, toasts ✅
 - One modal at a time over a dimmed backdrop. Esc goes back one Preferences page or closes the modal. Popover menus are anchored at the click point.
-- Modals: **Quick Add** (live chips for date/time, priority, labels and an unknown `#project`, plus the target in the footer), **Quick Find**, **New Project/Section**, **Keyboard Shortcuts**, **About**, **Summary & Productivity**, **Restore Backup** and **Import from Planify** confirmations.
+- Modals: **Quick Add / add dialog** (Planify's layout):
+  - top right: tips (💡) and close;
+  - a card with **To-do name** and **description** fields, then a toolbar: **Date** (date presets and times; shows the chosen or parsed date) · labels · priority · reminder · deadline · pin, each with a menu anchored under its button;
+  - a footer with **Project → Section** (click to change), a ↳ marker naming the parent when adding a sub-task, and the blue **send** button (or Enter).
+  
+  Toolbar choices (`QuickDraft`) win over what's parsed from the typed text. Description, pin, deadline and reminder are applied after the task is created. With "Keep Task Properties", the draft survives "Keep Adding".
+- Other modals: **Quick Find**, **New Project/Section**, **Keyboard Shortcuts**, **About**, **Summary & Productivity**, **Restore Backup** and **Import from Planify** confirmations.
 - **Toasts:** completion (with Undo, if enabled), errors (8 s), reminders (15 s), others (4 s). Each toast has an id, so an older timer never closes a newer toast.
 - **Selection bar** while tasks are multi-selected (§4.6).
 
@@ -342,6 +349,7 @@ Root (gpui-component) ── Workspace (single GPUI Entity, Render)
   - v0.3.2: the import dialog for an already-imported backup ("5 tasks … already exist and are identical", then "1 differs" after an edit), then Replace Existing restoring the backup's priority with no duplicates. Interactive command-line prompts through a pseudo-terminal (`c`/`s`/`r` for import, `n`/`y` for restore), plus the no-terminal refusals.
   - v0.3.3: Restore dialog for a Planify backup (preview, Cancel / Import Instead / Restore), restore replacing all data plus the safety backup, and `metis restore <planify file>` with `n`/`y` and no-terminal refusal.
   - v0.3.4: one-line list rows with chips next to the title, the Labels card count, and the restyled board (column headers, pills, "+N", cropped descriptions) on a dataset shaped like real Planify data (long titles, emoji labels, times).
+  - v0.3.6: Priority tile clicked at its right edge and Labels tile at its left edge, both opening menus anchored under the tile (right- and left-aligned). Sub-task + opening the new add dialog (Weekly rhythm → Writing in public, ↳ parent). Name, description and Priority 1 from the toolbar menu (anchored under the flag), sent. The new sub-task card shows a red ring, a cropped description and the full text in a tooltip.
   - v0.3.5: content-sized cards (wrapped titles, one-line descriptions, tags right below); the details sheet opening from a card with all sections (tiles, sub-task, attachments including a missing file); the Deadline tile menu updating the value; Esc closing the sheet. Store test: deadline and attachments survive backup → restore. Import test: Planify `deadline_date`.
 - **Real Planify data:** the importer was run against 11 real Planify backup files, including a hand-edited "updated tasks" export. For each, the counts of tasks, due dates and labelled tasks matched the file exactly. Only counts were printed; the files were opened read-only.
 - ⏳ GPUI `TestAppContext` tests. A test run on macOS.

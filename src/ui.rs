@@ -298,6 +298,8 @@ impl MenuItem {
 
 pub struct Menu {
     pub position: Point<Pixels>,
+    /// Which corner of the menu sits at `position`.
+    pub anchor: gpui::Corner,
     pub items: Vec<MenuItem>,
     pub min_width: Pixels,
 }

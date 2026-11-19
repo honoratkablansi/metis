@@ -1505,6 +1505,8 @@ impl Workspace {
         if parsed.content.trim().is_empty() {
             return;
         }
+        let draft = self.quick_draft.clone();
+        let description = self.quick_description.read(cx).value().to_string();
         let mut target_project = project;
         let mut target_section = section;
         if let Some(name) = &parsed.project
@@ -1524,7 +1526,7 @@ impl Workspace {
         {
             target_project = last;
         }
-        let mut labels = Vec::new();
+        let mut labels = draft.labels.clone();
         for name in &parsed.labels {
             match self.store.add_label(name) {
                 Ok(id) => labels.push(id),
@@ -1532,12 +1534,16 @@ impl Workspace {
             }
         }
         // Tasks added from Today default to today, like Planify.
-        let due = parsed.due.or(match &self.view {
+        let due = draft.due.unwrap_or(parsed.due).or(match &self.view {
             View::Filter(v) if v == "today" => Some(today()),
             View::Filter(v) if v == "tomorrow" => Some(today() + Days::new(1)),
             _ => None,
         });
-        let priority = parsed.priority.unwrap_or(settings.default_priority);
+        let priority = draft
+            .priority
+            .or(parsed.priority)
+            .unwrap_or(settings.default_priority);
+        let due_time = draft.due_time.or(parsed.due_time);
         let at_start = settings.new_tasks_position == NewTaskPosition::Start;
         if let View::Label(l) = self.view
             && !labels.contains(&l)
@@ -1551,11 +1557,35 @@ impl Workspace {
             content: parsed.content.trim(),
             priority,
             due,
-            due_time: parsed.due_time,
+            due_time,
             labels: &labels,
             at_start,
         }) {
-            Ok(_) => {
+            Ok(new_id) => {
+                // Toolbar extras that `add_item` doesn't take.
+                if !description.trim().is_empty() || draft.pinned || draft.deadline.is_some() {
+                    self.edit_item(new_id, cx, |i| {
+                        i.description = description.clone();
+                        i.pinned = draft.pinned;
+                        i.deadline = draft.deadline;
+                    });
+                }
+                if let Some(preset) = draft.reminder {
+                    let due_at = self.store.item(new_id).and_then(|i| i.due_datetime());
+                    match preset.resolve(due_at) {
+                        Some(at) => {
+                            if let Err(err) = self.store.add_reminder(new_id, at) {
+                                self.show_error(err, cx);
+                            }
+                        }
+                        None => self.show_message("Reminder skipped: the task has no due time", cx),
+                    }
+                }
+                self.quick_description
+                    .update(cx, |i, cx| i.set_value("", window, cx));
+                if !settings.quick_add_keep_properties {
+                    self.quick_draft = crate::workspace::QuickDraft::default();
+                }
                 if settings.quick_add_save_last_project {
                     self.update_settings(window, cx, |s| {
                         s.quick_add_last_project = Some(target_project)
