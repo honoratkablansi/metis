@@ -4,6 +4,7 @@
 //! gpui-component.
 
 mod board;
+mod cli;
 mod content;
 mod import;
 mod platform;
@@ -54,6 +55,11 @@ impl AssetSource for Assets {
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = cli::run(&args) {
+        std::process::exit(code);
+    }
 
     let store = match Store::open_default() {
         Ok(store) => store,
