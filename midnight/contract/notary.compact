@@ -1,0 +1,24 @@
+// Metis notary contract (docs/NOTARIZE.md §3).
+//
+// One public, shared contract per network. Anyone may record a 32-byte
+// commitment; the snapshot and salt behind it never leave the user's machine.
+// The block that includes the transaction gives the time.
+pragma language_version >= 0.28;
+
+import CompactStandardLibrary;
+
+// Every recorded commitment. Membership is what `metis verify-proof` checks
+// (ledger field 0).
+export ledger commitments: Set<Bytes<32>>;
+
+// Number of successful notarizations. Anyone can add to it, so it is not a
+// usage metric.
+export ledger count: Counter;
+
+// Record a commitment. Rejects one that is already recorded.
+export circuit notarize(c: Bytes<32>): [] {
+  const pc = disclose(c);
+  assert(!commitments.member(pc), "already notarized");
+  commitments.insert(pc);
+  count.increment(1);
+}

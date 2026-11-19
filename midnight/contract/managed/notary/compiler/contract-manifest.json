@@ -1,0 +1,59 @@
+{
+  "manifest-version": "1",
+  "compiler-version": "0.36.1",
+  "compiler-commit": "7fa3a117c5e7efe9d2c51da04263e5f0b3509144",
+  "language-version": "0.28.0",
+  "runtime-version": "0.21.0",
+  "compiler": {
+    "type": "directory",
+    "contract-info.json": {
+      "type": "file",
+      "size": 868,
+      "hash": "42c0db635e5bc1b9ab49ac99e8669ec5c71c41ed6d3ac06983a31f36aa70aa15"
+    }
+  },
+  "contract": {
+    "type": "directory",
+    "index.d.ts": {
+      "type": "file",
+      "size": 1550,
+      "hash": "505aa6c4c06ed426cde6ae794300defe0552fc036bfebbc805570b191838decd"
+    },
+    "index.js": {
+      "type": "file",
+      "size": 22770,
+      "hash": "1469112107762c5b8dfb6b1e5953edebe905eb0e9e36367db2a68434d0c14a30"
+    },
+    "index.js.map": {
+      "type": "file",
+      "size": 794,
+      "hash": "34dbff0597d30fc0046e54376ab657c71559d779bcf14cd0bf51d8dba59dccce"
+    }
+  },
+  "zkir": {
+    "type": "directory",
+    "notarize.bzkir": {
+      "type": "file",
+      "size": 430,
+      "hash": "83c6b3273f2d120363444abee08131f937ab4931045e0f7d3594411f3d765c5d"
+    },
+    "notarize.zkir": {
+      "type": "file",
+      "size": 1575,
+      "hash": "d81d94401be42f71aabe9675b505c6654800a8fa8b0e5f94bff9cc2ce3e30f97"
+    }
+  },
+  "keys": {
+    "type": "directory",
+    "notarize.prover": {
+      "type": "file",
+      "size": 224382,
+      "hash": "920a2939363567078c6cf5aa12422f19b5e28f1b10a33ff96e31baa136113966"
+    },
+    "notarize.verifier": {
+      "type": "file",
+      "size": 1353,
+      "hash": "a6ec2a0b7c5a6d111d04e9ab772056627d9af0bb427215dcedbd634588fd3246"
+    }
+  }
+}
