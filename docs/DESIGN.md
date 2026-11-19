@@ -341,6 +341,8 @@ Root (gpui-component) ── Workspace (single GPUI Entity, Render)
   - v0.3.1: `metis import-planify` (dry run and import) and `metis restore` refusing a Planify file, run on real Planify backups in a throwaway data directory.
   - v0.3.2: the import dialog for an already-imported backup ("5 tasks … already exist and are identical", then "1 differs" after an edit), then Replace Existing restoring the backup's priority with no duplicates. Interactive command-line prompts through a pseudo-terminal (`c`/`s`/`r` for import, `n`/`y` for restore), plus the no-terminal refusals.
   - v0.3.3: Restore dialog for a Planify backup (preview, Cancel / Import Instead / Restore), restore replacing all data plus the safety backup, and `metis restore <planify file>` with `n`/`y` and no-terminal refusal.
+  - v0.3.4: one-line list rows with chips next to the title, the Labels card count, and the restyled board (column headers, pills, "+N", cropped descriptions) on a dataset shaped like real Planify data (long titles, emoji labels, times).
+  - v0.3.5: content-sized cards (wrapped titles, one-line descriptions, tags right below); the details sheet opening from a card with all sections (tiles, sub-task, attachments including a missing file); the Deadline tile menu updating the value; Esc closing the sheet. Store test: deadline and attachments survive backup → restore. Import test: Planify `deadline_date`.
 - **Real Planify data:** the importer was run against 11 real Planify backup files, including a hand-edited "updated tasks" export. For each, the counts of tasks, due dates and labelled tasks matched the file exactly. Only counts were printed; the files were opened read-only.
 - ⏳ GPUI `TestAppContext` tests. A test run on macOS.
 
@@ -370,5 +372,7 @@ Root (gpui-component) ── Workspace (single GPUI Entity, Render)
 - The gpui-component 0.5.1 calendar always starts weeks on Sunday. The Scheduled strip respects the setting.
 - macOS chrome is untested. Linux/Wayland is the only platform tried so far.
 - Re-import matching by title can mistake two different tasks with the same title in the same project for one another. The confirmation shows the counts, so the user can Cancel or Skip.
-- Not tried in the headless setup: dropping a file from a real file manager, and the "Choose File…" portal picker. Both are expected to work on a normal GNOME/KDE desktop.
+- Not tried in the headless setup: dropping files from a real file manager (onto the window or onto Attachments), and the portal file picker ("Choose File…", "Restore from File…", the Attachments +). All are expected to work on a normal GNOME/KDE desktop.
+- GPUI 0.2.2 doesn't reliably draw "…" on single-line truncated text inside columns, so board descriptions are cut at the card edge instead of ending in "…".
+- Attachments store a path only. Moving or deleting the file breaks the link, and the panel marks it as missing.
 - Next: recurrence, Markdown descriptions, command palette, keyboard navigation in lists, packaging, and possibly the move to gpui-component 0.10 / `gpui-pre`.
