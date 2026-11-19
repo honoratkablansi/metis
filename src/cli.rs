@@ -24,7 +24,7 @@ Usage:
         --replace         update tasks that already exist to match the backup
         --skip-existing   keep tasks that already exist, import only new ones
         (without --replace/--skip-existing you are asked when tasks already exist)
-  metis restore [--yes] <file>                replace all data with a Metis backup
+  metis restore [--yes] <file>                replace all data with a Metis or Planify backup
                                               (asks first; current data is backed up first)
   metis backup                                write a Metis backup now
   metis --help | --version
@@ -222,8 +222,9 @@ fn restore(args: &[String]) -> i32 {
         return 2;
     };
     let path = PathBuf::from(file);
-    if detect_file(&path) == FileKind::Planify {
-        eprintln!("{file}: this is a Planify file — use `metis import-planify` instead");
+    let kind = detect_file(&path);
+    if kind == FileKind::Unknown {
+        eprintln!("{file}: neither a Metis nor a Planify backup");
         return 1;
     }
     let mut store = match open_store() {
@@ -231,10 +232,24 @@ fn restore(args: &[String]) -> i32 {
         Err(code) => return code,
     };
     // Restoring replaces every existing task: confirm first.
-    let incoming = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-        .and_then(|v| v.get("items").and_then(|i| i.as_array()).map(|a| a.len()));
+    let planify = if kind == FileKind::Planify {
+        match read_planify_file(&path) {
+            Ok(d) => Some(d),
+            Err(err) => {
+                eprintln!("{file}: {err:#}");
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
+    let incoming = match &planify {
+        Some(d) => Some(d.items.len()),
+        None => std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|v| v.get("items").and_then(|i| i.as_array()).map(|a| a.len())),
+    };
     let Some(incoming) = incoming else {
         eprintln!("{file}: not a Metis backup");
         return 1;
@@ -266,9 +281,15 @@ fn restore(args: &[String]) -> i32 {
             return 1;
         }
     }
-    match store.restore_from_file(&path) {
-        Ok(()) => {
-            println!("restored {file}");
+    let result = match &planify {
+        Some(data) => {
+            crate::import::restore_from_planify(&mut store, data).map(|r| format!(" ({r})"))
+        }
+        None => store.restore_from_file(&path).map(|()| String::new()),
+    };
+    match result {
+        Ok(details) => {
+            println!("restored {file}{details}");
             0
         }
         Err(err) => {

@@ -1797,74 +1797,107 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn confirm_buttons(
-        &self,
-        action: &'static str,
-        danger: bool,
-        on_confirm: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let confirm = Button::new("confirm-ok")
-            .label(action)
-            .on_click(cx.listener(move |this, _, window, cx| on_confirm(this, window, cx)));
-        div()
-            .flex()
-            .justify_end()
-            .gap(px(8.))
-            .p(px(16.))
-            .child(
-                Button::new("confirm-cancel")
-                    .label("Cancel")
-                    .ghost()
-                    .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx))),
-            )
-            .child(if danger {
-                confirm.danger()
-            } else {
-                confirm.primary()
-            })
-    }
-
     fn render_confirm_restore(
         &mut self,
         path: std::path::PathBuf,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        use crate::import::FileKind;
         let t = theme(cx).clone();
-        // Preview the backup before touching anything.
-        let preview = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
-        let count = |key: &str| {
-            preview
-                .as_ref()
-                .and_then(|v| v.get(key))
-                .and_then(|v| v.as_array())
-                .map(|a| a.len())
-                .unwrap_or(0)
+        // Preview what's in the file before touching anything. Both Metis
+        // backups and Planify backups/databases can be restored.
+        let kind = crate::import::detect_file(&path);
+        let (summary, valid) = match kind {
+            FileKind::MetisBackup => {
+                let preview = std::fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+                let count = |key: &str| {
+                    preview
+                        .as_ref()
+                        .and_then(|v| v.get(key))
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.len())
+                        .unwrap_or(0)
+                };
+                (
+                    format!(
+                        "Metis backup · {} projects · {} sections · {} tasks · {} labels",
+                        count("projects"),
+                        count("sections"),
+                        count("items"),
+                        count("labels")
+                    ),
+                    true,
+                )
+            }
+            FileKind::Planify => match crate::import::read_planify_file(&path) {
+                Ok(d) if d.items.is_empty() && d.projects.iter().all(|p| p.inbox) => (
+                    "This Planify backup is empty — there is nothing to restore.".to_string(),
+                    false,
+                ),
+                Ok(d) => (
+                    format!(
+                        "Planify backup · {} projects · {} sections · {} tasks · {} labels",
+                        d.projects.iter().filter(|p| !p.inbox).count(),
+                        d.sections.len(),
+                        d.items.len(),
+                        d.labels.len()
+                    ),
+                    true,
+                ),
+                Err(err) => (format!("{err:#}"), false),
+            },
+            FileKind::Unknown => (
+                "This file is neither a Metis nor a Planify backup.".to_string(),
+                false,
+            ),
         };
-        let valid = preview.as_ref().is_some_and(|v| {
-            v.get("version")
-                .and_then(|x| x.as_i64())
-                .is_some_and(|n| (1..=2).contains(&n))
-        });
-        let summary = if valid {
-            format!(
-                "{} projects · {} sections · {} tasks · {} labels",
-                count("projects"),
-                count("sections"),
-                count("items"),
-                count("labels")
-            )
-        } else {
-            "This file is not a Metis backup.".to_string()
-        };
+        let current = self.store.items.len();
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
         let target = path.clone();
-        self.dialog_frame("confirm-restore", 460., cx)
+        let import_path = path.clone();
+
+        let buttons = if valid {
+            let mut row = div().flex().justify_end().gap(px(8.)).p(px(16.)).child(
+                Button::new("restore-cancel")
+                    .label("Cancel")
+                    .ghost()
+                    .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx))),
+            );
+            if kind == FileKind::Planify {
+                // Keep current data and add the backup instead.
+                row = row.child(
+                    Button::new("restore-import-instead")
+                        .label("Import Instead")
+                        .outline()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.import_preview = None;
+                            this.modal = Some(Modal::ConfirmImport(import_path.clone()));
+                            cx.notify();
+                        })),
+                );
+            }
+            row.child(
+                Button::new("restore-ok")
+                    .label("Restore")
+                    .danger()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.restore_backup(target.clone(), window, cx)
+                    })),
+            )
+        } else {
+            div().flex().justify_end().p(px(16.)).child(
+                Button::new("restore-invalid-close")
+                    .label("Close")
+                    .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx))),
+            )
+        };
+
+        self.dialog_frame("confirm-restore", 500., cx)
             .child(self.dialog_header("Restore Backup", "restore-close", cx))
             .child(
                 div()
@@ -1878,36 +1911,43 @@ impl Workspace {
                             .items_center()
                             .gap(px(10.))
                             .child(icon("history", px(20.), t.accent))
-                            .child(div().text_sm().font_weight(FontWeight::BOLD).child(name)),
+                            .child(div().min_w_0().truncate().text_sm().font_weight(FontWeight::BOLD).child(name)),
                     )
                     .child(div().text_sm().text_color(if valid { t.text } else { t.danger }).child(summary))
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(8.))
-                            .p(px(10.))
-                            .rounded(px(8.))
-                            .bg(t.danger.opacity(0.1))
-                            .child(icon("triangle-alert", px(16.), t.danger))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_xs()
-                                    .text_color(t.text)
-                                    .child("This replaces all current projects, tasks and labels. A backup of your current data is saved first, so you can restore it again from the list."),
-                            ),
-                    ),
+                    .when(valid, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .gap(px(8.))
+                                .p(px(10.))
+                                .rounded(px(8.))
+                                .bg(t.danger.opacity(0.1))
+                                .child(icon("triangle-alert", px(16.), t.danger))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.))
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(t.text)
+                                        .child(div().font_weight(FontWeight::BOLD).child(format!(
+                                            "Restoring replaces all current projects, tasks and labels ({current} tasks) with the contents of this backup."
+                                        )))
+                                        .child(div().text_color(t.text_muted).child(
+                                            "A backup of your current data is saved first, so you can restore it again from the list.",
+                                        ))
+                                        .when(kind == FileKind::Planify, |d| {
+                                            d.child(div().text_color(t.text_muted).child(
+                                                "To keep your current data and add this Planify backup to it, choose Import Instead.",
+                                            ))
+                                        }),
+                                ),
+                        )
+                    }),
             )
-            .child(if valid {
-                self.confirm_buttons("Restore", true, move |this, window, cx| this.restore_backup(target.clone(), window, cx), cx)
-            } else {
-                div().flex().justify_end().p(px(16.)).child(
-                    Button::new("restore-invalid-close")
-                        .label("Close")
-                        .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx))),
-                )
-            })
+            .child(buttons)
             .into_any_element()
     }
 
