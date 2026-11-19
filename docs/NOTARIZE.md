@@ -3,7 +3,7 @@
 > Opt-in. Prove that a task or project existed in a given form by a given time,
 > without publishing its content.
 
-Status: **design draft** (2026-11-19), branch `feat/midnight-notarize`. Nothing is built yet. Blocked on one decision: the Docker + Node dependency (§11.1). Phase N0 doesn't depend on it.
+Status: **design draft** (2026-11-19), branch `feat/midnight-notarize`. Phase N0 (offline) is built, on branch `feat/notarize-n0`. Nothing touches the network yet. The next phases are blocked on one decision: the Docker + Node dependency (§11.1).
 Facts marked ✔ were checked against current sources or by running code on 2026-11-19.
 Midnight changes quickly (wallet SDK, midnight-js and ledger all changed major versions in Nov 2026), so check them again before each phase.
 
@@ -180,11 +180,20 @@ The file includes a short README section explaining how to verify by hand (`sha2
 
 | # | Scope | Needs the network? |
 |---|---|---|
-| **N0** | `notary.rs`: canonical snapshot, salt, commitment (golden vector test), `notarizations` table + migration, backup/restore, proof export, offline checks in `verify-proof` | no |
+| **N0** ✅ | `notary.rs`: canonical snapshot, salt, commitment (golden vector test), `notarizations` table + migration, backup/restore, proof export, offline checks in `verify-proof` | no |
 | **N1** | `indexer.rs`: GraphQL lookup in Rust (HTTP client, new dependency), `verify-proof` complete against a known Preview transaction | read-only |
 | **N2** | Contract in repo + sidecar (TS, pinned versions). End-to-end on a local devnet (`undeployed`): deploy, notarize, look up | local devnet |
 | **N3** | Rust↔sidecar process management, keyring seed, Preferences page, Notarize dialog, details tile, status | — |
 | **N4** | Deploy the shared contract on Preview, set it as the default, full manual run (fund → DUST → notarize → export → verify on another machine) | Preview |
+
+**What N0 does, in detail:**
+- `metis verify-proof <file>` checks the format, domain, hex and base64 fields, recomputes the digest and commitment, and names the task or project. The on-chain part comes in N1: it prints "not yet submitted" for a file without a transaction, and "not available yet (phase N1)" otherwise.
+- `metis notarize --dry-run --task <id>|--project <id>` prints the snapshot and a commitment for it. Nothing is stored or sent.
+- Proof files leave out `network`, `contract`, `tx_hash`, `block_height` and `block_time_ms` until the notarization has a transaction. That is always the case in N0.
+- New rows record `network = "preview"` and an empty `contract_address` until a contract is set (N4).
+- `taken_at` is UTC with whole seconds (`2026-11-19T14:01:55Z`). `due` and `deadline` are copied exactly as stored. Attachments are listed by file name only (§11.2). Sub-projects aren't included in a project snapshot.
+- Backups are format version 3. Restoring a v3 backup replaces the table. Restoring a v1 or v2 backup, a Planify restore and "delete everything" keep existing notarizations, because their salts can't be recovered otherwise. Their links to the replaced tasks are cleared.
+- Nothing calls `prepare` or `export_proof` outside tests yet. They are marked `expect(dead_code)` until N3 wires them to the UI.
 
 Each phase ends with `cargo test`, clippy clean, and doc updates (DESIGN.md §1 non-goals, README "makes no network calls", which becomes "unless you enable Notarize").
 

@@ -338,9 +338,10 @@ Root (gpui-component) ── Workspace (single GPUI Entity, Render)
 
 ## 7. Testing
 
-- `nix-shell --run 'cargo test'`: **26 tests** (+1 ignored).
+- `nix-shell --run 'cargo test'`: **43 tests** (+1 ignored).
   - Store: seeding, add/complete/delete, due times, subtask cascade, labels, new-task position, move/reorder, explicit and automatic reminders, backup→restore round trip, rejection of bad backups, productivity counts and streak.
   - Parser: dates, weekdays, relative dates, times, smart dates off.
+  - Notarize (N0): the §2 golden vector, canonical snapshots (exact bytes, sorted keys, dates as stored, no ids or colours), random salts, pending rows, proof export and parsing, offline verification and its errors (tampering, bad hex/base64, wrong versions, bad snapshots), notarizations kept when a task is deleted. Store: notarizations survive backup → restore (v3); v2 restores keep them; damaged ones are refused.
   - Planify import: a database using Planify's real schema, a backup JSON, rejection of Metis backups, detection of dropped file types, re-import detection with Skip adding nothing, Replace updating changed tasks without duplicates (subtasks stay linked), title matching for data without provenance, provenance surviving backup/restore, and the import summary text. Store: unique backup names. Restore from a Planify backup replaces everything. An ignored test (`METIS_PLANIFY_SAMPLES=<dir> cargo test real_planify_backups -- --ignored`) imports real Planify backups into a throwaway store and prints counts only.
 - `cargo clippy --all-targets` is clean.
 - **Manual UI check (headless sway + lavapipe + grim, virtual keyboard and pointer).**

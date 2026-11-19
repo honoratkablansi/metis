@@ -12,6 +12,7 @@ mod cli;
 mod content;
 mod detail;
 mod import;
+mod notary;
 mod platform;
 mod preferences;
 mod productivity;
