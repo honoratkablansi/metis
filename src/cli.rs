@@ -8,6 +8,8 @@
 //! metis verify-proof [--offline] [--indexer <url>] <file>   check a .metis-proof.json file
 //! metis notarize --dry-run --task <id>|--project <id>
 //! metis notarize --task <id>|--project <id> --dev-sidecar <main.js> --dev-config <file> [--out <file>]
+//! metis notarize --task <id>|--project <id> --native --dev-config <file> [--out <file>]   (feature `native`)
+//! metis notarize --native --dev-config <file> --wallet                                    (feature `native`)
 //! ```
 
 use std::io::{BufRead as _, IsTerminal as _, Write as _};
@@ -55,6 +57,11 @@ Development (local Midnight devnet only, see docs/NOTARIZE.md):
         --dev-config      JSON file with the sidecar's init parameters, seed included;
                           networkId must be \"undeployed\"
         --out <file>      where to write the proof (default notarization-<id>.metis-proof.json)
+  metis notarize --task <id> | --project <id> --native --dev-config <file> [--out <file>]
+                                              the same, in-process in Rust: no Node, no proof server
+                                              (builds with `--features native` only)
+  metis notarize --native --dev-config <file> --wallet
+                                              show the wallet's address and DUST from the chain
 ";
 
 /// Handle CLI arguments. `None` means "no command: start the GUI".
@@ -483,26 +490,40 @@ fn verify_proof_to(
     }
 }
 
-fn notarize(args: &[String]) -> i32 {
-    const USAGE: &str = "usage: metis notarize --dry-run --task <id> | --project <id>\n       \
-                         metis notarize --task <id> | --project <id> --dev-sidecar <main.js> --dev-config <file> [--out <file>]";
-    let target = match args
+/// `--task <id>` or `--project <id>`.
+fn parse_target(args: &[String]) -> Option<Target> {
+    match args
         .iter()
         .position(|a| a == "--task" || a == "--project")
         .and_then(|at| Some((args[at].as_str(), args.get(at + 1)?.parse().ok()?)))
     {
-        Some(("--task", id)) => Target::Task(id),
-        Some((_, id)) => Target::Project(id),
-        None => {
-            eprintln!("{USAGE}");
-            return 2;
-        }
+        Some(("--task", id)) => Some(Target::Task(id)),
+        Some((_, id)) => Some(Target::Project(id)),
+        None => None,
+    }
+}
+
+/// The value after `flag`: `None` if the flag is absent, `Some(None)` if it
+/// has no value.
+fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<Option<&'a str>> {
+    args.iter()
+        .position(|a| a == flag)
+        .map(|at| args.get(at + 1).map(String::as_str))
+}
+
+fn notarize(args: &[String]) -> i32 {
+    const USAGE: &str = "usage: metis notarize --dry-run --task <id> | --project <id>\n       \
+                         metis notarize --task <id> | --project <id> --dev-sidecar <main.js> --dev-config <file> [--out <file>]\n       \
+                         metis notarize --task <id> | --project <id> --native --dev-config <file> [--out <file>]\n       \
+                         metis notarize --native --dev-config <file> --wallet";
+    if args.iter().any(|a| a == "--native") {
+        return native_command(args, USAGE);
+    }
+    let Some(target) = parse_target(args) else {
+        eprintln!("{USAGE}");
+        return 2;
     };
-    let value = |flag: &str| {
-        args.iter()
-            .position(|a| a == flag)
-            .map(|at| args.get(at + 1).map(String::as_str))
-    };
+    let value = |flag: &str| flag_value(args, flag);
     if let Some(sidecar) = value("--dev-sidecar") {
         let (Some(sidecar), Some(Some(config))) = (sidecar, value("--dev-config")) else {
             eprintln!("{USAGE}");
@@ -569,18 +590,9 @@ fn dev_notarize(
     out: Option<&str>,
 ) -> anyhow::Result<i32> {
     // The file holds the seed: read it, never print it.
-    let config: Value = serde_json::from_slice(
-        &std::fs::read(config_path)
-            .with_context(|| format!("reading {}", config_path.display()))?,
-    )
-    .with_context(|| format!("{} is not JSON", config_path.display()))?;
+    let config = read_dev_config(config_path, "--dev-sidecar")?;
     let field = |key: &str| config.get(key).and_then(Value::as_str);
     let network = field("networkId").context("the dev config has no networkId")?;
-    if network != "undeployed" {
-        bail!(
-            "--dev-sidecar is for the local devnet only (networkId \"undeployed\"), not {network:?}"
-        );
-    }
     let contract = field("contractAddress")
         .context("the dev config has no contractAddress")?
         .trim_start_matches("0x")
@@ -648,17 +660,182 @@ fn dev_notarize(
     if let Err(e) = sidecar.shutdown(Duration::from_secs(30)) {
         eprintln!("metis: stopping the sidecar: {e:#}");
     }
+    write_proof(&store, pending.id, out)?;
+    Ok(code)
+}
 
+/// Export notarization `id`'s proof to `out` (default
+/// `notarization-<id>.metis-proof.json`).
+fn write_proof(store: &Store, id: crate::store::Id, out: Option<&str>) -> anyhow::Result<()> {
     let n = store
-        .notarization(pending.id)
+        .notarization(id)
         .context("the notarization disappeared")?;
     let path = out.map_or_else(
-        || PathBuf::from(format!("notarization-{}.metis-proof.json", pending.id)),
+        || PathBuf::from(format!("notarization-{id}.metis-proof.json")),
         PathBuf::from,
     );
     let proof = serde_json::to_vec_pretty(&notary::export_proof(n))?;
     std::fs::write(&path, proof).with_context(|| format!("writing {}", path.display()))?;
     println!("proof written to {}", path.display());
+    Ok(())
+}
+
+/// Read a dev config (it holds the seed: read it, never print it) and refuse
+/// anything but the local devnet.
+fn read_dev_config(config_path: &Path, flag: &str) -> anyhow::Result<Value> {
+    let config: Value = serde_json::from_slice(
+        &std::fs::read(config_path)
+            .with_context(|| format!("reading {}", config_path.display()))?,
+    )
+    .with_context(|| format!("{} is not JSON", config_path.display()))?;
+    let network = config
+        .get("networkId")
+        .and_then(Value::as_str)
+        .context("the dev config has no networkId")?;
+    if network != "undeployed" {
+        bail!("{flag} is for the local devnet only (networkId \"undeployed\"), not {network:?}");
+    }
+    Ok(config)
+}
+
+#[cfg(not(feature = "native"))]
+fn native_command(_args: &[String], _usage: &str) -> i32 {
+    eprintln!(
+        "metis: --native needs a build with the `native` feature \
+         (cargo build --features native); see docs/NOTARIZE.md, option B"
+    );
+    2
+}
+
+/// `metis notarize --native`: option B on a local devnet.
+#[cfg(feature = "native")]
+fn native_command(args: &[String], usage: &str) -> i32 {
+    let Some(Some(config_path)) = flag_value(args, "--dev-config") else {
+        eprintln!("{usage}");
+        return 2;
+    };
+    let config = match read_dev_config(Path::new(config_path), "--native")
+        .and_then(|c| crate::native::Config::from_json(&c))
+    {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("metis: {err:#}");
+            return 1;
+        }
+    };
+    if args.iter().any(|a| a == "--wallet") {
+        return match crate::native::wallet(&config) {
+            Ok(w) => {
+                println!("wallet      {}", w.address);
+                println!("dust key    {}", w.dust_public);
+                println!(
+                    "DUST        {} SPECK in {} outputs ({} DUST events, block {})",
+                    w.dust_balance, w.dust_utxos, w.dust_events, w.tip_height
+                );
+                0
+            }
+            Err(err) => {
+                eprintln!("metis: {err:#}");
+                1
+            }
+        };
+    }
+    let Some(target) = parse_target(args) else {
+        eprintln!("{usage}");
+        return 2;
+    };
+    let out = match flag_value(args, "--out") {
+        Some(Some(out)) => Some(out),
+        Some(None) => {
+            eprintln!("{usage}");
+            return 2;
+        }
+        None => None,
+    };
+    match dev_notarize_native(target, &config, out) {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("metis: {err:#}");
+            1
+        }
+    }
+}
+
+/// Like [`dev_notarize`], with the in-process Rust path instead of the sidecar.
+#[cfg(feature = "native")]
+fn dev_notarize_native(
+    target: Target,
+    config: &crate::native::Config,
+    out: Option<&str>,
+) -> anyhow::Result<i32> {
+    use crate::native::Outcome;
+
+    let contract = notary::to_hex(&config.contract);
+    let mut store =
+        Store::open_default().with_context(|| format!("opening {}", Store::db_path().display()))?;
+    let pending = notary::prepare_on(&mut store, target, &config.network_id, &contract)?;
+    println!(
+        "notarization {}: commitment {} on {}, contract {contract}",
+        pending.id,
+        notary::to_hex(&pending.commitment),
+        config.network_id
+    );
+    let started = Instant::now();
+    let result = crate::native::notarize(config, pending.commitment, |line| println!("{line}"));
+    let elapsed = started.elapsed().as_secs_f64();
+    let code = match result {
+        Ok(Outcome::Included {
+            tx_hash,
+            block_height,
+            block_time_ms,
+            fee,
+            fee_reported,
+            timings,
+        }) => {
+            let tx = NotarizationTx {
+                tx_hash: Some(tx_hash.clone()),
+                block_height: Some(block_height),
+                block_time_ms: Some(block_time_ms),
+            };
+            store.update_notarization(pending.id, NotarizationStatus::Confirmed, &tx, None)?;
+            println!(
+                "\u{2714} notarized in block {block_height}, transaction {tx_hash} ({elapsed:.1} s from start)"
+            );
+            println!(
+                "timings ms: sync {}, build {}, prove {}, submit {}, inclusion {}; \
+                 fee {fee} SPECK (indexer: {})",
+                timings.sync_ms,
+                timings.build_ms,
+                timings.prove_ms,
+                timings.submit_ms,
+                timings.inclusion_ms,
+                fee_reported.as_deref().unwrap_or("?")
+            );
+            0
+        }
+        Ok(Outcome::AlreadyNotarized) => {
+            let why = "already notarized; Metis knows no transaction for it";
+            store.update_notarization(
+                pending.id,
+                NotarizationStatus::Failed,
+                &NotarizationTx::default(),
+                Some(why),
+            )?;
+            eprintln!("\u{2718} {why}");
+            1
+        }
+        Err(e) => {
+            store.update_notarization(
+                pending.id,
+                NotarizationStatus::Failed,
+                &NotarizationTx::default(),
+                Some(&format!("{e:#}")),
+            )?;
+            eprintln!("\u{2718} notarize failed: {e:#}");
+            1
+        }
+    };
+    write_proof(&store, pending.id, out)?;
     Ok(code)
 }
 
@@ -828,5 +1005,52 @@ mod tests {
         assert_eq!(run(&["x.json", "--indexer"]).0, 2);
         assert_eq!(run(&["--bogus", "x.json"]).0, 2);
         assert_eq!(run(&["/nonexistent/x.json"]).0, 1);
+    }
+
+    fn strings(args: &[&str]) -> Vec<String> {
+        args.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn notarize_flags() {
+        assert!(matches!(
+            parse_target(&strings(&["--task", "7"])),
+            Some(Target::Task(7))
+        ));
+        assert!(matches!(
+            parse_target(&strings(&["--native", "--project", "3"])),
+            Some(Target::Project(3))
+        ));
+        assert!(parse_target(&strings(&["--task"])).is_none());
+        assert!(parse_target(&strings(&["--task", "x"])).is_none());
+        let args = strings(&["--out", "f", "--dev-config"]);
+        assert_eq!(flag_value(&args, "--out"), Some(Some("f")));
+        assert_eq!(flag_value(&args, "--dev-config"), Some(None));
+        assert_eq!(flag_value(&args, "--wallet"), None);
+    }
+
+    #[test]
+    fn dev_config_is_devnet_only() {
+        let dir = std::env::temp_dir().join(format!("metis-devcfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("c.json");
+        std::fs::write(&path, r#"{"networkId":"preview","seed":"00"}"#).unwrap();
+        let err = read_dev_config(&path, "--native").unwrap_err().to_string();
+        assert!(
+            err.contains("local devnet only") && err.contains("--native"),
+            "{err}"
+        );
+        std::fs::write(&path, r#"{"networkId":"undeployed"}"#).unwrap();
+        assert!(read_dev_config(&path, "--native").is_ok());
+        std::fs::write(&path, "nope").unwrap();
+        assert!(read_dev_config(&path, "--native").is_err());
+        assert!(read_dev_config(&dir.join("missing.json"), "--native").is_err());
+    }
+
+    #[test]
+    fn native_usage() {
+        // No --dev-config: usage error, whether or not the feature is built.
+        assert_eq!(notarize(&strings(&["--native", "--task", "1"])), 2);
+        assert_eq!(notarize(&strings(&["--native", "--dev-config"])), 2);
     }
 }

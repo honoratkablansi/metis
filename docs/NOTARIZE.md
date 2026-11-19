@@ -285,7 +285,7 @@ Each phase ends with `cargo test`, clippy clean, and doc updates (DESIGN.md §1 
 
 ## 11. Open questions
 
-1. **⏳ Decision pending: Docker + Node dependency.** Notarizing needs a local proof server (Docker, about 1.5 GiB RAM) and a Node 22 runtime. Is that acceptable for a "light" app, given it's opt-in? The alternative is a Rust-native path on the low-level ledger crates (`midnight-ledger`, `midnight-zkir`), which means rebuilding wallet sync and DUST handling: much more work, and unsupported.
+1. **⏳ Decision pending: Docker + Node dependency.** Notarizing needs a local proof server (Docker, about 1.5 GiB RAM) and a Node 22 runtime. Is that acceptable for a "light" app, given it's opt-in? The alternative is a Rust-native path on the low-level ledger crates (`midnight-ledger`, `midnight-zkir`), which means rebuilding wallet sync and DUST handling: more work, and unsupported. Option B (§12) now does this for the notarize call and works end to end on the local devnet.
 2. **Snapshot scope:** should attachment file hashes be included in v1?
 3. **Wallet per user vs per notarization** (linkability vs funding friction).
 4. **Faucet automation:** whether the faucet can be called by a script is unverified. v1 assumes the user opens the faucet page.
@@ -294,3 +294,66 @@ Each phase ends with `cargo test`, clippy clean, and doc updates (DESIGN.md §1 
 7. **Reply size.** Every check downloads the contract's whole state, which grows with each notarization. Replies are capped at 64 MB. Revisit before N4, for example by asking the indexer for less or by checking a Merkle-tree contract instead of a set.
 8. **CI not yet run with the Midnight crates.** The Windows build relies on `AWS_LC_SYS_PREBUILT_NASM=1` (from the aws-lc-sys docs), and neither the Windows nor the Ubuntu 22.04 build has been run with these dependencies. Confirm with a manual workflow run before the next release.
 9. **Rootless Docker and the proof server's downloads.** On the development machine (rootless Docker), containers on the compose network lost outbound DNS and HTTPS for a while, so the proof server couldn't fetch its parameters and exited or hung. The parameters had to be fetched on the host and copied in. Users may hit the same: N3 should name it when proving times out, and the docs should show how to fill the cache.
+
+---
+
+## 12. Option B: in-process Rust (no Node, no proof server)
+
+Branch `feat/notarize-b-rust-native`. Status: **works end to end on the local devnet** (2026-11-19). Development spike, not wired into the app.
+
+**What it is.** The whole notarization runs inside the `metis` process, in Rust, with Midnight's official crates. There's no sidecar, no Node, no proof server and no Docker on the notarize path. Code: `src/native/`, behind the cargo feature `native` (off by default, so the normal build is unchanged).
+
+- `keys.rs`: derives the wallet's keys from its 32-byte seed the way the TS wallet SDK does (`wallet-sdk-hd` 4.0.0, `WalletSeeds.fromMasterSeed`). It uses BIP32 over secp256k1 at `m/44'/2400'/0'/<role>/0`, with role 0 for NIGHT and role 2 for DUST. The NIGHT key is a Schnorr key made from the role seed. Its hash is the address, bech32m-encoded as `mn_addr_<network>1…`. The DUST key is `DustSecretKey::derive_secret_key`. midnight-node's toolkit uses the same paths (`ledger/helpers/unsafe/src/ledger_9/wallet/hd.rs`).
+- `chain.rs`: indexer and node. It reads the tip (`block { height timestamp ledgerParameters }`) and the contract's current state (`contractAction(address) { state }`), and gets every DUST ledger event from the `dustLedgerEvents` subscription over WebSocket (`graphql-transport-ws`, the same source the wallet SDK's DUST wallet syncs from). It submits with the node's `author_submitExtrinsic`. The extrinsic is encoded by hand: an unsigned v4 extrinsic carrying `Midnight::send_mn_transaction` (pallet 5, call 0). Its bytes match what polkadot.js builds against the devnet node's metadata (unit test). It waits for inclusion by polling `transactions(offset: {hash})`.
+- `tx.rs`: the transaction.
+  - The call's Impact program is written out op for op, as the Compact 0.36.1 compiler emits it in `managed/notary/contract/index.js`: the `member` check that must answer false, the set insert and the counter increment.
+  - `StandardTransaction::add_calls` partitions the transcript and builds the proof preimage.
+  - DUST state: `DustLocalState::replay_events` over the indexer's events, then `process_ttls`.
+  - Fee: `DustLocalState::spend` on the wallet's outputs, put in the call's intent as `DustActions`. The amount comes from `fees_with_margin(params, 3)` and `balance()` on the unproven transaction, the same loop as the toolkit's `pay_fees`. The ledger estimates proof sizes on unproven transactions, so proving happens once. The proven transaction is checked again, and gets more DUST and another proof if it falls short.
+  - No NIGHT is spent and nothing is registered, so nothing is signed: the DUST spend is authorized by its proof.
+- `prover.rs`: in-process proving, by `Transaction::prove` with a proving provider that picks the ZKIR version from each circuit's IR, as the proof server does (`proof-server/src/versioned_ir.rs`). The DUST spend circuit is ZKIR v2 (`midnight-zkir` 2.2.0). The notary circuit is ZKIR v3 (`midnight-zkir` 3.2.1), and its keys are compiled into the binary (prover key 224 KB). Before proving, Metis checks that the contract's on-chain verifier key equals the compiled-in one. The Zswap and DUST keys and the public parameters come from Midnight's parameter cache (`$MIDNIGHT_PP`, else `~/.cache/midnight/zk-params`). They are fetched from `srs.midnight.network` when missing and checked against the hashes pinned in the ledger crates.
+- `metis notarize --task <id> | --project <id> --native --dev-config <file> [--out <file>]` stores the notarization, runs all of the above, records the transaction and exports the proof, like `--dev-sidecar`. `metis notarize --native --dev-config <file> --wallet` prints the address, the DUST public key and the DUST balance from the chain. The dev config is the same file as for `--dev-sidecar`: `networkId` (must be `undeployed`), `nodeUrl`, `indexerUrl`, `contractAddress`, `seed`. A build without the feature answers `--native` with a message saying how to build it.
+
+**Crates** ✔ (crates.io, Apache-2.0, versions aligned with what N1 already locked): `midnight-ledger-v9` 1.0.2 (`proving`, no default features), `midnight-zkir` 3.2.1 and 2.2.0, `midnight-transient-crypto` 3.1.0, `midnight-onchain-runtime` 4.0.1, `midnight-zswap` 9.0.1, `midnight-coin-structure` 3.0.1, plus N1's `midnight-base-crypto` 1.1.1, `midnight-onchain-state` 4.0.1, `midnight-serialize` 1.2.1 and `midnight-storage` 3.1.0. Others: `bip32` 0.5.3 (the toolkit's version, k256 backend only), `bech32` 0.12.0, `tungstenite` 0.30.0 (plain `ws://` only), `tokio` 1.54.1 (a current-thread runtime to drive proving), `rand` 0.8.8. **No git dependencies.** midnight-node's helper crates (`midnight-node-ledger-helpers`, `midnight-ledger-unsafe-helpers`) aren't on crates.io, and they pull ledger 8, subxt and the whole node workspace. So they were read, not reused. About 1,250 lines (`src/native/` without tests, comments included) do the part of them a notarization needs.
+
+**Reused vs written here.** Reused: key derivation primitives, transcript partitioning and proof preimages, DUST state replay and spends, fee and balance computation, proving, sealing and serialization: all from the ledger crates. Written here: the HD walk and address encoding (small), the notary's Impact program, the indexer and node clients (GraphQL, graphql-ws, SCALE extrinsic), the versioned proving provider and key resolver, and the fee loop.
+
+**Running its end-to-end test:**
+```sh
+nix-shell --run 'WALLETS=/path/to/wallets.json WALLET=B node midnight/devnet/e2e-native.mjs'
+```
+`midnight/devnet/e2e-native.mjs` builds `metis` with `--features native` (or uses `METIS_BIN`). It takes the contract from `CONTRACT`, or deploys one with the sidecar (the only step that needs Node and the proof server). Then it checks:
+- `--wallet` shows the address that's in the wallets file, and DUST;
+- `metis notarize --native` on a task in a throwaway `METIS_DATA_DIR` gives a confirmed row and a proof file;
+- `metis verify-proof` says ✔ Valid with the real block, and the tampered, never-submitted and unknown-transaction proofs fail with exit code 1, as in `e2e.mjs`;
+- the seed appears in no output.
+
+**Results** ✔ (2026-11-19, wallet B, contract `3bd3ef665567bd7791ff4d5c97aba577d765571fcab1259a12f1f7735ef898ad` deployed by wallet B with the sidecar):
+- Milestone 1: the derived address is wallet B's address in `wallets.json` (`mn_addr_undeployed1wt3gys…h2g4x`).
+- Milestone 2: replaying the chain's DUST events (84 at the time) gives one DUST output. Its value matches the TS wallet SDK's balance read at nearly the same moment, to the last 9 digits. The rest of the difference is accrual between the two reading times (Metis values DUST at the tip block's time, the SDK at the wall clock).
+- Milestones 3–5: three notarizations (blocks 3290, 3307, 3707). The last two are `e2e-native.mjs` runs, ALL PASSED, including `verify-proof` ✔ Valid and the three negative cases.
+
+| Step (release build, warm parameter cache) | Time |
+|---|---|
+| Sync: tip, contract state, 95 DUST events replayed | 0.27 s |
+| Build the call and size the DUST fee | 0.04 s |
+| Prove both proofs (call + DUST spend) and seal | 3.8 s |
+| Submit | 0.14 s |
+| Submission to inclusion | 14.7 s |
+| `metis notarize --native`, process start to recorded row | 19.0 s |
+| `--wallet` (sync only) | 0.2 s |
+
+A debug build proves in about 12 s. Compare with option A's 42 s (§9), most of it the Node wallet's 18 s sync. The transaction is 7,425 bytes. The fee, as the indexer reports it, was 192,252,156,253,274 SPECK. Metis paid 219,991,289,373,201: the margin of 3 blocks of price increase, the same as the toolkit.
+
+**Build cost** (shared machine, under load from other builds, so times are rough): with `native`, 40 more packages in `Cargo.lock`. The first debug build of the new dependencies took about 12 minutes. A full release build with `native` took 38 minutes. The release binary is 80.2 MB with `native` and 48.5 MB without, so about 32 MB more. The default build doesn't compile any of these crates.
+
+**Limits and what's unverified:**
+- Devnet only, by design of the command. Nothing has run on Preview. There, the full DUST event replay will be longer: the subscription starts from the first event each time, and nothing is cached between runs.
+- WebSocket subscriptions are plain `ws://` only. Preview's `wss://` needs a TLS feature of `tungstenite` (rustls, as `ureq` uses).
+- Only DUST pays: NIGHT outputs and DUST registration aren't handled. A wallet must already hold DUST (registration still goes through the sidecar or another wallet).
+- "Already notarized" is answered from the contract state before anything is built. The transcript also rejects a repeat (unit test). A race where the same commitment lands first between the check and inclusion would make the transaction fail on-chain. It's reported as an error, but the case wasn't run.
+- The Impact program is copied from the compiled contract. If `notary.compact` changes, the program must change with it. Proving catches a mismatch (the circuit checks the transcript), and Metis refuses a contract whose verifier key isn't the compiled-in one.
+- The extrinsic's pallet and call indices (5, 0) are fixed. A runtime upgrade that moves them would break submission. Reading them from the node's metadata would fix that.
+- The first notarization on a machine with an empty parameter cache downloads about 33 MB of keys and parameters. That was not timed: the cache was warm.
+- The DUST UTXO selection is the toolkit's simple one: first outputs first, nothing spent and still pending is tracked across runs. Two notarizations started within one block could pick the same DUST output, and the second would fail.
+- Windows and macOS builds with `native` weren't tried.

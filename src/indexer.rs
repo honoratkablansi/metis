@@ -207,7 +207,7 @@ struct GqlBlock {
 /// The User-Agent is ureq's default (`ureq/<version>`), not `metis/<version>`:
 /// on 2026-11-19 the Preview indexer's load balancer answered 403 to any
 /// User-Agent containing "metis", in any case.
-fn agent() -> ureq::Agent {
+pub(crate) fn agent() -> ureq::Agent {
     let tls = ureq::tls::TlsConfig::builder()
         .root_certs(ureq::tls::RootCerts::PlatformVerifier)
         .build();

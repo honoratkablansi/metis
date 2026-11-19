@@ -13,6 +13,8 @@ mod content;
 mod detail;
 mod import;
 mod indexer;
+#[cfg(feature = "native")]
+mod native;
 mod notary;
 mod platform;
 mod preferences;

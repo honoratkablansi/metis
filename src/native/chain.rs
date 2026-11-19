@@ -1,0 +1,445 @@
+//! What option B reads from and sends to a Midnight network, without Node:
+//! GraphQL queries to the indexer over HTTP, its `dustLedgerEvents`
+//! subscription over WebSocket (`graphql-transport-ws`), and the node's
+//! `author_submitExtrinsic` JSON-RPC.
+
+use std::net::TcpStream;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result, anyhow, bail};
+use serde_json::{Value, json};
+use tungstenite::client::IntoClientRequest as _;
+use tungstenite::stream::MaybeTlsStream;
+use tungstenite::{Message, WebSocket};
+
+use crate::notary::{from_hex, to_hex};
+
+/// The chain tip, as the indexer has it.
+#[derive(Clone, Debug)]
+pub struct Tip {
+    pub height: u64,
+    /// Milliseconds since the UNIX epoch.
+    pub timestamp_ms: u64,
+    /// Tagged `LedgerParameters` in force at this block.
+    pub ledger_parameters: Vec<u8>,
+}
+
+/// A transaction the indexer has seen in a block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Included {
+    pub block_height: i64,
+    pub block_time_ms: i64,
+    /// `SUCCESS`, `PARTIAL_SUCCESS` or `FAILURE`.
+    pub status: String,
+    /// Fee paid, in SPECK, if the indexer reports it.
+    pub fee: Option<String>,
+}
+
+pub struct Indexer {
+    http: String,
+    ws: String,
+}
+
+impl Indexer {
+    /// `http` is the GraphQL endpoint (`…/api/v4/graphql`); the WebSocket one
+    /// is the same URL with `ws(s)://` and `/ws` appended, as the indexer
+    /// serves it.
+    pub fn new(http: &str) -> Result<Self> {
+        let http = http.trim_end_matches('/').to_string();
+        let ws = if let Some(rest) = http.strip_prefix("http://") {
+            format!("ws://{rest}/ws")
+        } else if let Some(rest) = http.strip_prefix("https://") {
+            format!("wss://{rest}/ws")
+        } else {
+            bail!("the indexer URL must start with http:// or https://");
+        };
+        Ok(Self { http, ws })
+    }
+
+    fn query(&self, query: &str, variables: Value) -> Result<Value> {
+        let body = json!({ "query": query, "variables": variables });
+        let mut response = crate::indexer::agent()
+            .post(&self.http)
+            .header("Accept", "application/json")
+            .send_json(&body)
+            .map_err(|e| anyhow!("can't reach the indexer at {}: {e}", self.http))?;
+        let status = response.status();
+        let text = response
+            .body_mut()
+            .with_config()
+            .limit(64 * 1024 * 1024)
+            .read_to_string()
+            .context("reading the indexer's reply")?;
+        if !status.is_success() {
+            bail!("the indexer answered HTTP {}", status.as_u16());
+        }
+        graphql_data(&text)
+    }
+
+    pub fn tip(&self) -> Result<Tip> {
+        let data = self.query("{ block { height timestamp ledgerParameters } }", json!({}))?;
+        let block = data.get("block").context("the indexer has no blocks yet")?;
+        Ok(Tip {
+            height: block
+                .get("height")
+                .and_then(Value::as_u64)
+                .context("block height")?,
+            timestamp_ms: block
+                .get("timestamp")
+                .and_then(Value::as_u64)
+                .context("block timestamp")?,
+            ledger_parameters: from_hex(
+                block
+                    .get("ledgerParameters")
+                    .and_then(Value::as_str)
+                    .context("ledger parameters")?,
+            )
+            .context("ledger parameters are not hex")?,
+        })
+    }
+
+    /// The contract's current state (tagged `ContractState`), or `None` if the
+    /// indexer knows no such contract.
+    pub fn contract_state(&self, address: &str) -> Result<Option<Vec<u8>>> {
+        let data = self.query(
+            "query($a: HexEncoded!) { contractAction(address: $a) { state } }",
+            json!({ "a": address }),
+        )?;
+        match data.get("contractAction") {
+            None | Some(Value::Null) => Ok(None),
+            Some(action) => {
+                let state = action
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .context("contract state")?;
+                Ok(Some(from_hex(state).context("contract state is not hex")?))
+            }
+        }
+    }
+
+    /// The transaction with this hash, if the indexer has it in a block.
+    pub fn transaction(&self, hash: &[u8; 32]) -> Result<Option<Included>> {
+        let data = self.query(
+            "query($h: HexEncoded!) { transactions(offset: {hash: $h}) { \
+             __typename hash block { height timestamp } \
+             ... on RegularTransaction { transactionResult { status } fee } } }",
+            json!({ "h": to_hex(hash) }),
+        )?;
+        let Some(tx) = data
+            .get("transactions")
+            .and_then(Value::as_array)
+            .and_then(|txs| txs.first())
+        else {
+            return Ok(None);
+        };
+        let block = tx.get("block").context("transaction without a block")?;
+        Ok(Some(Included {
+            block_height: block
+                .get("height")
+                .and_then(Value::as_i64)
+                .context("block height")?,
+            block_time_ms: block
+                .get("timestamp")
+                .and_then(Value::as_i64)
+                .context("block timestamp")?,
+            status: tx
+                .pointer("/transactionResult/status")
+                .and_then(Value::as_str)
+                .unwrap_or("SUCCESS")
+                .to_string(),
+            fee: tx.get("fee").and_then(Value::as_str).map(str::to_string),
+        }))
+    }
+
+    /// Every DUST ledger event from the first, in order: `(id, tagged event)`.
+    /// The indexer keeps the subscription open after the last one; this stops
+    /// at the `maxId` the events report, or after `idle` without a message.
+    pub fn dust_events(&self, idle: Duration) -> Result<Vec<(u64, Vec<u8>)>> {
+        let mut ws = GraphqlWs::connect(&self.ws, idle)?;
+        ws.subscribe("subscription { dustLedgerEvents { id raw maxId } }")?;
+        let mut events = Vec::new();
+        loop {
+            let Some(payload) = ws.next()? else {
+                // No message for `idle`: the chain has no (more) DUST events.
+                break;
+            };
+            let event = payload
+                .pointer("/data/dustLedgerEvents")
+                .context("a dustLedgerEvents message without the event")?;
+            let id = event
+                .get("id")
+                .and_then(Value::as_u64)
+                .context("event id")?;
+            let max = event
+                .get("maxId")
+                .and_then(Value::as_u64)
+                .context("event maxId")?;
+            let raw = from_hex(
+                event
+                    .get("raw")
+                    .and_then(Value::as_str)
+                    .context("event raw")?,
+            )
+            .context("event raw is not hex")?;
+            events.push((id, raw));
+            if id >= max {
+                break;
+            }
+        }
+        ws.close();
+        Ok(events)
+    }
+}
+
+/// `data` of a GraphQL reply, or its errors as one error.
+fn graphql_data(text: &str) -> Result<Value> {
+    let reply: Value = serde_json::from_str(text).context("the indexer's reply is not JSON")?;
+    if let Some(errors) = reply.get("errors").and_then(Value::as_array)
+        && !errors.is_empty()
+    {
+        let messages: Vec<&str> = errors
+            .iter()
+            .filter_map(|e| e.get("message").and_then(Value::as_str))
+            .collect();
+        bail!("indexer query failed: {}", messages.join("; "));
+    }
+    reply
+        .get("data")
+        .cloned()
+        .context("the indexer's reply has neither data nor errors")
+}
+
+/// A minimal `graphql-transport-ws` client: one subscription at a time.
+struct GraphqlWs {
+    socket: WebSocket<MaybeTlsStream<TcpStream>>,
+}
+
+impl GraphqlWs {
+    fn connect(url: &str, idle: Duration) -> Result<Self> {
+        let mut request = url
+            .into_client_request()
+            .with_context(|| format!("indexer WebSocket URL {url}"))?;
+        request.headers_mut().insert(
+            "Sec-WebSocket-Protocol",
+            "graphql-transport-ws"
+                .parse()
+                .context("WebSocket protocol header")?,
+        );
+        let (socket, _) = tungstenite::connect(request)
+            .with_context(|| format!("can't open the indexer WebSocket at {url}"))?;
+        match socket.get_ref() {
+            MaybeTlsStream::Plain(tcp) => tcp
+                .set_read_timeout(Some(idle))
+                .context("setting the WebSocket read timeout")?,
+            _ => bail!("only ws:// indexer subscriptions are supported in this build"),
+        }
+        let mut ws = Self { socket };
+        ws.send(&json!({ "type": "connection_init" }))?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if Instant::now() > deadline {
+                bail!("the indexer didn't acknowledge the WebSocket connection");
+            }
+            let Some(msg) = ws.read_json()? else { continue };
+            match msg.get("type").and_then(Value::as_str) {
+                Some("connection_ack") => return Ok(ws),
+                Some("ping") => ws.send(&json!({ "type": "pong" }))?,
+                other => bail!("unexpected WebSocket message before ack: {other:?}"),
+            }
+        }
+    }
+
+    fn send(&mut self, msg: &Value) -> Result<()> {
+        self.socket
+            .send(Message::text(msg.to_string()))
+            .context("writing to the indexer WebSocket")
+    }
+
+    fn subscribe(&mut self, query: &str) -> Result<()> {
+        self.send(&json!({ "id": "1", "type": "subscribe", "payload": { "query": query } }))
+    }
+
+    /// One JSON message, `None` on read timeout.
+    fn read_json(&mut self) -> Result<Option<Value>> {
+        match self.socket.read() {
+            Ok(Message::Text(text)) => Ok(Some(
+                serde_json::from_str(text.as_str()).context("a WebSocket message is not JSON")?,
+            )),
+            Ok(Message::Ping(data)) => {
+                self.socket
+                    .send(Message::Pong(data))
+                    .context("answering a WebSocket ping")?;
+                Ok(None)
+            }
+            Ok(Message::Close(_)) => bail!("the indexer closed the WebSocket"),
+            Ok(_) => Ok(None),
+            Err(tungstenite::Error::Io(e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                Err(anyhow!(Timeout))
+            }
+            Err(e) => Err(anyhow!(e).context("reading the indexer WebSocket")),
+        }
+    }
+
+    /// The next subscription payload; `None` after the idle timeout.
+    fn next(&mut self) -> Result<Option<Value>> {
+        loop {
+            let msg = match self.read_json() {
+                Ok(Some(msg)) => msg,
+                Ok(None) => continue,
+                Err(e) if e.is::<Timeout>() => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            match msg.get("type").and_then(Value::as_str) {
+                Some("next") => {
+                    return Ok(Some(msg.get("payload").cloned().unwrap_or(Value::Null)));
+                }
+                Some("ping") => self.send(&json!({ "type": "pong" }))?,
+                Some("error") => bail!(
+                    "the indexer rejected the subscription: {}",
+                    msg.get("payload").unwrap_or(&Value::Null)
+                ),
+                Some("complete") => return Ok(None),
+                _ => {}
+            }
+        }
+    }
+
+    fn close(mut self) {
+        let _ = self.send(&json!({ "id": "1", "type": "complete" }));
+        let _ = self.socket.close(None);
+    }
+}
+
+#[derive(Debug)]
+struct Timeout;
+
+impl std::fmt::Display for Timeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("timed out")
+    }
+}
+
+impl std::error::Error for Timeout {}
+
+// ----- node ------------------------------------------------------------------
+
+/// The pallet and call index of `Midnight::send_mn_transaction` in the node's
+/// runtime (`midnight-node` `runtime/src/lib.rs`: pallet 5, call 0). Checked
+/// against the devnet node's metadata with polkadot.js on 2026-11-19
+/// (`api.tx.midnight.sendMnTransaction(…).method` = `0x0500…`).
+const SEND_MN_TRANSACTION: [u8; 2] = [5, 0];
+/// An unsigned (bare) extrinsic, format version 4.
+const EXTRINSIC_V4_UNSIGNED: u8 = 0x04;
+
+/// SCALE compact encoding of a length.
+fn compact(n: usize, out: &mut Vec<u8>) {
+    // Lengths here are far below 2^30; the 4-byte mode covers them.
+    match n {
+        0..=0x3f => out.push((n as u8) << 2),
+        0x40..=0x3fff => out.extend_from_slice(&(((n as u16) << 2) | 0b01).to_le_bytes()),
+        0x4000..=0x3fff_ffff => out.extend_from_slice(&(((n as u32) << 2) | 0b10).to_le_bytes()),
+        _ => {
+            let bytes = (n as u64).to_le_bytes();
+            let used = 8 - (n as u64).leading_zeros() as usize / 8;
+            out.push((((used - 4) as u8) << 2) | 0b11);
+            out.extend_from_slice(&bytes[..used]);
+        }
+    }
+}
+
+/// The extrinsic carrying a serialized Midnight transaction.
+pub fn extrinsic(midnight_tx: &[u8]) -> Vec<u8> {
+    let mut body = vec![EXTRINSIC_V4_UNSIGNED];
+    body.extend_from_slice(&SEND_MN_TRANSACTION);
+    compact(midnight_tx.len(), &mut body);
+    body.extend_from_slice(midnight_tx);
+    let mut out = Vec::with_capacity(body.len() + 5);
+    compact(body.len(), &mut out);
+    out.extend_from_slice(&body);
+    out
+}
+
+/// Submit to the node over HTTP JSON-RPC. Returns the extrinsic hash.
+pub fn submit(node_url: &str, midnight_tx: &[u8]) -> Result<String> {
+    let url = node_url
+        .replacen("ws://", "http://", 1)
+        .replacen("wss://", "https://", 1);
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "author_submitExtrinsic",
+        "params": [format!("0x{}", to_hex(&extrinsic(midnight_tx)))],
+    });
+    let mut response = crate::indexer::agent()
+        .post(&url)
+        .send_json(&body)
+        .map_err(|e| anyhow!("can't reach the node at {url}: {e}"))?;
+    let reply: Value = response
+        .body_mut()
+        .read_json()
+        .context("the node's reply is not JSON")?;
+    if let Some(err) = reply.get("error") {
+        bail!("the node rejected the transaction: {err}");
+    }
+    reply
+        .get("result")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .context("the node's reply has no result")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scale_compact() {
+        let enc = |n| {
+            let mut v = Vec::new();
+            compact(n, &mut v);
+            v
+        };
+        // Vectors from the SCALE codec docs.
+        assert_eq!(enc(0), [0x00]);
+        assert_eq!(enc(1), [0x04]);
+        assert_eq!(enc(42), [0xa8]);
+        assert_eq!(enc(69), [0x15, 0x01]);
+        assert_eq!(enc(65535), [0xfe, 0xff, 0x03, 0x00]);
+        assert_eq!(enc(1 << 30), [0x03, 0x00, 0x00, 0x00, 0x40]);
+    }
+
+    /// The same bytes polkadot.js produced on the devnet for
+    /// `api.tx.midnight.sendMnTransaction('0xdeadbeef')`: `0x2004050010deadbeef`.
+    #[test]
+    fn extrinsic_matches_polkadot_js() {
+        assert_eq!(
+            to_hex(&extrinsic(&[0xde, 0xad, 0xbe, 0xef])),
+            "2004050010deadbeef"
+        );
+    }
+
+    #[test]
+    fn indexer_urls() {
+        let i = Indexer::new("http://127.0.0.1:18088/api/v4/graphql").unwrap();
+        assert_eq!(i.ws, "ws://127.0.0.1:18088/api/v4/graphql/ws");
+        let i = Indexer::new("https://x.example/api/v4/graphql/").unwrap();
+        assert_eq!(i.ws, "wss://x.example/api/v4/graphql/ws");
+        assert!(Indexer::new("ftp://x").is_err());
+    }
+
+    #[test]
+    fn graphql_errors() {
+        assert_eq!(
+            graphql_data(r#"{"data":{"a":1}}"#).unwrap(),
+            json!({"a": 1})
+        );
+        let err = graphql_data(r#"{"errors":[{"message":"boom"}]}"#).unwrap_err();
+        assert!(err.to_string().contains("boom"));
+        assert!(graphql_data("nope").is_err());
+    }
+}
