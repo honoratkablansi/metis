@@ -1899,7 +1899,7 @@ impl Workspace {
                 div()
                     .text_sm()
                     .text_color(t.text_muted)
-                    .child(format!("Version {}", env!("CARGO_PKG_VERSION"))),
+                    .child(format!("Version {}", env!("METIS_VERSION"))),
             )
             .child(
                 div()
