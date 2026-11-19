@@ -40,7 +40,7 @@ nix-shell --run 'cargo test'
 metis import-planify --dry-run "Planify backup ….json"   # preview
 metis import-planify "Planify backup ….json"             # import; asks if tasks already exist
 metis import-planify --skip-existing "…json"            # or --replace, for scripts
-metis restore metis-backup-….json                       # replace all data (asks; backs up first)
+metis restore <Metis or Planify backup>                 # replace all data (asks; backs up first)
 metis backup
 ```
 
@@ -67,6 +67,11 @@ backup of the same Planify data) are recognised. Metis asks before touching
 them: **Replace Existing** updates them to match the backup, **Skip Existing**
 keeps them and imports only the new tasks, or **Cancel**. Matching projects and
 sections are reused, not duplicated.
+
+**Restore vs import:** *Restore* (Preferences → Backups → Restore from File…,
+or `metis restore`) also accepts a Planify backup, but it **replaces all your
+Metis data** with the backup's contents. It asks first, and offers *Import
+Instead* to keep your data and add the backup.
 
 Metis writes a backup just before every import and restore, so to undo one,
 restore that backup (Preferences → Backups, or `metis restore`).

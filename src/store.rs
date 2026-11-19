@@ -1202,6 +1202,18 @@ impl Store {
         self.reload()
     }
 
+    /// Delete everything and start again with an empty Inbox.
+    pub fn clear_all(&mut self) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute_batch(
+            "DELETE FROM auto_reminders_fired; DELETE FROM reminders; DELETE FROM item_labels;
+             DELETE FROM items; DELETE FROM sections; DELETE FROM labels; DELETE FROM projects;
+             INSERT INTO projects (name,color,emoji,is_inbox,child_order) VALUES ('Inbox','blue','',1,0);",
+        )?;
+        tx.commit()?;
+        self.reload()
+    }
+
     pub fn restore_from_file(&mut self, path: &Path) -> Result<()> {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;

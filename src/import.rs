@@ -951,6 +951,23 @@ pub fn apply(
     Ok(report)
 }
 
+/// Replace **all** Metis data with the contents of a Planify backup or
+/// database ("restore from a Planify backup"). If the import fails, the
+/// previous data is put back.
+pub fn restore_from_planify(store: &mut Store, data: &PlanifyData) -> Result<ImportReport> {
+    let snapshot = store.to_backup_json();
+    store.clear_all()?;
+    match apply(store, data, OnExisting::Replace) {
+        Ok(report) => Ok(report),
+        Err(err) => {
+            store
+                .restore_from_json(&snapshot)
+                .context("restoring the previous data after a failed Planify restore")?;
+            Err(err)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1115,6 +1132,27 @@ mod tests {
             "sections": [{"id": "s", "name": "Now", "project_id": "p", "section_order": 0, "is_deleted": false}],
             "items": items,
         })
+    }
+
+    #[test]
+    fn restore_from_planify_replaces_everything() {
+        let mut s = store();
+        assert!(s.projects.iter().any(|p| p.name == "Meet Metis"));
+        let data = read_planify_backup(&backup(4, serde_json::json!(["focus"]), true)).unwrap();
+        let report = restore_from_planify(&mut s, &data).unwrap();
+        assert_eq!(report.tasks, 3);
+        assert!(
+            !s.projects.iter().any(|p| p.name == "Meet Metis"),
+            "old data gone"
+        );
+        assert_eq!(s.projects.iter().filter(|p| p.is_inbox).count(), 1);
+        assert_eq!(s.items.len(), 3);
+        assert!(
+            s.labels.iter().all(|l| l.name == "focus"),
+            "old labels gone"
+        );
+        let draft = s.items.iter().find(|i| i.content == "Draft").unwrap();
+        assert!(draft.parent_id.is_some());
     }
 
     #[test]

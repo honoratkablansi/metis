@@ -4,7 +4,7 @@
 > **Layout, features and preferences modelled on [Planify](https://github.com/alainm23/planify). Window chrome (side panel, header, status bar) modelled on [Zed](https://github.com/zed-industries/zed).**
 > Stack: Rust + GPUI + gpui-component. Local-first and private. No network sync.
 
-Status: **v0.3.2** (2026-11-19), branch `feat/gpui-component` (built on `feat/gpui-planify-layout`).
+Status: **v0.3.3** (2026-11-19), branch `feat/gpui-component` (built on `feat/gpui-planify-layout`).
 Items marked ✅ are built and were checked by hand in a headless session. ⏳ marks planned work.
 
 | Version | Highlights |
@@ -14,6 +14,7 @@ Items marked ✅ are built and were checked by hand in a headless session. ⏳ m
 | v0.3 | gpui-component adopted. M4 cleared: drag & drop, multi-select, board view, due times and reminders. Restore from backup, import from Planify, Summary & Productivity, macOS native chrome |
 | v0.3.1 | Planify backup files: listed automatically, drag & drop onto the window, `metis import-planify` command line; subtasks with a missing parent reported; empty backups refused |
 | v0.3.2 | Imports recognise tasks that already exist and **ask whether to replace or skip them**; `metis restore` asks before replacing all tasks; backups never overwrite each other |
+| v0.3.3 | **Restore accepts Planify backups** (Cancel / Import Instead / Restore) in the app and on the command line; restore refuses if the safety backup fails; messages wrap |
 
 ---
 
@@ -222,7 +223,7 @@ Opened from the status bar goal chip, the ☰/View menu, or ⋮. It shows **Toda
 ### 4.8 Data, backup, restore, import ✅
 - DB `$XDG_DATA_HOME/metis/metis.db`, settings `$XDG_CONFIG_HOME/metis/settings.json`. Override with `METIS_DATA_DIR` / `METIS_CONFIG_DIR`. Settings are written atomically.
 - **Backups:** JSON, **format v2** (adds due times, reminders, view style). Automatic daily on first launch, plus manual. Pruned to "Backups to Keep".
-- **Restore** replaces **all** tasks, so it always asks first. In the app, a confirmation previews the backup's counts. On the command line, `metis restore` asks "This replaces all N existing tasks…? [y/N]" (`--yes` skips the question, and without a terminal `--yes` is required). Works from any listed backup or a file (v1 and v2). A **safety backup** of the current data is written first.
+- **Restore** replaces **all** tasks, so it always asks first. It accepts **Metis backups and Planify backups or databases** (`import::restore_from_planify`: clear everything, keep an empty Inbox, import the Planify data; on failure the previous data is put back from an in-memory snapshot). For a Planify file the dialog offers **Cancel**, **Import Instead** (keep current data and add the backup, with the replace/skip choice) and **Restore**. Restore is refused if the safety backup can't be written. In the app, a confirmation previews the backup's counts. On the command line, `metis restore` asks "This replaces all N existing tasks…? [y/N]" (`--yes` skips the question, and without a terminal `--yes` is required). Works from any listed backup or a file (v1 and v2). A **safety backup** of the current data is written first.
 - **Backup files never overwrite each other.** Names are `metis-backup-YYYYMMDD-HHMMSS[-N].json`, created exclusively, so two backups in the same second get `-2`, `-3`, and so on. Lists and pruning sort by modification time. One transaction with a foreign-key check, so a bad file changes nothing.
 - **Import from Planify** (`src/import.rs`). It only **adds** data, and a **safety backup** of the current data is written first (in the app and on the command line). Ways in:
 
@@ -313,16 +314,17 @@ Root (gpui-component) ── Workspace (single GPUI Entity, Render)
 
 ## 7. Testing
 
-- `nix-shell --run 'cargo test'`: **25 tests** (+1 ignored).
+- `nix-shell --run 'cargo test'`: **26 tests** (+1 ignored).
   - Store: seeding, add/complete/delete, due times, subtask cascade, labels, new-task position, move/reorder, explicit and automatic reminders, backup→restore round trip, rejection of bad backups, productivity counts and streak.
   - Parser: dates, weekdays, relative dates, times, smart dates off.
-  - Planify import: a database using Planify's real schema, a backup JSON, rejection of Metis backups, detection of dropped file types, re-import detection with Skip adding nothing, Replace updating changed tasks without duplicates (subtasks stay linked), title matching for data without provenance, provenance surviving backup/restore, and the import summary text. Store: unique backup names. An ignored test (`METIS_PLANIFY_SAMPLES=<dir> cargo test real_planify_backups -- --ignored`) imports real Planify backups into a throwaway store and prints counts only.
+  - Planify import: a database using Planify's real schema, a backup JSON, rejection of Metis backups, detection of dropped file types, re-import detection with Skip adding nothing, Replace updating changed tasks without duplicates (subtasks stay linked), title matching for data without provenance, provenance surviving backup/restore, and the import summary text. Store: unique backup names. Restore from a Planify backup replaces everything. An ignored test (`METIS_PLANIFY_SAMPLES=<dir> cargo test real_planify_backups -- --ignored`) imports real Planify backups into a throwaway store and prints counts only.
 - `cargo clippy --all-targets` is clean.
 - **Manual UI check (headless sway + lavapipe + grim, virtual keyboard and pointer).**
   - v0.2: navigation, inline editing, Quick Add, Scheduled, Quick Find, all Preferences pages, themes, details panel, persistence.
   - v0.3: component Input and DatePicker, time and reminder menus, multi-select and bulk priority, drag-reorder, drop on Today, board view and cross-column drag, productivity dialog, Planify import (synthetic database and synthetic backup file in Planify's exact format, from the auto-list), restore with safety backup, reminder firing (toast plus graceful notification failure).
   - v0.3.1: `metis import-planify` (dry run and import) and `metis restore` refusing a Planify file, run on real Planify backups in a throwaway data directory.
   - v0.3.2: the import dialog for an already-imported backup ("5 tasks … already exist and are identical", then "1 differs" after an edit), then Replace Existing restoring the backup's priority with no duplicates. Interactive command-line prompts through a pseudo-terminal (`c`/`s`/`r` for import, `n`/`y` for restore), plus the no-terminal refusals.
+  - v0.3.3: Restore dialog for a Planify backup (preview, Cancel / Import Instead / Restore), restore replacing all data plus the safety backup, and `metis restore <planify file>` with `n`/`y` and no-terminal refusal.
 - **Real Planify data:** the importer was run against 11 real Planify backup files, including a hand-edited "updated tasks" export. For each, the counts of tasks, due dates and labelled tasks matched the file exactly. Only counts were printed; the files were opened read-only.
 - ⏳ GPUI `TestAppContext` tests. A test run on macOS.
 

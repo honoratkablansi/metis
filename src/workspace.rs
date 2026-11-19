@@ -1035,39 +1035,51 @@ impl Workspace {
 
     /// Restore after confirmation. A safety backup of the current data is
     /// written first so a restore can itself be undone.
+    /// Restore after confirmation: a Metis backup, or a Planify backup /
+    /// database (which then replaces all data). Refuses if the safety backup
+    /// of the current data can't be written.
     pub fn restore_backup(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let safety = self.store.backup_to(&Self::backup_dir(cx));
-        let result = self.store.restore_from_file(&path);
         self.close_modal(window, cx);
+        let safety = match self.store.backup_to(&Self::backup_dir(cx)) {
+            Ok(p) => p,
+            Err(err) => {
+                return self.show_error(
+                    err.context("could not back up the current data; nothing was restored"),
+                    cx,
+                );
+            }
+        };
+        let file_name = |p: &std::path::Path| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default()
+        };
+        let result = match crate::import::detect_file(&path) {
+            crate::import::FileKind::Planify => crate::import::read_planify_file(&path)
+                .and_then(|data| crate::import::restore_from_planify(&mut self.store, &data))
+                .map(|report| format!(" ({report})")),
+            _ => self.store.restore_from_file(&path).map(|()| String::new()),
+        };
         self.expanded.clear();
         self.selection.clear();
         self.detail_item = None;
         self.editing = None;
         self.refresh_backup_list(cx);
-        match (result, safety) {
-            (Ok(()), Ok(safety)) => {
-                let view = self.home_view(cx.global::<Settings>());
-                self.view = view;
-                self.show_message(
+        match result {
+            Ok(details) => {
+                self.view = self.home_view(cx.global::<Settings>());
+                self.set_toast(
                     format!(
-                        "Restored {} — previous data saved as {}",
-                        path.file_name()
-                            .map(|n| n.to_string_lossy().to_string())
-                            .unwrap_or_default(),
-                        safety
-                            .file_name()
-                            .map(|n| n.to_string_lossy().to_string())
-                            .unwrap_or_default()
+                        "Restored {}{details} — previous data saved as {}",
+                        file_name(&path),
+                        file_name(&safety)
                     ),
-                    cx,
+                    vec![],
                 );
+                self.schedule_toast_dismiss_after(Duration::from_secs(10), cx);
+                cx.notify();
             }
-            (Ok(()), Err(err)) => {
-                self.show_message(format!("Restored (safety backup failed: {err})"), cx)
-            }
-            (Err(err), _) => {
-                self.show_error(err.context("restore failed; nothing was changed"), cx)
-            }
+            Err(err) => self.show_error(err.context("restore failed; nothing was changed"), cx),
         }
     }
 
@@ -1390,7 +1402,7 @@ impl Workspace {
                         .shadow_lg()
                         .text_sm()
                         .text_color(t.text)
-                        .child(div().truncate().child(toast.message.clone()))
+                        .child(div().flex_1().min_w_0().child(toast.message.clone()))
                         .when(!undo.is_empty(), |d| {
                             d.child(
                                 div()
