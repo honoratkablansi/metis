@@ -7,6 +7,8 @@ rust-version = "1.95"
 [dependencies]
 anyhow = "1.0.104"
 base64 = "0.22.1"
+bech32 = { version = "0.12.0", optional = true }
+bip32 = { version = "0.5.3", default-features = false, features = ["secp256k1", "std"], optional = true }
 chrono = "0.4.45"
 dirs = "7.0.0"
 env_logger = "0.11.11"
@@ -15,17 +17,27 @@ gpui = "=0.2.2"
 gpui-component = "=0.5.1"
 log = "0.4.35"
 midnight-base-crypto = "1.1.1"
+midnight-coin-structure = { version = "3.0.1", optional = true }
+midnight-ledger-v9 = { version = "1.0.2", default-features = false, features = ["proving"], optional = true }
+midnight-onchain-runtime = { version = "4.0.1", optional = true }
 midnight-onchain-state = "4.0.1"
 midnight-serialize = "1.2.1"
 midnight-storage = "3.1.0"
+midnight-transient-crypto = { version = "3.1.0", optional = true }
+midnight-zswap = { version = "9.0.1", default-features = false, optional = true }
 notify-rust = "4"
+rand = { version = "0.8.8", optional = true }
 rusqlite = { version = "0.37", features = ["bundled"] }
 rust-embed = "8.14.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.1"
+tokio = { version = "1.54.1", features = ["rt"], optional = true }
+tungstenite = { version = "0.30.0", optional = true }
 unicode-segmentation = "1.13.3"
 ureq = { version = "3.5.2", default-features = false, features = ["rustls", "platform-verifier", "json"] }
+zkir-v2 = { version = "2.2.0", package = "midnight-zkir", optional = true }
+zkir-v3 = { version = "3.2.1", package = "midnight-zkir", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
@@ -33,3 +45,22 @@ windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
 [patch.crates-io]
 # gpui 0.2.2 -> zed-async-tar -> xattr 0.2.3 uses libc::ENOATTR, removed on Linux in recent libc.
 xattr = { path = "vendor/xattr" }
+
+[features]
+# Option B of Notarize (docs/NOTARIZE.md): build, prove and submit the
+# notarize call in-process with Midnight's Rust crates. Off by default: it
+# adds the ledger, the provers and their dependencies to the build.
+native = [
+    "dep:midnight-ledger-v9",
+    "dep:zkir-v3",
+    "dep:zkir-v2",
+    "dep:midnight-transient-crypto",
+    "dep:midnight-onchain-runtime",
+    "dep:midnight-zswap",
+    "dep:midnight-coin-structure",
+    "dep:bip32",
+    "dep:bech32",
+    "dep:tungstenite",
+    "dep:tokio",
+    "dep:rand",
+]
