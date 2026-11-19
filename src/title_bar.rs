@@ -109,7 +109,7 @@ impl Workspace {
             .border_b_1()
             .border_color(t.border)
             .child(left)
-            .child(Workspace::drag_region("title-drag"))
+            .child(Workspace::caption_region("title-drag"))
             .child(right)
             .into_any_element()
     }

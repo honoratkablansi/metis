@@ -808,7 +808,7 @@ impl Workspace {
             .flex()
             .items_center()
             .gap(px(10.))
-            .h(px(32.))
+            .h(px(28.))
             .px(px(4.))
             .rounded(px(6.))
             .cursor_pointer()
@@ -979,7 +979,8 @@ impl Workspace {
             .gap(px(10.))
             .pl(px(4. + depth as f32 * 28.))
             .pr(px(6.))
-            .py(px(8.))
+            // Compact list rows, about 30px apart.
+            .py(px(3.))
             .rounded(px(6.))
             .border_t_2()
             .border_color(gpui::transparent_black())
