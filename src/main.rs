@@ -25,6 +25,7 @@ mod status_bar;
 mod store;
 mod theme;
 mod title_bar;
+mod toolkit;
 mod ui;
 mod workspace;
 

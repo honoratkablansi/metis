@@ -8,6 +8,7 @@
 //! metis verify-proof [--offline] [--indexer <url>] <file>   check a .metis-proof.json file
 //! metis notarize --dry-run --task <id>|--project <id>
 //! metis notarize --task <id>|--project <id> --dev-sidecar <main.js> --dev-config <file> [--out <file>]
+//! metis notarize --task <id>|--project <id> --toolkit <path> --dev-config <file> [--out <file>]
 //! ```
 
 use std::io::{BufRead as _, IsTerminal as _, Write as _};
@@ -22,7 +23,8 @@ use crate::indexer;
 use crate::notary::{self, ProofFile, Target};
 use crate::settings::Settings;
 use crate::sidecar::Sidecar;
-use crate::store::{NotarizationStatus, NotarizationTx, Store};
+use crate::store::{Id, NotarizationStatus, NotarizationTx, Store};
+use crate::toolkit::{self, Toolkit};
 
 const HELP: &str = "\
 Metis — your light private project management system
@@ -55,6 +57,12 @@ Development (local Midnight devnet only, see docs/NOTARIZE.md):
         --dev-config      JSON file with the sidecar's init parameters, seed included;
                           networkId must be \"undeployed\"
         --out <file>      where to write the proof (default notarization-<id>.metis-proof.json)
+  metis notarize --task <id> | --project <id> --toolkit <path> --dev-config <file> [--out <file>]
+                                              the same through midnight-node-toolkit (option E)
+        --toolkit         the midnight-node-toolkit executable
+        --dev-config      JSON file: networkId (\"undeployed\"), nodeUrl, indexerUrl, contractAddress,
+                          seed, toolkitJsPath, contractDir, and optionally proofServerUrl
+                          (default: prove in-process), cacheDir, compactcVersion
 ";
 
 /// Handle CLI arguments. `None` means "no command: start the GUI".
@@ -485,7 +493,8 @@ fn verify_proof_to(
 
 fn notarize(args: &[String]) -> i32 {
     const USAGE: &str = "usage: metis notarize --dry-run --task <id> | --project <id>\n       \
-                         metis notarize --task <id> | --project <id> --dev-sidecar <main.js> --dev-config <file> [--out <file>]";
+                         metis notarize --task <id> | --project <id> --dev-sidecar <main.js> --dev-config <file> [--out <file>]\n       \
+                         metis notarize --task <id> | --project <id> --toolkit <path> --dev-config <file> [--out <file>]";
     let target = match args
         .iter()
         .position(|a| a == "--task" || a == "--project")
@@ -503,18 +512,31 @@ fn notarize(args: &[String]) -> i32 {
             .position(|a| a == flag)
             .map(|at| args.get(at + 1).map(String::as_str))
     };
+    let out = match value("--out") {
+        Some(Some(out)) => Some(out),
+        Some(None) => {
+            eprintln!("{USAGE}");
+            return 2;
+        }
+        None => None,
+    };
+    if let Some(toolkit) = value("--toolkit") {
+        let (Some(toolkit), Some(Some(config))) = (toolkit, value("--dev-config")) else {
+            eprintln!("{USAGE}");
+            return 2;
+        };
+        return match dev_notarize_toolkit(target, Path::new(toolkit), Path::new(config), out) {
+            Ok(code) => code,
+            Err(err) => {
+                eprintln!("metis: {err:#}");
+                1
+            }
+        };
+    }
     if let Some(sidecar) = value("--dev-sidecar") {
         let (Some(sidecar), Some(Some(config))) = (sidecar, value("--dev-config")) else {
             eprintln!("{USAGE}");
             return 2;
-        };
-        let out = match value("--out") {
-            Some(Some(out)) => Some(out),
-            Some(None) => {
-                eprintln!("{USAGE}");
-                return 2;
-            }
-            None => None,
         };
         return match dev_notarize(target, Path::new(sidecar), Path::new(config), out) {
             Ok(code) => code,
@@ -527,7 +549,7 @@ fn notarize(args: &[String]) -> i32 {
     if !args.iter().any(|a| a == "--dry-run" || a == "-n") {
         eprintln!(
             "notarizing from the app comes in phase N3; for now there is --dry-run, \
-             and --dev-sidecar on a local devnet"
+             and --dev-sidecar or --toolkit on a local devnet"
         );
         eprintln!("{USAGE}");
         return 2;
@@ -649,16 +671,181 @@ fn dev_notarize(
         eprintln!("metis: stopping the sidecar: {e:#}");
     }
 
+    write_proof(&store, pending.id, out)?;
+    Ok(code)
+}
+
+/// Export notarization `id`'s proof to `out` (default
+/// `notarization-<id>.metis-proof.json`).
+fn write_proof(store: &Store, id: Id, out: Option<&str>) -> anyhow::Result<()> {
     let n = store
-        .notarization(pending.id)
+        .notarization(id)
         .context("the notarization disappeared")?;
     let path = out.map_or_else(
-        || PathBuf::from(format!("notarization-{}.metis-proof.json", pending.id)),
+        || PathBuf::from(format!("notarization-{id}.metis-proof.json")),
         PathBuf::from,
     );
     let proof = serde_json::to_vec_pretty(&notary::export_proof(n))?;
     std::fs::write(&path, proof).with_context(|| format!("writing {}", path.display()))?;
     println!("proof written to {}", path.display());
+    Ok(())
+}
+
+/// The `--dev-config` of `metis notarize --toolkit` (option E). The file
+/// holds the seed: it is read, never printed.
+struct ToolkitDevConfig {
+    toolkit: Toolkit,
+    seed: toolkit::Seed,
+    contract: String,
+    indexer: indexer::Endpoint,
+}
+
+fn read_toolkit_config(bin: &Path, path: &Path) -> anyhow::Result<ToolkitDevConfig> {
+    let config: Value = serde_json::from_slice(
+        &std::fs::read(path).with_context(|| format!("reading {}", path.display()))?,
+    )
+    .with_context(|| format!("{} is not JSON", path.display()))?;
+    let field = |key: &str| config.get(key).and_then(Value::as_str);
+    let need = |key: &str| field(key).with_context(|| format!("the dev config has no {key}"));
+    let network = need("networkId")?;
+    if network != "undeployed" {
+        bail!("--toolkit is for the local devnet only (networkId \"undeployed\"), not {network:?}");
+    }
+    let contract = need("contractAddress")?
+        .trim_start_matches("0x")
+        .to_ascii_lowercase();
+    let cache_dir = field("cacheDir").map_or_else(
+        || {
+            Store::db_path().parent().map_or_else(
+                || PathBuf::from("toolkit-cache"),
+                |d| d.join("toolkit-cache"),
+            )
+        },
+        PathBuf::from,
+    );
+    Ok(ToolkitDevConfig {
+        toolkit: Toolkit {
+            bin: bin.to_path_buf(),
+            toolkit_js: PathBuf::from(need("toolkitJsPath")?),
+            compactc_version: field("compactcVersion")
+                .unwrap_or(toolkit::DEFAULT_COMPACTC_VERSION)
+                .to_string(),
+            contract_dir: PathBuf::from(need("contractDir")?),
+            network: network.to_string(),
+            node_url: need("nodeUrl")?.to_string(),
+            proof_server: field("proofServerUrl").map(str::to_string),
+            cache_dir,
+        },
+        seed: toolkit::Seed::parse(need("seed")?)?,
+        contract,
+        indexer: indexer::Endpoint::custom(need("indexerUrl")?)?,
+    })
+}
+
+/// `metis notarize --toolkit`: like `--dev-sidecar`, through
+/// midnight-node-toolkit run as child processes. The toolkit reports only
+/// the transaction hash; the block and its time come from the indexer.
+fn dev_notarize_toolkit(
+    target: Target,
+    bin: &Path,
+    config_path: &Path,
+    out: Option<&str>,
+) -> anyhow::Result<i32> {
+    let ToolkitDevConfig {
+        toolkit,
+        seed,
+        contract,
+        indexer,
+    } = read_toolkit_config(bin, config_path)?;
+    let mut store =
+        Store::open_default().with_context(|| format!("opening {}", Store::db_path().display()))?;
+    let pending = notary::prepare_on(&mut store, target, &toolkit.network, &contract)?;
+    println!(
+        "notarization {}: commitment {} on {}, contract {contract}, {}",
+        pending.id,
+        notary::to_hex(&pending.commitment),
+        toolkit.network,
+        toolkit.proof_server.as_deref().map_or_else(
+            || "proving in-process".to_string(),
+            |u| format!("proof server {u}")
+        ),
+    );
+
+    let started = Instant::now();
+    let fail = |store: &mut Store, why: &str| {
+        store.update_notarization(
+            pending.id,
+            NotarizationStatus::Failed,
+            &NotarizationTx::default(),
+            Some(why),
+        )
+    };
+    let code = match toolkit.notarize(&seed, &contract, &pending.commitment) {
+        Ok(toolkit::Outcome::AlreadyNotarized) => {
+            let why = "already notarized: the contract holds this commitment (rejected locally; nothing was sent)";
+            fail(&mut store, why)?;
+            eprintln!("\u{2718} {why}");
+            1
+        }
+        Ok(toolkit::Outcome::Submitted { tx_hash, timings }) => {
+            println!(
+                "transaction {tx_hash} finalized; toolkit steps: coin key {:.1} s, contract state {:.1} s, \
+                 intent {:.1} s, sync+prove+send {:.1} s",
+                timings.coin_public.as_secs_f64(),
+                timings.contract_state.as_secs_f64(),
+                timings.intent.as_secs_f64(),
+                timings.send.as_secs_f64(),
+            );
+            let mut tx = NotarizationTx {
+                tx_hash: Some(tx_hash.clone()),
+                ..NotarizationTx::default()
+            };
+            store.update_notarization(pending.id, NotarizationStatus::Submitted, &tx, None)?;
+            // The indexer may trail the node by a block or two.
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let action = loop {
+                match indexer::contract_action(&indexer, &contract, &tx_hash) {
+                    Ok(Some(action)) => break Some(action),
+                    Ok(None) | Err(_) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_secs(1));
+                    }
+                    Ok(None) => break None,
+                    Err(e) => return Err(e.context("looking the transaction up")),
+                }
+            };
+            let elapsed = started.elapsed().as_secs_f64();
+            match action {
+                Some(action) => {
+                    tx.block_height = i64::try_from(action.block_height).ok();
+                    tx.block_time_ms = Some(action.block_time_ms);
+                    store.update_notarization(
+                        pending.id,
+                        NotarizationStatus::Confirmed,
+                        &tx,
+                        None,
+                    )?;
+                    println!(
+                        "\u{2714} notarized in block {}, transaction {tx_hash} ({elapsed:.1} s from start)",
+                        action.block_height
+                    );
+                    0
+                }
+                None => {
+                    eprintln!(
+                        "\u{2718} the indexer at {indexer} doesn't know transaction {tx_hash} on the contract; \
+                         left as submitted"
+                    );
+                    1
+                }
+            }
+        }
+        Err(e) => {
+            fail(&mut store, &format!("{e:#}"))?;
+            eprintln!("\u{2718} notarize failed: {e:#}");
+            1
+        }
+    };
+    write_proof(&store, pending.id, out)?;
     Ok(code)
 }
 

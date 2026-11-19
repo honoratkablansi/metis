@@ -249,6 +249,66 @@ The file includes a short README section explaining how to verify by hand (`sha2
 
 Each phase ends with `cargo test`, clippy clean, and doc updates (DESIGN.md §1 non-goals, README "makes no network calls", which becomes "unless you enable Notarize").
 
+## Option E: midnight-node-toolkit instead of the sidecar (branch `feat/notarize-e-toolkit`)
+
+**What it is.** Metis runs Midnight's `midnight-node-toolkit` (a Rust CLI from the midnight-node repo, `util/toolkit`) as child processes, instead of the Node sidecar. It works end to end on the local devnet ✔. Code: `src/toolkit.rs`, `metis notarize --toolkit` in `src/cli.rs`, `midnight/devnet/e2e-toolkit.mjs`, `midnight/devnet/toolkit-docker.sh`.
+
+**One notarization is four toolkit runs** (`src/toolkit.rs`):
+1. `show-address --coin-public`: the wallet's coin public key.
+2. `contract-state`: the notary's current state, read from the node.
+3. `generate-intent circuit … notarize <commitment>`: the toolkit hands this to **toolkit-js** (Node), which runs the compiled circuit and writes an unproved intent. A known commitment fails here with `failed assert: already notarized`, before anything is proved or paid. Metis maps it to "already notarized".
+4. `send-intent --log-json`: syncs the wallet, proves, adds the DUST fee (paid by the same wallet), submits, and waits for finalization. Metis reads the transaction hash from the `SENDING` log line and requires a later `FINALIZED`.
+
+The toolkit doesn't report the block. Metis asks the indexer (`indexer::contract_action`, retried for 60 s), then records `confirmed` with block and time. The output is log lines, not a result document: Metis parses JSON log lines and two strings, which is not a stable interface.
+
+**Versions ✔ (checked against source and by running them):**
+- Node 2.1.101 ships toolkit **2.1.101** (release asset `midnight-node-toolkit-2.1.101-linux-amd64.tar.gz`, SHA-256 matches `SHA256SUMS`; image `midnightntwrk/midnight-node-toolkit:2.1.101`). It speaks ledger 9 and the 2.1.101 node. But its toolkit-js only knows Compact up to 0.35.0, and its in-process prover only reads ZKIR v2. Compact 0.36 emits ZKIR v3, so local proving of the notary panics (`expected one of 'ir-source[v2-generic]' or 'ir-source[v2]', got 'ir-source[v3-generic]'`). Proving through the proof server (`--proof-server`, 9.0.2) works.
+- **Toolkit 3.0.0** (midnight-node `main`, unreleased) adds ZKIR v3 local proving and a `compact-0.36.0` toolkit-js variant. It exists only as the `latest-main` Docker image (Rust 1.100 and git dependencies make a source build here impractical). Tested: `latest-main` of 2026-11-19, `sha256:b24a57ff…22da`, git `ea5b729714ad`. Node 2.1.200-rc.2 does not have it either.
+- toolkit-js must match the compiler: Metis sets `COMPACTC_VERSION=0.36.0`. The notary's 0.36.1 output runs on that variant (both use `compact-runtime` 0.21.0). `0.36.1` itself is refused as unsupported.
+- toolkit-js loads the contract through a TypeScript config file. Metis writes it into its cache with absolute paths (`notary.config.ts`); toolkit-js compiles it once (about 20 s) and reuses the `.js` while the `.ts` is unchanged.
+
+**What was run:**
+- Native: the 2.1.101 release binary (patched with `patchelf` for NixOS: it links glibc, OpenSSL 3 and libgcc dynamically) plus toolkit-js built from midnight-node `main` (`50f4c96c`, `npm ci && npm run build`, 2 min + 1 min, public npm only). Proving through the proof server.
+- Docker: the 3.0.0 image through `midnight/devnet/toolkit-docker.sh`, which makes it look like a local binary. Proving in-process. Rootless Docker with `--network host` reaches the devnet on `127.0.0.1` here ✔. The image brings Node 24 and toolkit-js. The ZK parameters are mounted read-only from the host cache (the container can't download them). The toolkit runs as the container's root, which rootless Docker maps to the calling user, so cache files stay the user's.
+
+**Running the end-to-end test** (devnet up, wallet funded):
+```sh
+# native toolkit, proof server
+TOOLKIT=/path/to/midnight-node-toolkit TOOLKIT_JS_PATH=/path/to/toolkit-js \
+  WALLETS=/path/to/wallets.json nix-shell --run 'node midnight/devnet/e2e-toolkit.mjs'
+# Docker image (toolkit 3.0.0), in-process proving
+TOOLKIT=$PWD/midnight/devnet/toolkit-docker.sh PROVE=local \
+  WALLETS=/path/to/wallets.json nix-shell --run 'node midnight/devnet/e2e-toolkit.mjs'
+```
+It deploys a notary with the toolkit (`generate-intent deploy`, `send-intent --dest-file`, `contract-address`, `generate-txs … send`), runs `metis notarize --toolkit` on a throwaway task, checks the stored row and `verify-proof` (✔ Valid; tampered, never-submitted and unknown-transaction proofs exit 1), sends the same commitment again (must fail locally with `already notarized`), and checks the seed is in no output. `WALLET` defaults to `E`; `METIS_BIN` skips `cargo build`.
+
+**Results (2026-11-19, local devnet, both runs ALL PASSED, wallet E):**
+
+| Step | Native 2.1.101, proof server | Docker 3.0.0, in-process |
+|---|---|---|
+| Deploy: intent (compiles the TS config) | 23.6 s | 22.6 s |
+| Deploy: wallet sync from scratch (~1150 blocks) + build | 22.1 s | 20.3 s |
+| Deploy: submit to finality | 17.6 s | 18.1 s |
+| `metis notarize --toolkit`, start to recorded row | **59.0 s** | **78.0 s** |
+| … coin key / contract state | 0.1 s / 5.1 s | 1.0 s / 7.0 s |
+| … intent (first run compiles the TS config) | 22.7 s | 23.8 s |
+| … sync, prove, balance, submit, finality | 29.9 s | 46.1 s |
+| Repeat (state + local circuit run, first run compiles) | 27.6 s | 37.6 s |
+| Notarize fee (indexer) | 174,392,522,782,925 SPECK | 176,296,287,213,091 SPECK |
+
+Contracts deployed: `67713b4a…963d` (native) and `793e6a6a…6f5f` (Docker). With the config already compiled, the intent step takes about 12 s, so a warm notarization is about 45 s natively. The sidecar does it in 23.5 s (§9) because it keeps a synced wallet in memory and checks membership in 0.06 s; every toolkit run starts cold and replays the blocks since its cache.
+
+**Seed handling.** The toolkit takes seeds only as arguments (`--seed`, `--funding-seed`): there is no environment variable, file or stdin option in 2.1.101 or 3.0.0. Any local user can read a process's arguments (`/proc/<pid>/cmdline`), and with Docker the seed is also in the `docker run` arguments. That is unacceptable outside a development machine. Fixing it needs a toolkit change (for example `env = "MN_FUNDING_SEED"` on the clap argument, a one-line change upstream). Also: `--funding-seed` defaults to the public genesis seed `00…01` when omitted; Metis always passes it. Metis keeps the seed in its dev config (mode 0600), never prints it, and removes it from any toolkit output it shows. The toolkit's wallet cache (`<cacheDir>/ledger`, coins and DUST state per seed hash) is not encrypted; Metis puts it in a 0700 directory.
+
+**Compared with option A (sidecar):**
+- **Dependencies.** Node is still needed: toolkit-js runs every contract call. So the user needs the toolkit binary (140 MB stripped, 220 MB as shipped, 45 MB compressed; Linux amd64/arm64 only, no Windows or macOS release) plus toolkit-js (567 MB with its seven compiler variants, about 360 MB with one) plus Node 22+. That is more than the sidecar (about 400 MB). With the proof server it also keeps Docker. With in-process proving it needs toolkit 3.0.0, which today means the 1.45 GB Docker image, so Docker again.
+- **Stability.** The toolkit's PRD says it is "not a production end-user wallet" and "not a public API": the CLI is a soft contract, internal to Midnight. Its replay trusts the node (proof-erased, state root compared). Metis parses log lines. The 2.1.101 binary and its toolkit-js disagree on Compact support, so a matched pair for Compact 0.36 isn't released yet.
+- **Speed.** Slower per notarization (45–78 s against 23.5 s) and no cheap membership check. Each first sync replays the chain from genesis through the node; on Preview's long chain that may take many minutes (unmeasured; 3.0.0 adds indexer-based sync, untested).
+- **What it does better.** No wallet code of ours, deploy works, and with 3.0.0 proving needs no proof server.
+- **Verdict:** not a better path for users than A. Its seed-on-argv design rules it out for production until the toolkit reads seeds another way. It is useful as an independent devnet tool (deploying, checking a contract).
+
+**Not verified:** Preview or any long chain (sync time, indexer sync in 3.0.0); the toolkit on Windows/macOS (no releases); failure modes (no DUST, node down, pool rejection) beyond a non-zero exit; whether the maintenance authority key the toolkit-js deploy sets (shown by `contract-state`) is kept anywhere; a source build of the toolkit (not attempted: shared target dir and disk).
+
 ## 10. Verification status (2026-11-19)
 
 **Checked by running code** (scratch work outside the repo):
