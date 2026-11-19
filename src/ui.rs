@@ -226,6 +226,8 @@ pub enum MenuItem {
         checked: Option<bool>,
         shortcut: Option<&'static str>,
         danger: bool,
+        /// Greyed out, with the reason shown under the label.
+        disabled: Option<SharedString>,
         handler: Handler,
     },
 }
@@ -242,6 +244,7 @@ impl MenuItem {
             checked: None,
             shortcut: None,
             danger: false,
+            disabled: None,
             handler: Rc::new(handler),
         }
     }
@@ -267,6 +270,14 @@ impl MenuItem {
     pub fn shortcut(mut self, keys: &'static str) -> Self {
         if let MenuItem::Entry { shortcut, .. } = &mut self {
             *shortcut = Some(keys);
+        }
+        self
+    }
+
+    /// Grey the entry out with `reason` under its label (`None`: enabled).
+    pub fn disabled(mut self, reason: Option<impl Into<SharedString>>) -> Self {
+        if let MenuItem::Entry { disabled, .. } = &mut self {
+            *disabled = reason.map(Into::into);
         }
         self
     }

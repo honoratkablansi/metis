@@ -5,6 +5,7 @@
 //! `$XDG_CONFIG_HOME/metis/settings.json`; unknown or missing keys fall back to
 //! Planify's defaults.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use gpui::Global;
@@ -182,6 +183,118 @@ pub struct Settings {
 
     // Status bar (Zed-style info bar, Metis-specific)
     pub show_status_bar: bool,
+
+    // Notarize on Midnight (Metis-specific, docs/NOTARIZE.md). Off by default:
+    // while it's off Metis makes no network calls.
+    pub notarize: NotarizeSettings,
+}
+
+/// A Midnight network Metis can notarize on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MidnightNetwork {
+    #[default]
+    Preview,
+    Preprod,
+    /// A local devnet (development and tests).
+    Undeployed,
+}
+
+impl MidnightNetwork {
+    pub const ALL: [MidnightNetwork; 3] = [Self::Preview, Self::Preprod, Self::Undeployed];
+
+    /// The network id the sidecar and proof files use.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Preview => "preview",
+            Self::Preprod => "preprod",
+            Self::Undeployed => "undeployed",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Preview => "Preview (test network)",
+            Self::Preprod => "Preprod (test network)",
+            Self::Undeployed => "Local devnet",
+        }
+    }
+}
+
+/// Per-network choices. Empty strings and `None` mean "the built-in default".
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NetworkSettings {
+    /// Notary contract address (hex).
+    pub contract_address: Option<String>,
+    /// Node WebSocket RPC (`wss://…`).
+    pub node_url: Option<String>,
+    /// Indexer GraphQL over HTTP(S).
+    pub indexer_url: Option<String>,
+    /// Proof server base URL.
+    pub proof_server_url: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotarizeSettings {
+    pub enabled: bool,
+    #[serde(deserialize_with = "lenient_network")]
+    pub network: MidnightNetwork,
+    /// Keyed by [`MidnightNetwork::id`].
+    pub networks: BTreeMap<String, NetworkSettings>,
+    /// Blockfrost project token, needed for `preprod`.
+    pub blockfrost_token: Option<String>,
+    /// The `node` binary (default: `node` on `PATH`).
+    pub node_path: Option<String>,
+    /// The sidecar's `main.js` (default: next to the Metis binary, or the
+    /// repository's `midnight/sidecar/dist` in development builds).
+    pub sidecar_path: Option<String>,
+}
+
+impl Default for NotarizeSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            network: MidnightNetwork::Preview,
+            networks: BTreeMap::new(),
+            blockfrost_token: None,
+            node_path: None,
+            sidecar_path: None,
+        }
+    }
+}
+
+impl NotarizeSettings {
+    /// The choices for the selected network.
+    pub fn current(&self) -> NetworkSettings {
+        self.networks
+            .get(self.network.id())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Change the choices for the selected network.
+    pub fn current_mut(&mut self) -> &mut NetworkSettings {
+        self.networks
+            .entry(self.network.id().to_string())
+            .or_default()
+    }
+}
+
+/// An unknown network name (a newer Metis, a typo) reads as the default
+/// instead of making the whole settings file invalid.
+fn lenient_network<'de, D: serde::Deserializer<'de>>(d: D) -> Result<MidnightNetwork, D::Error> {
+    let name = String::deserialize(d)?;
+    Ok(MidnightNetwork::ALL
+        .into_iter()
+        .find(|n| n.id() == name)
+        .unwrap_or_default())
+}
+
+/// `Some(trimmed)` for a non-empty value.
+pub fn non_empty(v: Option<&str>) -> Option<&str> {
+    v.map(str::trim).filter(|v| !v.is_empty())
 }
 
 impl Default for Settings {
@@ -232,6 +345,7 @@ impl Default for Settings {
             daily_task_goal: 5,
             weekly_task_goal: 25,
             show_status_bar: true,
+            notarize: NotarizeSettings::default(),
         }
     }
 }
@@ -302,5 +416,64 @@ impl Settings {
                 self.views_order_visible.swap(ix, target as usize);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notarize_is_off_by_default_and_old_files_still_load() {
+        let s = Settings::default();
+        assert!(!s.notarize.enabled);
+        assert_eq!(s.notarize.network, MidnightNetwork::Preview);
+        // A settings.json from before Notarize existed.
+        let old: Settings = serde_json::from_str(r#"{"home_view":"today"}"#).unwrap();
+        assert_eq!(old.home_view, "today");
+        assert_eq!(old.notarize, NotarizeSettings::default());
+        // Unknown fields inside the section are ignored, missing ones default.
+        let partial: Settings = serde_json::from_str(
+            r#"{"notarize":{"enabled":true,"network":"undeployed","future":1}}"#,
+        )
+        .unwrap();
+        assert!(partial.notarize.enabled);
+        assert_eq!(partial.notarize.network, MidnightNetwork::Undeployed);
+        assert!(partial.notarize.networks.is_empty());
+    }
+
+    #[test]
+    fn notarize_settings_round_trip_per_network() {
+        let mut s = Settings::default();
+        s.notarize.network = MidnightNetwork::Undeployed;
+        s.notarize.current_mut().contract_address = Some("ab".repeat(32));
+        s.notarize.current_mut().node_url = Some("ws://127.0.0.1:19944".into());
+        s.notarize.blockfrost_token = Some("tok".into());
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains(r#""network":"undeployed""#), "{json}");
+        let back: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.notarize, s.notarize);
+        assert_eq!(
+            back.notarize.current().contract_address.as_deref(),
+            Some("ab".repeat(32).as_str())
+        );
+        // Other networks keep their own (empty) choices.
+        let mut preview = back.notarize.clone();
+        preview.network = MidnightNetwork::Preview;
+        assert_eq!(preview.current(), NetworkSettings::default());
+    }
+
+    #[test]
+    fn an_unknown_network_reads_as_the_default() {
+        let s: Settings = serde_json::from_str(
+            r#"{"home_view":"today","notarize":{"enabled":true,"network":"mainnet"}}"#,
+        )
+        .unwrap();
+        assert_eq!(s.notarize.network, MidnightNetwork::Preview);
+        assert!(s.notarize.enabled);
+        assert_eq!(s.home_view, "today");
+        assert_eq!(non_empty(Some("  ")), None);
+        assert_eq!(non_empty(Some(" x ")), Some("x"));
+        assert_eq!(non_empty(None), None);
     }
 }

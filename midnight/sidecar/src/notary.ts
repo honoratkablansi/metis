@@ -71,8 +71,11 @@ export function storePassword(seed: Uint8Array): string {
   throw new Error('could not derive a private-state password');
 }
 
+/** Called just before a transaction is handed to the node (set around one call). */
+export type SubmitListener = { current: ((tx: { txHash: string; txId: string }) => void) | null };
+
 /** The wallet as midnight-js's WalletProvider and MidnightProvider (ledger-v9 only). */
-function walletProviders(w: Wallet) {
+function walletProviders(w: Wallet, onSubmit: SubmitListener) {
   const activeVersion = async () => (await Rx.firstValueFrom(w.facade.state())).activeProtocolVersion;
   const adopt = async (stage: 'Unbound' | 'Finalized', bytes: Uint8Array) => {
     const binding = stage === 'Unbound' ? 'pre-binding' : 'binding';
@@ -98,7 +101,18 @@ function walletProviders(w: Wallet) {
   });
   const midnightProvider = createMidnightProviderFromHandlers({
     v8: undefined,
-    v9: async (tx) => w.facade.submitTransaction((await adopt('Finalized', tx.serialize())) as never),
+    v9: async (tx) => {
+      const bytes = tx.serialize();
+      // Report the hash before handing the transaction over: if Metis or the
+      // sidecar stops while it is in flight, Metis can still look it up.
+      try {
+        const ledgerTx = WalletLedger9.Transaction.deserialize('signature', 'proof', 'binding', bytes);
+        onSubmit.current?.({ txHash: ledgerTx.transactionHash(), txId: ledgerTx.identifiers()[0] ?? '' });
+      } catch {
+        // A listener's failure must not fail the submission.
+      }
+      return w.facade.submitTransaction((await adopt('Finalized', bytes)) as never);
+    },
   });
   return { walletProvider, midnightProvider };
 }
@@ -133,7 +147,7 @@ function timed<T extends object>(target: T, method: string, before: () => void, 
   });
 }
 
-export type Providers = { providers: MidnightProviders; timings: Timings };
+export type Providers = { providers: MidnightProviders; timings: Timings; onSubmit: SubmitListener };
 
 export function makeProviders(
   ep: Endpoints,
@@ -145,7 +159,8 @@ export function makeProviders(
   const zkConfigProvider = new NodeZkConfigProvider<typeof CIRCUIT>(notary.artifactsDir);
   const password = storePassword(seed);
   const timings = newTimings();
-  const { walletProvider, midnightProvider } = walletProviders(w);
+  const onSubmit: SubmitListener = { current: null };
+  const { walletProvider, midnightProvider } = walletProviders(w, onSubmit);
   const nothing = () => {};
   const providers = createMidnightProviders({
     privateStateProvider: levelPrivateStateProvider({
@@ -175,7 +190,7 @@ export function makeProviders(
     ),
     config: { networkId: ep.networkId, ttlSeconds: TTL_SECONDS },
   });
-  return { providers, timings };
+  return { providers, timings, onSubmit };
 }
 
 /** Whether `commitment` is in the contract's `commitments` set right now. `null`: no such contract. */
@@ -220,17 +235,23 @@ export async function notarize(
   notary: Notary,
   contractAddress: string,
   commitment: Uint8Array,
+  onSubmitted?: (tx: { txHash: string; txId: string }) => void,
 ): Promise<TxResult> {
-  const { pub: _, ...result } = await measured(p, async () => {
-    const r = await submitCallTx(p.providers as never, {
-      compiledContract: notary.compiled,
-      contractAddress,
-      circuitId: CIRCUIT,
-      args: [commitment],
-    } as never);
-    return (r as { public: TxPublic }).public;
-  });
-  return result;
+  p.onSubmit.current = onSubmitted ?? null;
+  try {
+    const { pub: _, ...result } = await measured(p, async () => {
+      const r = await submitCallTx(p.providers as never, {
+        compiledContract: notary.compiled,
+        contractAddress,
+        circuitId: CIRCUIT,
+        args: [commitment],
+      } as never);
+      return (r as { public: TxPublic }).public;
+    });
+    return result;
+  } finally {
+    p.onSubmit.current = null;
+  }
 }
 
 /** Deploy a fresh notary contract (development). */

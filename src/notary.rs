@@ -20,6 +20,7 @@ pub const DOMAIN_STR: &str = "metis:notary:v1";
 /// `DOMAIN_STR` as UTF-8, zero-padded to 32 bytes (Compact's `pad(32, …)`).
 pub const DOMAIN: [u8; 32] = pad32(DOMAIN_STR);
 /// Network recorded on new notarizations (§4: the default is Preview).
+#[cfg(test)]
 pub const DEFAULT_NETWORK: &str = "preview";
 
 const fn pad32(s: &str) -> [u8; 32] {
@@ -257,10 +258,7 @@ pub struct PendingNotarization {
 /// Take a snapshot, pick a salt, compute the commitment and store it all as
 /// a `pending` notarization for the default network, with no contract yet.
 /// Nothing is sent anywhere.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called from the Notarize dialog in phase N3")
-)]
+#[cfg(test)]
 pub fn prepare(store: &mut Store, target: Target) -> Result<PendingNotarization> {
     prepare_on(store, target, DEFAULT_NETWORK, "")
 }
@@ -289,6 +287,32 @@ pub fn prepare_on(
         contract_address,
     })?;
     Ok(PendingNotarization { id, commitment })
+}
+
+/// Whether the task or project now differs from what notarization `n`
+/// froze (`taken_at` aside). `None` when it can't tell: the item is gone, or
+/// the snapshot isn't a v1 snapshot of it.
+pub fn changed_since(store: &Store, n: &Notarization) -> Option<bool> {
+    let (target, key) = match (n.item_id, n.project_id) {
+        (Some(id), _) => (Target::Task(id), "task"),
+        (None, Some(id)) => (Target::Project(id), "project"),
+        (None, None) => return None,
+    };
+    let then: Value = serde_json::from_slice(&n.snapshot).ok()?;
+    if then.get("schema").and_then(Value::as_str) != Some(SNAPSHOT_SCHEMA) {
+        return None;
+    }
+    let now: Value = serde_json::from_slice(&snapshot(store, target).ok()?).ok()?;
+    Some(then.get(key)? != now.get(key)?)
+}
+
+/// The task content or project name a snapshot froze.
+pub fn snapshot_title(snapshot: &[u8]) -> Option<String> {
+    let v: Value = serde_json::from_slice(snapshot).ok()?;
+    v.pointer("/task/content")
+        .or_else(|| v.pointer("/project/name"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
 }
 
 // ----- proof file ----------------------------------------------------------
@@ -706,6 +730,36 @@ mod tests {
         // "Delete everything" (also used by Planify restore) keeps them too.
         s.clear_all().unwrap();
         assert!(s.notarization(id).is_some());
+    }
+
+    #[test]
+    fn changed_since_compares_content_not_time() {
+        let mut s = store();
+        let inbox = s.inbox_id();
+        let (task, sub) = sample_task(&mut s, inbox);
+        let id = prepare(&mut s, Target::Task(task)).unwrap().id;
+        let n = s.notarization(id).unwrap().clone();
+        assert_eq!(snapshot_title(&n.snapshot).as_deref(), Some("Ship v1"));
+        assert_eq!(
+            changed_since(&s, &n),
+            Some(false),
+            "a later taken_at isn't a change"
+        );
+        // A sub-task change counts.
+        s.set_checked(sub, false).unwrap();
+        assert_eq!(changed_since(&s, &n), Some(true));
+        // Deleted: can't tell.
+        s.delete_item(task).unwrap();
+        let n = s.notarization(id).unwrap().clone();
+        assert_eq!(changed_since(&s, &n), None);
+
+        let project = s.add_project("Launch", "", "blue").unwrap();
+        let pid = prepare(&mut s, Target::Project(project)).unwrap().id;
+        let p = s.notarization(pid).unwrap().clone();
+        assert_eq!(snapshot_title(&p.snapshot).as_deref(), Some("Launch"));
+        assert_eq!(changed_since(&s, &p), Some(false));
+        s.add_item(NewItem::new(project, "New task")).unwrap();
+        assert_eq!(changed_since(&s, &p), Some(true));
     }
 
     /// A valid pending proof to tamper with.

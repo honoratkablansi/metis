@@ -96,6 +96,7 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .gap(px(2.))
+                    .children(self.notarize_status_item(cx))
                     .child(
                         item("sb-goal")
                             .child(icon(

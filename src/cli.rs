@@ -7,6 +7,8 @@
 //! metis backup                                 write a backup now
 //! metis verify-proof [--offline] [--indexer <url>] <file>   check a .metis-proof.json file
 //! metis notarize --dry-run --task <id>|--project <id>
+//! metis notarize --task <id>|--project <id> [--out <file>]   with the app's Notarize settings
+//! metis notarize --resume                      finish unfinished notarizations
 //! metis notarize --task <id>|--project <id> --dev-sidecar <main.js> --dev-config <file> [--out <file>]
 //! ```
 
@@ -19,6 +21,7 @@ use serde_json::{Value, json};
 
 use crate::import::{FileKind, OnExisting, detect_file, read_planify_file};
 use crate::indexer;
+use crate::notarize::{self, Notary, NotaryConfig, Recorded, ResumeStep, Submitted};
 use crate::notary::{self, ProofFile, Target};
 use crate::settings::Settings;
 use crate::sidecar::Sidecar;
@@ -46,6 +49,11 @@ Usage:
   metis notarize --dry-run --task <id> | --project <id>
                                               show the snapshot and a commitment for it
                                               (nothing is stored or sent)
+  metis notarize --task <id> | --project <id> [--out <file>]
+                                              notarize on Midnight with the app's Notarize settings
+                                              (Preferences → Accounts → Midnight; must be turned on)
+                                              and write the proof (default <title>.metis-proof.json)
+  metis notarize --resume                     look up or resend unfinished notarizations
   metis --help | --version
 
 Development (local Midnight devnet only, see docs/NOTARIZE.md):
@@ -485,7 +493,12 @@ fn verify_proof_to(
 
 fn notarize(args: &[String]) -> i32 {
     const USAGE: &str = "usage: metis notarize --dry-run --task <id> | --project <id>\n       \
+                         metis notarize --task <id> | --project <id> [--out <file>]\n       \
+                         metis notarize --resume\n       \
                          metis notarize --task <id> | --project <id> --dev-sidecar <main.js> --dev-config <file> [--out <file>]";
+    if args.iter().any(|a| a == "--resume") {
+        return report(app_resume());
+    }
     let target = match args
         .iter()
         .position(|a| a == "--task" || a == "--project")
@@ -525,12 +538,15 @@ fn notarize(args: &[String]) -> i32 {
         };
     }
     if !args.iter().any(|a| a == "--dry-run" || a == "-n") {
-        eprintln!(
-            "notarizing from the app comes in phase N3; for now there is --dry-run, \
-             and --dev-sidecar on a local devnet"
-        );
-        eprintln!("{USAGE}");
-        return 2;
+        let out = match value("--out") {
+            Some(Some(out)) => Some(out),
+            Some(None) => {
+                eprintln!("{USAGE}");
+                return 2;
+            }
+            None => None,
+        };
+        return report(app_notarize(target, out));
     }
     let store = match open_store() {
         Ok(s) => s,
@@ -557,6 +573,218 @@ fn notarize(args: &[String]) -> i32 {
             1
         }
     }
+}
+
+fn report(result: anyhow::Result<i32>) -> i32 {
+    result.unwrap_or_else(|err| {
+        eprintln!("metis: {err:#}");
+        1
+    })
+}
+
+/// The app's notary, from settings.json (Notarize must be on). Sidecar
+/// notifications go to the returned channel.
+fn app_notary() -> anyhow::Result<(
+    Notary,
+    std::sync::mpsc::Receiver<crate::sidecar::Notification>,
+)> {
+    let settings = Settings::load();
+    if !settings.notarize.enabled {
+        bail!(
+            "Notarize is off: turn it on in Preferences → Accounts → Midnight (settings.json: notarize.enabled)"
+        );
+    }
+    let config = NotaryConfig::from_settings(&settings.notarize, &Store::data_dir())?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let tx = std::sync::Mutex::new(tx);
+    let notary = Notary::for_config(
+        config,
+        std::sync::Arc::new(move |n| {
+            if let Ok(tx) = tx.lock() {
+                let _ = tx.send(n);
+            }
+        }),
+    )?;
+    Ok((notary, rx))
+}
+
+/// Record `submitted` notifications as they come, while `work` runs on
+/// another thread, so a crash after submission still leaves the hash.
+fn while_recording<T: Send>(
+    store: &mut Store,
+    notes: &std::sync::mpsc::Receiver<crate::sidecar::Notification>,
+    work: impl FnOnce() -> T + Send,
+) -> anyhow::Result<T> {
+    std::thread::scope(|scope| {
+        let handle = scope.spawn(work);
+        loop {
+            let finished = handle.is_finished();
+            while let Ok(n) = notes.try_recv() {
+                if let Some(s) = Submitted::from_notification(&n) {
+                    println!("submitted: transaction {}", s.tx_hash);
+                    notarize::record_submitted(store, &s)?;
+                }
+            }
+            if finished {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        handle
+            .join()
+            .map_err(|_| anyhow!("the notarize thread panicked"))
+    })
+}
+
+/// The wallet status once it has caught up with the chain (balances read
+/// before that may be zero), or the last status after three minutes.
+fn synced_status(notary: &Notary) -> anyhow::Result<notarize::WalletStatus> {
+    let deadline = Instant::now() + Duration::from_secs(180);
+    loop {
+        let status = notary.status()?;
+        if status.synced || Instant::now() >= deadline {
+            return Ok(status);
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
+/// `metis notarize --task|--project` (no --dev-sidecar): the same path as
+/// the app's Notarize dialog: settings, keyring seed, sidecar, records.
+fn app_notarize(target: Target, out: Option<&str>) -> anyhow::Result<i32> {
+    let (notary, notes) = app_notary()?;
+    let config = notary.config().clone();
+    let mut store =
+        Store::open_default().with_context(|| format!("opening {}", Store::db_path().display()))?;
+    let started = Instant::now();
+    let status = synced_status(&notary)?;
+    println!(
+        "wallet {} on {}: {} tNIGHT, {} DUST",
+        status.address,
+        status.network,
+        notarize::format_amount(status.night, 6),
+        notarize::format_amount(status.dust, 15)
+    );
+    if let Some(reason) = status.not_ready_reason(config.contract_address.is_some()) {
+        notary.shutdown(Duration::from_secs(30));
+        bail!("not ready to notarize: {reason}");
+    }
+    let pending = notarize::prepare(&mut store, target, &config)?;
+    println!(
+        "notarization {}: commitment {} on {}",
+        pending.id,
+        notary::to_hex(&pending.commitment),
+        config.network.id()
+    );
+    let commitment = pending.commitment;
+    let outcome = while_recording(&mut store, &notes, || notary.notarize(&commitment))?;
+    let recorded = notarize::record_outcome(&mut store, pending.id, &outcome)?;
+    notary.shutdown(Duration::from_secs(30));
+    let elapsed = started.elapsed().as_secs_f64();
+    let code = match &recorded {
+        Recorded::Confirmed { block_height, .. } => {
+            println!("\u{2714} notarized in block {block_height} ({elapsed:.1} s from start)");
+            0
+        }
+        Recorded::AwaitingLookup => {
+            println!("sent; not confirmed yet. Run `metis notarize --resume` later.");
+            0
+        }
+        Recorded::Failed(why) => {
+            eprintln!("\u{2718} {why}");
+            1
+        }
+    };
+    if matches!(recorded, Recorded::Confirmed { .. }) {
+        let n = store
+            .notarization(pending.id)
+            .context("the notarization disappeared")?;
+        let path = out.map_or_else(
+            || {
+                let title = notary::snapshot_title(&n.snapshot).unwrap_or_default();
+                let safe: String = title
+                    .chars()
+                    .map(|c| if c.is_alphanumeric() { c } else { '-' })
+                    .take(60)
+                    .collect();
+                PathBuf::from(format!("{}.metis-proof.json", safe.trim_matches('-')))
+            },
+            PathBuf::from,
+        );
+        std::fs::write(&path, serde_json::to_vec_pretty(&notary::export_proof(n))?)
+            .with_context(|| format!("writing {}", path.display()))?;
+        println!("proof written to {}", path.display());
+    }
+    Ok(code)
+}
+
+/// `metis notarize --resume`: what the app does at start for unfinished
+/// rows: look up submitted transactions, resend the others (when ready).
+fn app_resume() -> anyhow::Result<i32> {
+    let (notary, notes) = app_notary()?;
+    let config = notary.config().clone();
+    let mut store =
+        Store::open_default().with_context(|| format!("opening {}", Store::db_path().display()))?;
+    let plan = notarize::resume_plan(&store, &config, &[]);
+    if plan.is_empty() {
+        println!("nothing to resume");
+        return Ok(0);
+    }
+    let mut failed = 0;
+    let mut ready: Option<bool> = None;
+    for step in plan {
+        match step {
+            ResumeStep::Lookup {
+                id,
+                tx_hash,
+                commitment,
+            } => {
+                let contract = config.contract_address.clone().unwrap_or_default();
+                match notarize::lookup(&config.indexer()?, &contract, &tx_hash, &commitment)? {
+                    Some(tx) => {
+                        notarize::record_lookup(&mut store, id, &tx)?;
+                        println!(
+                            "notarization {id}: \u{2714} confirmed in block {}",
+                            tx.block_height.unwrap_or_default()
+                        );
+                    }
+                    None => println!("notarization {id}: transaction {tx_hash} not in a block yet"),
+                }
+            }
+            ResumeStep::Resubmit { id, commitment } => {
+                let is_ready = match ready {
+                    Some(r) => r,
+                    None => {
+                        let status = synced_status(&notary)?;
+                        let r = status
+                            .not_ready_reason(config.contract_address.is_some())
+                            .is_none();
+                        ready = Some(r);
+                        r
+                    }
+                };
+                if !is_ready {
+                    println!("notarization {id}: not sent, the wallet isn't ready");
+                    continue;
+                }
+                let outcome = while_recording(&mut store, &notes, || notary.notarize(&commitment))?;
+                match notarize::record_outcome(&mut store, id, &outcome)? {
+                    Recorded::Confirmed { block_height, .. } => {
+                        println!("notarization {id}: \u{2714} confirmed in block {block_height}");
+                    }
+                    Recorded::AwaitingLookup => {
+                        println!("notarization {id}: sent, not confirmed yet")
+                    }
+                    Recorded::Failed(why) => {
+                        failed += 1;
+                        eprintln!("notarization {id}: \u{2718} {why}");
+                    }
+                }
+            }
+        }
+    }
+    notary.shutdown(Duration::from_secs(30));
+    Ok(i32::from(failed > 0))
 }
 
 /// `metis notarize --dev-sidecar`: the whole notarization on a local devnet,
@@ -597,7 +825,7 @@ fn dev_notarize(
     );
 
     let started = Instant::now();
-    let mut sidecar = Sidecar::spawn("node", main_js)?;
+    let sidecar = Sidecar::spawn("node", main_js)?;
     let init = sidecar
         .call("init", config)?
         .map_err(|e| anyhow!("the sidecar refused init: {e}"))?;

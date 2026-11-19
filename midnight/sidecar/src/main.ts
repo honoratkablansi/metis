@@ -39,11 +39,13 @@ function artifactsDir(argv: string[]): string {
   return join(dirname(fileURLToPath(import.meta.url)), 'notary');
 }
 
-const service = createService(new MidnightBackend(artifactsDir(process.argv.slice(2))), log);
-
 let pending = 0;
 let inputClosed = false;
 const send = (line: string) => protocolWrite(`${line}\n`);
+// Notifications (no id): Metis reads them between answers, e.g. "submitted".
+const notify = (method: string, params: Record<string, unknown>) => send(JSON.stringify({ jsonrpc: '2.0', method, params }));
+
+const service = createService(new MidnightBackend(artifactsDir(process.argv.slice(2))), log, notify);
 
 const maybeExit = () => {
   if (inputClosed && pending === 0) void service.close();
@@ -69,6 +71,11 @@ process.stdin.on('end', () => {
   inputClosed = true;
   maybeExit();
 });
+
+// Metis went away (its end of a pipe closed): finish what's in flight and
+// stop. Ignore further pipe errors so logging them can't loop.
+process.stdout.on('error', () => void service.close());
+process.stderr.on('error', () => {});
 
 // Background failures inside the SDKs must not kill the process silently.
 process.on('unhandledRejection', (reason) => log(`unhandled rejection: ${reason instanceof Error ? reason.message : String(reason)}`));

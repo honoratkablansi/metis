@@ -1242,10 +1242,6 @@ impl Store {
 }
 
 /// Read and update notarizations; the sidecar (N2) and the UI (N3) call these.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired up in phases N2/N3 (NOTARIZE.md §9)")
-)]
 impl Store {
     pub fn notarization(&self, id: Id) -> Option<&Notarization> {
         self.notarizations.iter().find(|n| n.id == id)
