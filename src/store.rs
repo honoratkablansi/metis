@@ -121,6 +121,81 @@ pub struct Reminder {
     pub fired: bool,
 }
 
+/// Where a notarization stands (`docs/NOTARIZE.md` §5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NotarizationStatus {
+    /// Commitment computed and stored, not sent yet.
+    #[default]
+    Pending,
+    Submitted,
+    Confirmed,
+    Failed,
+}
+
+impl NotarizationStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NotarizationStatus::Pending => "pending",
+            NotarizationStatus::Submitted => "submitted",
+            NotarizationStatus::Confirmed => "confirmed",
+            NotarizationStatus::Failed => "failed",
+        }
+    }
+
+    /// Unknown values read as `Pending`, so the row can be checked again.
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "submitted" => NotarizationStatus::Submitted,
+            "confirmed" => NotarizationStatus::Confirmed,
+            "failed" => NotarizationStatus::Failed,
+            _ => NotarizationStatus::Pending,
+        }
+    }
+}
+
+/// A snapshot of a task or project and its commitment. The snapshot bytes
+/// and the salt are kept exactly: without them no proof can be produced.
+#[derive(Clone, Debug)]
+pub struct Notarization {
+    pub id: Id,
+    /// Cleared when the task is deleted; the notarization stays valid.
+    pub item_id: Option<Id>,
+    pub project_id: Option<Id>,
+    /// Exact canonical `metis.snapshot.v1` bytes.
+    pub snapshot: Vec<u8>,
+    /// Secret.
+    pub salt: [u8; 32],
+    pub commitment: [u8; 32],
+    pub network: String,
+    /// Empty until a contract is known.
+    pub contract_address: String,
+    pub status: NotarizationStatus,
+    pub tx_hash: Option<String>,
+    pub block_height: Option<i64>,
+    pub block_time_ms: Option<i64>,
+    pub error: Option<String>,
+    pub created_at: String,
+}
+
+/// Arguments for [`Store::add_notarization`]. The row starts as `pending`.
+pub struct NewNotarization<'a> {
+    pub item_id: Option<Id>,
+    pub project_id: Option<Id>,
+    pub snapshot: &'a [u8],
+    pub salt: &'a [u8; 32],
+    pub commitment: &'a [u8; 32],
+    pub network: &'a str,
+    pub contract_address: &'a str,
+}
+
+/// Transaction details recorded once a notarization is sent or confirmed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NotarizationTx {
+    pub tx_hash: Option<String>,
+    pub block_height: Option<i64>,
+    pub block_time_ms: Option<i64>,
+}
+
 /// A reminder that is due now.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DueReminder {
@@ -182,6 +257,7 @@ pub struct Store {
     pub labels: Vec<Label>,
     pub reminders: Vec<Reminder>,
     pub attachments: Vec<Attachment>,
+    pub notarizations: Vec<Notarization>,
 }
 
 pub fn today() -> NaiveDate {
@@ -217,6 +293,21 @@ pub(crate) fn parse_due(s: &str) -> (Option<NaiveDate>, Option<NaiveTime>) {
 }
 
 const DT_FMT: &str = "%Y-%m-%dT%H:%M:%S";
+
+/// `due` and `deadline` per item, as stored.
+pub(crate) type StoredDates = std::collections::HashMap<Id, (Option<String>, Option<String>)>;
+
+/// Read a 32-byte BLOB column (salt, commitment).
+fn bytes32(r: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<[u8; 32]> {
+    let v: Vec<u8> = r.get(idx)?;
+    v.try_into().map_err(|v: Vec<u8>| {
+        rusqlite::Error::FromSqlConversionFailure(
+            idx,
+            rusqlite::types::Type::Blob,
+            format!("expected 32 bytes, got {}", v.len()).into(),
+        )
+    })
+}
 
 impl Store {
     pub fn data_dir() -> PathBuf {
@@ -341,6 +432,18 @@ impl Store {
                 item_id INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
                 path TEXT NOT NULL,
                 added_at TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS notarizations (
+                id INTEGER PRIMARY KEY,
+                item_id    INTEGER REFERENCES items(id)    ON DELETE SET NULL,
+                project_id INTEGER REFERENCES projects(id) ON DELETE SET NULL,
+                snapshot   BLOB NOT NULL,
+                salt       BLOB NOT NULL,
+                commitment BLOB NOT NULL UNIQUE,
+                network TEXT NOT NULL, contract_address TEXT NOT NULL,
+                status TEXT NOT NULL,
+                tx_hash TEXT, block_height INTEGER, block_time_ms INTEGER,
+                error TEXT, created_at TEXT NOT NULL
              );",
         )?;
 
@@ -352,6 +455,7 @@ impl Store {
             labels: vec![],
             reminders: vec![],
             attachments: vec![],
+            notarizations: vec![],
         };
         store.reload()?;
         if !store.projects.iter().any(|p| p.is_inbox) {
@@ -490,6 +594,32 @@ impl Store {
                     id: r.get(0)?,
                     item_id: r.get(1)?,
                     path: r.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        drop(stmt);
+
+        let mut stmt = self.conn.prepare(
+            "SELECT id,item_id,project_id,snapshot,salt,commitment,network,contract_address,status,tx_hash,block_height,block_time_ms,error,created_at
+             FROM notarizations ORDER BY id",
+        )?;
+        self.notarizations = stmt
+            .query_map([], |r| {
+                Ok(Notarization {
+                    id: r.get(0)?,
+                    item_id: r.get(1)?,
+                    project_id: r.get(2)?,
+                    snapshot: r.get(3)?,
+                    salt: bytes32(r, 4)?,
+                    commitment: bytes32(r, 5)?,
+                    network: r.get(6)?,
+                    contract_address: r.get(7)?,
+                    status: NotarizationStatus::parse(&r.get::<_, String>(8)?),
+                    tx_hash: r.get(9)?,
+                    block_height: r.get(10)?,
+                    block_time_ms: r.get(11)?,
+                    error: r.get(12)?,
+                    created_at: r.get(13)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -1076,9 +1206,99 @@ impl Store {
         self.reload()
     }
 
+    // ----- notarizations ---------------------------------------------------
+
+    /// `due` and `deadline` of every item exactly as stored (the cache keeps
+    /// parsed values only). Used for canonical snapshots.
+    pub(crate) fn stored_dates(&self) -> Result<StoredDates> {
+        let mut stmt = self.conn.prepare("SELECT id,due,deadline FROM items")?;
+        let dates = stmt
+            .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(dates)
+    }
+
+    /// Store a new `pending` notarization.
+    pub fn add_notarization(&mut self, new: NewNotarization<'_>) -> Result<Id> {
+        self.conn.execute(
+            "INSERT INTO notarizations (item_id,project_id,snapshot,salt,commitment,network,contract_address,status,created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![
+                new.item_id,
+                new.project_id,
+                new.snapshot,
+                &new.salt[..],
+                &new.commitment[..],
+                new.network,
+                new.contract_address,
+                NotarizationStatus::Pending.as_str(),
+                now_string()
+            ],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        self.reload()?;
+        Ok(id)
+    }
+}
+
+/// Read and update notarizations; the sidecar (N2) and the UI (N3) call these.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "wired up in phases N2/N3 (NOTARIZE.md §9)")
+)]
+impl Store {
+    pub fn notarization(&self, id: Id) -> Option<&Notarization> {
+        self.notarizations.iter().find(|n| n.id == id)
+    }
+
+    /// Notarizations of a task, oldest first.
+    pub fn notarizations_of_item(&self, item: Id) -> Vec<&Notarization> {
+        self.notarizations
+            .iter()
+            .filter(|n| n.item_id == Some(item))
+            .collect()
+    }
+
+    /// Notarizations of a project as a whole, oldest first.
+    pub fn notarizations_of_project(&self, project: Id) -> Vec<&Notarization> {
+        self.notarizations
+            .iter()
+            .filter(|n| n.project_id == Some(project))
+            .collect()
+    }
+
+    /// Record progress: the new status, the transaction details known so far
+    /// and the error (for `failed`). Fields left `None` are cleared.
+    pub fn update_notarization(
+        &mut self,
+        id: Id,
+        status: NotarizationStatus,
+        tx: &NotarizationTx,
+        error: Option<&str>,
+    ) -> Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE notarizations SET status=?2, tx_hash=?3, block_height=?4, block_time_ms=?5, error=?6 WHERE id=?1",
+            params![
+                id,
+                status.as_str(),
+                tx.tx_hash,
+                tx.block_height,
+                tx.block_time_ms,
+                error
+            ],
+        )?;
+        if changed == 0 {
+            bail!("no notarization with id {id}");
+        }
+        self.reload()
+    }
+}
+
+impl Store {
     // ----- backup / restore ------------------------------------------------
 
-    /// Serialise the whole database (backup format version 2).
+    /// Serialise the whole database (backup format version 3: version 2 plus
+    /// notarizations, salts included).
     pub fn to_backup_json(&self) -> serde_json::Value {
         let refs = |table: &str| -> std::collections::HashMap<Id, String> {
             self.conn
@@ -1095,7 +1315,7 @@ impl Store {
             (refs("projects"), refs("sections"), refs("items"));
         serde_json::json!({
             "app": "metis",
-            "version": 2,
+            "version": 3,
             "date": now_string(),
             "projects": self.projects.iter().map(|p| serde_json::json!({
                 "id": p.id, "name": p.name, "description": p.description, "color": p.color,
@@ -1127,6 +1347,14 @@ impl Store {
             "reminders": self.reminders.iter().map(|r| serde_json::json!({
                 "id": r.id, "item_id": r.item_id, "remind_at": r.remind_at.format(DT_FMT).to_string(),
                 "fired": r.fired,
+            })).collect::<Vec<_>>(),
+            "notarizations": self.notarizations.iter().map(|n| serde_json::json!({
+                "id": n.id, "item_id": n.item_id, "project_id": n.project_id,
+                "snapshot": crate::notary::to_base64(&n.snapshot),
+                "salt": crate::notary::to_hex(&n.salt), "commitment": crate::notary::to_hex(&n.commitment),
+                "network": n.network, "contract_address": n.contract_address, "status": n.status.as_str(),
+                "tx_hash": n.tx_hash, "block_height": n.block_height, "block_time_ms": n.block_time_ms,
+                "error": n.error, "created_at": n.created_at,
             })).collect::<Vec<_>>(),
         })
     }
@@ -1162,10 +1390,15 @@ impl Store {
         unreachable!("an unused backup name always exists")
     }
 
-    /// Replace every row with the contents of a Metis backup (v1 or v2).
+    /// Replace every row with the contents of a Metis backup (v1, v2 or v3).
+    ///
+    /// Notarizations are replaced only by a v3 backup. Older backups predate
+    /// them, so existing notarizations are kept (their salts can't be
+    /// recovered otherwise); their links to tasks and projects are cleared,
+    /// since every task and project is replaced.
     pub fn restore_from_json(&mut self, json: &serde_json::Value) -> Result<()> {
         let version = json.get("version").and_then(|v| v.as_i64()).unwrap_or(0);
-        if !(1..=2).contains(&version) || json.get("projects").is_none() {
+        if !(1..=3).contains(&version) || json.get("projects").is_none() {
             bail!("not a Metis backup file");
         }
         let arr = |key: &str| {
@@ -1185,7 +1418,20 @@ impl Store {
             bail!("backup has no Inbox project");
         }
 
+        // Decode notarizations before touching the database.
+        let notarizations = if version >= 3 {
+            arr("notarizations")
+                .iter()
+                .map(backup_notarization)
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            vec![]
+        };
+
         let tx = self.conn.transaction()?;
+        if version >= 3 {
+            tx.execute("DELETE FROM notarizations", [])?;
+        }
         tx.execute_batch(
             "PRAGMA defer_foreign_keys = ON;
              DELETE FROM auto_reminders_fired; DELETE FROM reminders; DELETE FROM attachments; DELETE FROM item_labels;
@@ -1260,6 +1506,17 @@ impl Store {
                     i(&r, "item_id"),
                     s(&r, "remind_at"),
                     b(&r, "fired")
+                ],
+            )?;
+        }
+        for n in &notarizations {
+            tx.execute(
+                "INSERT INTO notarizations (id,item_id,project_id,snapshot,salt,commitment,network,contract_address,status,tx_hash,block_height,block_time_ms,error,created_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+                params![
+                    n.id, n.item_id, n.project_id, n.snapshot, &n.salt[..], &n.commitment[..],
+                    n.network, n.contract_address, n.status.as_str(), n.tx_hash, n.block_height,
+                    n.block_time_ms, n.error, n.created_at
                 ],
             )?;
         }
@@ -1346,6 +1603,33 @@ impl Store {
         }
         streak
     }
+}
+
+/// One notarization from a v3 backup. Strict: a damaged salt or snapshot
+/// would silently make the proof impossible to produce.
+fn backup_notarization(v: &serde_json::Value) -> Result<Notarization> {
+    let s = |k: &str| v.get(k).and_then(|x| x.as_str());
+    let i = |k: &str| v.get(k).and_then(|x| x.as_i64());
+    let req = |k: &str| s(k).with_context(|| format!("notarization without {k}"));
+    let id = i("id").context("notarization without id")?;
+    let bad = |k: &str| format!("notarization {id}: bad {k}");
+    Ok(Notarization {
+        id,
+        item_id: i("item_id"),
+        project_id: i("project_id"),
+        snapshot: crate::notary::from_base64(req("snapshot")?).with_context(|| bad("snapshot"))?,
+        salt: crate::notary::from_hex32(req("salt")?).with_context(|| bad("salt"))?,
+        commitment: crate::notary::from_hex32(req("commitment")?)
+            .with_context(|| bad("commitment"))?,
+        network: req("network")?.to_string(),
+        contract_address: s("contract_address").unwrap_or("").to_string(),
+        status: NotarizationStatus::parse(s("status").unwrap_or("")),
+        tx_hash: s("tx_hash").map(String::from),
+        block_height: i("block_height"),
+        block_time_ms: i("block_time_ms"),
+        error: s("error").map(String::from),
+        created_at: s("created_at").map(String::from).unwrap_or_else(now_string),
+    })
 }
 
 #[cfg(test)]
@@ -1537,16 +1821,74 @@ mod tests {
         item.deadline = Some(today());
         s.update_item(&item).unwrap();
         s.add_attachment(id, "/tmp/plan.pdf").unwrap();
+        let notarized = crate::notary::prepare(&mut s, crate::notary::Target::Task(id))
+            .unwrap()
+            .id;
+        let tx = NotarizationTx {
+            tx_hash: Some("ab".repeat(32)),
+            block_height: Some(7),
+            block_time_ms: None,
+        };
+        s.update_notarization(notarized, NotarizationStatus::Submitted, &tx, None)
+            .unwrap();
+        let before = s.notarization(notarized).unwrap().clone();
         let json = s.to_backup_json();
+        assert_eq!(json["version"], 3);
         let count = s.items.len();
         s.add_item(NewItem::new(inbox, "added after backup"))
             .unwrap();
+        crate::notary::prepare(&mut s, crate::notary::Target::Task(id)).unwrap();
         s.restore_from_json(&json).unwrap();
         assert_eq!(s.items.len(), count);
         assert_eq!(s.item(id).unwrap().labels, vec![l]);
         assert_eq!(s.reminders_of(id).len(), 1);
         assert_eq!(s.item(id).unwrap().deadline, Some(today()));
         assert_eq!(s.attachments_of(id)[0].path, "/tmp/plan.pdf");
+        // Notarizations are replaced by the backup's, salt and all.
+        assert_eq!(s.notarizations.len(), 1);
+        let after = s.notarization(notarized).unwrap();
+        assert_eq!(after.item_id, Some(id));
+        assert_eq!(
+            (&after.snapshot, after.salt, after.commitment),
+            (&before.snapshot, before.salt, before.commitment)
+        );
+        assert_eq!(after.status, NotarizationStatus::Submitted);
+        assert_eq!((&after.tx_hash, after.block_height), (&tx.tx_hash, Some(7)));
+        assert_eq!(after.created_at, before.created_at);
+    }
+
+    #[test]
+    fn older_backups_keep_existing_notarizations() {
+        let mut s = store();
+        let inbox = s.inbox_id();
+        let mut json = s.to_backup_json();
+        json["version"] = 2.into();
+        json.as_object_mut().unwrap().remove("notarizations");
+        let id = s.add_item(NewItem::new(inbox, "t")).unwrap();
+        let n = crate::notary::prepare(&mut s, crate::notary::Target::Task(id))
+            .unwrap()
+            .id;
+        s.restore_from_json(&json).unwrap();
+        assert!(s.item(id).is_none());
+        let kept = s.notarization(n).expect("v2 restore keeps notarizations");
+        assert_eq!(kept.item_id, None, "link to the replaced task is cleared");
+    }
+
+    #[test]
+    fn restore_rejects_damaged_notarizations() {
+        let mut s = store();
+        let inbox = s.inbox_id();
+        let id = s.add_item(NewItem::new(inbox, "t")).unwrap();
+        crate::notary::prepare(&mut s, crate::notary::Target::Task(id)).unwrap();
+        let mut json = s.to_backup_json();
+        json["notarizations"][0]["salt"] = "abcd".into();
+        let err = s.restore_from_json(&json).unwrap_err();
+        assert!(format!("{err:#}").contains("bad salt"), "{err:#}");
+        assert_eq!(
+            s.notarizations.len(),
+            1,
+            "failed restore leaves data untouched"
+        );
     }
 
     #[test]

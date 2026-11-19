@@ -5,12 +5,17 @@
 //! metis import-planify [--dry-run] [--replace|--skip-existing] <file>...
 //! metis restore [--yes] <file>                 Metis backup (asks; current data backed up first)
 //! metis backup                                 write a backup now
+//! metis verify-proof <file>                    check a .metis-proof.json file
+//! metis notarize --dry-run --task <id>|--project <id>
 //! ```
 
 use std::io::{BufRead as _, IsTerminal as _, Write as _};
 use std::path::PathBuf;
 
+use anyhow::Context as _;
+
 use crate::import::{FileKind, OnExisting, detect_file, read_planify_file};
+use crate::notary::{self, ProofFile, Target};
 use crate::settings::Settings;
 use crate::store::Store;
 
@@ -27,6 +32,10 @@ Usage:
   metis restore [--yes] <file>                replace all data with a Metis or Planify backup
                                               (asks first; current data is backed up first)
   metis backup                                write a Metis backup now
+  metis verify-proof <file>                   check a .metis-proof.json notarization proof
+  metis notarize --dry-run --task <id> | --project <id>
+                                              show the snapshot and a commitment for it
+                                              (nothing is stored or sent)
   metis --help | --version
 ";
 
@@ -45,6 +54,8 @@ pub fn run(args: &[String]) -> Option<i32> {
         "import-planify" => import_planify(rest),
         "restore" => restore(rest),
         "backup" => backup(),
+        "verify-proof" => verify_proof(rest),
+        "notarize" => notarize(rest),
         // Unknown arguments (e.g. from a desktop launcher) start the app.
         _ => return None,
     };
@@ -313,6 +324,83 @@ fn backup() -> i32 {
         }
         Err(err) => {
             eprintln!("backup failed: {err:#}");
+            1
+        }
+    }
+}
+
+fn verify_proof(args: &[String]) -> i32 {
+    let [file] = args else {
+        eprintln!("usage: metis verify-proof <file>");
+        return 2;
+    };
+    let checked = std::fs::read(file)
+        .with_context(|| format!("reading {file}"))
+        .and_then(|bytes| ProofFile::parse(&bytes))
+        .and_then(|proof| Ok((notary::verify_offline(&proof)?, proof)));
+    match checked {
+        Ok((ok, proof)) => {
+            println!(
+                "\u{2714} Snapshot matches commitment {}. {:?} ({})",
+                notary::to_hex(&ok.commitment),
+                ok.title,
+                ok.kind.as_str()
+            );
+            if proof.tx_hash.is_some() {
+                println!("On-chain check: not available yet (phase N1)");
+            } else {
+                println!("On-chain check: not yet submitted");
+            }
+            0
+        }
+        Err(err) => {
+            eprintln!("\u{2718} {file}: {err:#}");
+            1
+        }
+    }
+}
+
+fn notarize(args: &[String]) -> i32 {
+    const USAGE: &str = "usage: metis notarize --dry-run --task <id> | --project <id>";
+    let target = match args
+        .iter()
+        .position(|a| a == "--task" || a == "--project")
+        .and_then(|at| Some((args[at].as_str(), args.get(at + 1)?.parse().ok()?)))
+    {
+        Some(("--task", id)) => Target::Task(id),
+        Some((_, id)) => Target::Project(id),
+        None => {
+            eprintln!("{USAGE}");
+            return 2;
+        }
+    };
+    if !args.iter().any(|a| a == "--dry-run" || a == "-n") {
+        eprintln!("notarizing needs Midnight, which isn't available yet; only --dry-run works");
+        eprintln!("{USAGE}");
+        return 2;
+    }
+    let store = match open_store() {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let result = notary::snapshot(&store, target).and_then(|snapshot| {
+        let salt = notary::new_salt()?;
+        Ok((
+            notary::commitment(&salt, &notary::digest(&snapshot)),
+            snapshot,
+        ))
+    });
+    match result {
+        Ok((commitment, snapshot)) => {
+            println!("{}", String::from_utf8_lossy(&snapshot));
+            println!(
+                "commitment {} (with a fresh random salt; nothing was stored or sent)",
+                notary::to_hex(&commitment)
+            );
+            0
+        }
+        Err(err) => {
+            eprintln!("metis: {err:#}");
             1
         }
     }
