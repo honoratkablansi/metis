@@ -6,7 +6,7 @@ use crate::settings::{
     ALL_VIEWS, AUTO_REMINDER_CHOICES, ClockFormat, CompleteTask, NewTaskPosition, ProjectsSortBy,
     Settings, SortDirection, StartOfWeek, view_icon, view_title,
 };
-use crate::store::Store;
+use crate::store::{Id, Store};
 use crate::theme::{ACCENTS, Appearance, accent_hex, filter_color, item_color};
 use crate::ui::{self, MenuItem, combo_value, group, icon, pref_row, stepper, switch, theme};
 use crate::workspace::{Modal, PrefPage, Workspace, click_point};
@@ -1102,6 +1102,7 @@ impl Workspace {
             Modal::Productivity => (self.render_productivity_dialog(window, cx), false),
             Modal::ConfirmRestore(path) => (self.render_confirm_restore(path, cx), false),
             Modal::ConfirmImport(path) => (self.render_confirm_import(path, cx), false),
+            Modal::Description(id) => (self.render_description_dialog(id, cx), false),
         };
         Some(
             div()
@@ -1813,6 +1814,59 @@ impl Workspace {
                                     .child(ui::kbd(k, cx))
                             }))
                     })),
+            )
+            .into_any_element()
+    }
+
+    /// Large description editor opened from the details panel's expand button.
+    fn render_description_dialog(&mut self, id: Id, cx: &mut Context<Self>) -> AnyElement {
+        let t = theme(cx).clone();
+        let title = self
+            .store
+            .item(id)
+            .map(|i| i.content.clone())
+            .unwrap_or_default();
+        self.dialog_frame("description-dialog", 700., cx)
+            .h(px(500.))
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .h(px(46.))
+                    .px(px(48.))
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .truncate()
+                            .text_sm()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(t.text)
+                            .child(title),
+                    )
+                    .child(
+                        div().absolute().right(px(10.)).top(px(9.)).child(
+                            ui::icon_button("description-close", "x", cx)
+                                .tooltip(|w, cx| crate::sidebar::tooltip("Close  Esc", w, cx))
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.close_modal(window, cx)),
+                                ),
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .px(px(8.))
+                    .pb(px(12.))
+                    .text_base()
+                    .child(
+                        Input::new(&self.description_input)
+                            .appearance(false)
+                            .h_full(),
+                    ),
             )
             .into_any_element()
     }

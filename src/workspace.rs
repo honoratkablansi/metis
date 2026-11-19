@@ -168,6 +168,8 @@ pub enum Modal {
     ConfirmRestore(PathBuf),
     /// Add a Planify database/backup to the current data.
     ConfirmImport(PathBuf),
+    /// The details panel's description, in a large editor ("expand").
+    Description(Id),
 }
 
 /// Reminder chosen in the add dialog, applied once the task exists.
@@ -312,7 +314,6 @@ pub struct Workspace {
         std::cell::RefCell<std::collections::HashMap<SharedString, gpui::Bounds<Pixels>>>,
     >,
     /// Description box in the details panel shown tall.
-    pub description_expanded: bool,
     toast_counter: u64,
 
     pub title_input: Entity<InputState>,
@@ -457,7 +458,6 @@ impl Workspace {
             visible_order: vec![],
             productivity_range: 7,
             anchors: Default::default(),
-            description_expanded: false,
             toast_counter: 0,
             title_input,
             description_input,
@@ -1077,6 +1077,7 @@ impl Workspace {
             Modal::QuickAdd { .. } => Some(self.quick_input.clone()),
             Modal::QuickFind => Some(self.find_input.clone()),
             Modal::NewProject { .. } | Modal::NewSection { .. } => Some(self.name_input.clone()),
+            Modal::Description(_) => Some(self.description_input.clone()),
             _ => None,
         };
         if matches!(modal, Modal::QuickAdd { .. })
@@ -1096,10 +1097,14 @@ impl Workspace {
             (&self.modal, &modal),
             (Some(Modal::NewProject { .. }), Modal::NewProject { .. })
         );
+        // The description editor keeps its text; the other inputs start empty.
+        let keep_text = matches!(modal, Modal::Description(_));
         self.modal = Some(modal);
         match focus {
             Some(input) if refocus => input.update(cx, |i, cx| {
-                i.set_value("", window, cx);
+                if !keep_text {
+                    i.set_value("", window, cx);
+                }
                 i.focus(window, cx);
             }),
             Some(_) => {}
@@ -1109,6 +1114,9 @@ impl Workspace {
     }
 
     pub fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.modal, Some(Modal::Description(_))) {
+            self.commit_edit(window, cx);
+        }
         self.modal = None;
         self.import_preview = None;
         window.focus(&self.focus_handle);
