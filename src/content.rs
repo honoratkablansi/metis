@@ -211,9 +211,11 @@ impl Workspace {
                     },
                 )),
             )
-            .when(!self.detail_panel_visible(cx), |d| {
-                d.children(self.window_controls(window, cx))
-            });
+            .when(
+                !(self.detail_panel_visible(cx)
+                    && cx.global::<Settings>().always_show_details_sidebar),
+                |d| d.children(self.window_controls(window, cx)),
+            );
 
         let description = match &self.view {
             View::Project(id) => self
@@ -1310,7 +1312,7 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn reminder_menu(&self, id: Id, clock: ClockFormat) -> Vec<MenuItem> {
+    pub(crate) fn reminder_menu(&self, id: Id, clock: ClockFormat) -> Vec<MenuItem> {
         let now = crate::store::now();
         let mut items = vec![MenuItem::Header("Reminders".into())];
         for r in self.store.reminders_of(id) {
@@ -1363,7 +1365,7 @@ impl Workspace {
         items
     }
 
-    fn label_menu(&self, id: Id) -> Vec<MenuItem> {
+    pub(crate) fn label_menu(&self, id: Id) -> Vec<MenuItem> {
         let current = self
             .store
             .item(id)
@@ -1394,7 +1396,7 @@ impl Workspace {
         items
     }
 
-    fn move_menu(&self, id: Id) -> Vec<MenuItem> {
+    pub(crate) fn move_menu(&self, id: Id) -> Vec<MenuItem> {
         let mut items = vec![MenuItem::Header("Move to".into())];
         for p in self.store.projects.iter().filter(|p| !p.is_archived) {
             let pid = p.id;
@@ -1486,184 +1488,6 @@ impl Workspace {
         self.detail_item = Some(id);
         self.begin_edit(id, window, cx);
         cx.notify();
-    }
-
-    pub fn render_detail_panel(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let t = theme(cx).clone();
-        let settings = cx.global::<Settings>().clone();
-        let Some(item) = self.detail_item.and_then(|id| self.store.item(id).cloned()) else {
-            return div().into_any_element();
-        };
-        if self.editing != Some(item.id) {
-            self.begin_edit(item.id, window, cx);
-        }
-        let project = self
-            .store
-            .project(item.project_id)
-            .map(|p| p.name.clone())
-            .unwrap_or_default();
-        let added = chrono::NaiveDateTime::parse_from_str(&item.added_at, "%Y-%m-%dT%H:%M:%S")
-            .map(|dt| {
-                format!(
-                    "{} {}",
-                    dt.format("%b %-d,"),
-                    format_time(dt.time(), settings.clock_format)
-                )
-            })
-            .unwrap_or_default();
-        let row = |label: &str, value: AnyElement| {
-            div()
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .min_h(px(32.))
-                .child(
-                    div()
-                        .w(px(80.))
-                        .text_xs()
-                        .text_color(t.text_muted)
-                        .child(label.to_string()),
-                )
-                .child(div().flex_1().text_sm().child(value))
-        };
-        let reminders: Vec<String> = self
-            .store
-            .reminders_of(item.id)
-            .iter()
-            .map(|r| {
-                format!(
-                    "{} {}{}",
-                    friendly_date(r.remind_at.date()),
-                    format_time(r.remind_at.time(), settings.clock_format),
-                    if r.fired { " ✓" } else { "" }
-                )
-            })
-            .collect();
-        let due_chip = self.due_chip(&item, cx);
-        div()
-            .id("detail-panel")
-            .flex()
-            .flex_col()
-            .flex_shrink_0()
-            .w(px(380.))
-            .h_full()
-            .bg(t.panel)
-            .border_l_1()
-            .border_color(t.border)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .h(px(46.))
-                    .px(px(12.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_sm()
-                            .font_weight(FontWeight::BOLD)
-                            .child("Task Details"),
-                    )
-                    .when(!settings.always_show_details_sidebar, |d| {
-                        d.child(
-                            ui::icon_button("detail-close", "x", cx).on_click(cx.listener(
-                                |this, _, window, cx| {
-                                    this.commit_edit(window, cx);
-                                    this.detail_item = None;
-                                    this.editing = None;
-                                    cx.notify();
-                                },
-                            )),
-                        )
-                    })
-                    // Planify keeps the window controls at the far right.
-                    .children(self.window_controls(window, cx)),
-            )
-            .child(
-                div()
-                    .id("detail-scroll")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.))
-                    .px(px(16.))
-                    .py(px(8.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.))
-                            .child(self.checkbox(&item, cx))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .font_weight(FontWeight::BOLD)
-                                    .child(Input::new(&self.title_input).appearance(false)),
-                            ),
-                    )
-                    .child(Input::new(&self.description_input))
-                    .child(row("Project", div().child(project).into_any_element()))
-                    .child(row(
-                        "Date",
-                        due_chip.unwrap_or_else(|| {
-                            div().text_color(t.text_muted).child("—").into_any_element()
-                        }),
-                    ))
-                    .child(row(
-                        "Priority",
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(icon("flag", px(14.), t.priority_color(item.priority)))
-                            .child(if item.priority == 4 {
-                                "None".to_string()
-                            } else {
-                                format!("Priority {}", item.priority)
-                            })
-                            .into_any_element(),
-                    ))
-                    .child(row(
-                        "Labels",
-                        div()
-                            .child(
-                                item.labels
-                                    .iter()
-                                    .filter_map(|l| self.store.label(*l).map(|l| l.name.clone()))
-                                    .collect::<Vec<_>>()
-                                    .join(", "),
-                            )
-                            .into_any_element(),
-                    ))
-                    .child(row(
-                        "Reminders",
-                        div()
-                            .text_color(if reminders.is_empty() {
-                                t.text_muted
-                            } else {
-                                t.text
-                            })
-                            .child(if reminders.is_empty() {
-                                "—".to_string()
-                            } else {
-                                reminders.join(" · ")
-                            })
-                            .into_any_element(),
-                    ))
-                    .child(row(
-                        "Added",
-                        div()
-                            .text_color(t.text_muted)
-                            .child(added)
-                            .into_any_element(),
-                    ))
-                    .child(self.render_item_toolbar(&item, cx)),
-            )
-            .into_any_element()
     }
 
     pub fn submit_quick_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1780,7 +1604,7 @@ fn scheduled_heading(d: NaiveDate) -> String {
     }
 }
 
-fn time_menu(id: Id, clock: ClockFormat) -> Vec<MenuItem> {
+pub(crate) fn time_menu(id: Id, clock: ClockFormat) -> Vec<MenuItem> {
     let mut items = vec![MenuItem::Header("Time".into())];
     for (h, m) in [
         (8, 0),
@@ -1808,7 +1632,7 @@ fn time_menu(id: Id, clock: ClockFormat) -> Vec<MenuItem> {
     items
 }
 
-fn priority_menu(id: Id, t: &crate::theme::Theme) -> Vec<MenuItem> {
+pub(crate) fn priority_menu(id: Id, t: &crate::theme::Theme) -> Vec<MenuItem> {
     (1..=4u8)
         .map(|p| {
             let label = if p == 4 {

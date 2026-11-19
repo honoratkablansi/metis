@@ -4,7 +4,7 @@
 > **Layout, features and preferences modelled on [Planify](https://github.com/alainm23/planify). Window chrome (side panel, header, status bar) modelled on [Zed](https://github.com/zed-industries/zed).**
 > Stack: Rust + GPUI + gpui-component. Local-first and private. No network sync.
 
-Status: **v0.3.4** (2026-11-19), branch `feat/gpui-component` (built on `feat/gpui-planify-layout`).
+Status: **v0.3.5** (2026-11-19), branch `feat/gpui-component` (built on `feat/gpui-planify-layout`).
 Items marked ✅ are built and were checked by hand in a headless session. ⏳ marks planned work.
 
 | Version | Highlights |
@@ -14,6 +14,7 @@ Items marked ✅ are built and were checked by hand in a headless session. ⏳ m
 | v0.3 | gpui-component adopted. M4 cleared: drag & drop, multi-select, board view, due times and reminders. Restore from backup, import from Planify, Summary & Productivity, macOS native chrome |
 | v0.3.1 | Planify backup files: listed automatically, drag & drop onto the window, `metis import-planify` command line; subtasks with a missing parent reported; empty backups refused |
 | v0.3.2 | Imports recognise tasks that already exist and **ask whether to replace or skip them**; `metis restore` asks before replacing all tasks; backups never overwrite each other |
+| v0.3.5 | Board cards **fit their content** (full title, one-line description, tags right below); **Planify-style details panel** sliding over the content (Title, Properties tiles, Description, Sub-tasks, Attachments); new **deadlines** and **attachments** |
 | v0.3.4 | List rows show date/labels **on the title line**; Labels card shows its count; **board restyled like Planify** (uniform cards, pills, cropped descriptions) |
 | v0.3.3 | **Restore accepts Planify backups** (Cancel / Import Instead / Restore) in the app and on the command line; restore refuses if the safety backup fails; messages wrap |
 
@@ -116,12 +117,18 @@ src/
 ### 3.4 Task row, inline card, details panel ✅
 - **Row (one line):** a priority-coloured round checkbox · title (truncated) · note and pin icons · then, right next to the title, the due chip (date, plus time if set, red when overdue, green today, ⏰ if a reminder is pending), labels, subtask progress `n/m`, and the project name (right-aligned) in cross-project views. Subtasks are indented. Rows can be dragged and selected (§4.5, §4.6).
 - **Inline card** (Planify's expanding editor): title (Input) and auto-growing multi-line description (Input), then a toolbar with a **DatePicker** (calendar, Today / Tomorrow / Weekend / Next week presets, clear), **Time** menu, **Reminders** menu, **Labels**, **Priority**, **Move to** (project or section), and ⋮ (Complete, Delete). Plus **Add Subtasks**. Edits save on Enter, on blur, on collapse and when you navigate away. "Single Task Focus Mode" keeps one card open at a time.
-- **Details panel:** a simple right-hand column (decided: no Zed dock model). It shows title, description, project, date/time, priority, labels, reminders, the date added and the same toolbar. It's used when "Open Tasks in Sidebar View" or "Always Show Details Sidebar" is on, and always in board view.
+- **Details panel** (`src/detail.rs`, Planify's `ItemSidebarView`): a 360px sheet that slides over the dimmed content when you click a card or row (click outside or press Esc to close). With "Always Show Details Sidebar" it's a fixed right column instead, holding the window controls.
+  - **Top bar:** pin · ⋮ (Complete / Mark as Not Done, Move to project or section, Delete) · close.
+  - **Title** in a box.
+  - **Properties** tiles, two per row, each opening a menu: **Status** (click toggles), **Section**, **Date** (date presets, times, no date), **Priority** ("Priority 4: None"…), **Labels**, **Reminders**, **Deadline** (Today, Tomorrow, Next Week, In Two Weeks, End of Month, none).
+  - **Description** in a box, with an expand toggle.
+  - **Sub-tasks:** list with checkboxes (a click opens the subtask), + adds one.
+  - **Attachments:** list (a click opens the file, × removes it, missing files flagged). + uses the file picker, or drop files onto the box.
 
 ### 3.5 Board view ✅
 Laid out like Planify's board. Per project (and Inbox), toggled with the header button, the View menu, a column's ⋮ menu or `B`, and stored in `projects.view_style`.
 - **Columns** (340px, no background): one per section, plus **"No Section"** only when it has tasks, plus an "Add Section" ghost column. The header has a coloured accent bar (the project colour), the name, the open-task count and a ⋮ menu (Add Task, Add Section, List View). Each column scrolls on its own and ends with "Add tasks".
-- **Cards all have the same height (106px).** Each has a square priority checkbox, a title clamped to two lines, a description cut to one line, and a pill row along the bottom:
+- **Cards fit their content.** Each has a square priority checkbox, the **full title** (wrapping as needed), the description cut to **one line** where it doesn't fit, and right below it a pill row:
   - a date pill ("Today, 20:00" in green, "Tomorrow, 14:00", "Nov 22, 18:00", red when overdue, ⏰ if a reminder is pending);
   - the first label as a tinted pill, then "+N" for the rest (tinted like the next label);
   - subtask progress and a pin.
@@ -170,16 +177,18 @@ struct Project  { id, name, description, color, emoji, parent_id, child_order,
 struct Section  { id, project_id, name, section_order, collapsed }
 struct Item     { id, project_id, section_id, parent_id, content, description,
                   priority /*1..=4, 4 = none*/, due: Option<NaiveDate>, due_time: Option<NaiveTime>,
-                  pinned, checked, completed_at, added_at, child_order, labels: Vec<Id> }
+                  pinned, checked, completed_at, added_at, child_order, labels: Vec<Id>,
+                  deadline: Option<NaiveDate> }
 struct Label    { id, name, color }
+struct Attachment { id, item_id, path }   // local file reference, not copied
 struct Reminder { id, item_id, remind_at: NaiveDateTime, fired }
 ```
 
-- Tables: `projects`, `sections`, `items` (`due` = `YYYY-MM-DD[THH:MM]`), `labels`, `item_labels`, `reminders`, `auto_reminders_fired`. Foreign keys use `ON DELETE CASCADE`. WAL journal mode. Older databases are migrated on open (`view_style` column).
+- Tables: `projects`, `sections`, `items` (`due` = `YYYY-MM-DD[THH:MM]`, `deadline`, `source_ref`), `labels`, `item_labels`, `reminders`, `auto_reminders_fired`, `attachments`. Foreign keys use `ON DELETE CASCADE`. WAL journal mode. Older databases are migrated on open (`view_style` column).
 - **Inbox** is a real project. First run seeds **"Meet Metis"** (sections, priorities, dates, a timed task, labels, a pinned task, a subtask).
 - `move_item` rewrites sibling order densely. Subtasks follow their parent to another project or section.
 
-⏳ Recurrence, deadlines, attachments, a change log (full undo/redo, history), trash, archive UI, favourites.
+⏳ Recurrence, a change log (full undo/redo, history), trash, archive UI, favourites.
 
 ### 4.2 Views ✅
 
@@ -229,7 +238,7 @@ Opened from the status bar goal chip, the ☰/View menu, or ⋮. It shows **Toda
 
 ### 4.8 Data, backup, restore, import ✅
 - DB `$XDG_DATA_HOME/metis/metis.db`, settings `$XDG_CONFIG_HOME/metis/settings.json`. Override with `METIS_DATA_DIR` / `METIS_CONFIG_DIR`. Settings are written atomically.
-- **Backups:** JSON, **format v2** (adds due times, reminders, view style). Automatic daily on first launch, plus manual. Pruned to "Backups to Keep".
+- **Backups:** JSON, **format v2** (adds due times, reminders, view style, provenance, deadlines, attachments). Automatic daily on first launch, plus manual. Pruned to "Backups to Keep".
 - **Restore** replaces **all** tasks, so it always asks first. It accepts **Metis backups and Planify backups or databases** (`import::restore_from_planify`: clear everything, keep an empty Inbox, import the Planify data; on failure the previous data is put back from an in-memory snapshot). For a Planify file the dialog offers **Cancel**, **Import Instead** (keep current data and add the backup, with the replace/skip choice) and **Restore**. Restore is refused if the safety backup can't be written. In the app, a confirmation previews the backup's counts. On the command line, `metis restore` asks "This replaces all N existing tasks…? [y/N]" (`--yes` skips the question, and without a terminal `--yes` is required). Works from any listed backup or a file (v1 and v2). A **safety backup** of the current data is written first.
 - **Backup files never overwrite each other.** Names are `metis-backup-YYYYMMDD-HHMMSS[-N].json`, created exclusively, so two backups in the same second get `-2`, `-3`, and so on. Lists and pruning sort by modification time. One transaction with a foreign-key check, so a bad file changes nothing.
 - **Import from Planify** (`src/import.rs`). It only **adds** data, and a **safety backup** of the current data is written first (in the app and on the command line). Ways in:
@@ -262,7 +271,7 @@ Opened from the status bar goal chip, the ☰/View menu, or ⋮. It shows **Toda
 
   **Mapping:**
   - Planify Inbox → Metis Inbox. Other projects are appended (emoji, colour, favourite, archived, Board/List, subprojects).
-  - Sections. Tasks: priority 4→P1, 3→P2, 2→P3, 1→none. DueDate `date` → date + time (midnight means no time). Completion time, pinned.
+  - Sections. Tasks: priority 4→P1, 3→P2, 2→P3, 1→none. DueDate `date` → date + time (midnight means no time). `deadline_date` → deadline. Completion time, pinned.
   - Subtasks are linked to their parent and inherit its project and section. A subtask whose parent isn't in the file is kept as a normal task, and the summary says so.
   - Labels are merged by name. Absolute reminders are kept. Deleted and trashed rows are skipped.
   - Everything runs in one transaction: a failure changes nothing. To undo an import, restore the safety backup written just before it.

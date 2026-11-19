@@ -99,7 +99,10 @@ restore that backup (Preferences → Backups, or `metis restore`).
   subtasks, a description, priority P1–P4, a due date, labels and pinning.
 - **Inline task card** (Planify's expanding editor), or a **Task Details**
   sidebar if you prefer. A calendar date picker, due times and reminders.
-- **Board view** (`B`): kanban columns per section, with drag and drop.
+- **Board view** (`B`): kanban columns per section, with drag and drop. Click a
+  card to open the **details panel** (title, properties, description,
+  sub-tasks, attachments), laid out like Planify's.
+- **Deadlines** and **file attachments** on tasks.
 - **Drag & drop:** reorder tasks; drop them on sections, projects, Today/Inbox/
   Pinboard, or a day in Scheduled.
 - **Multi-select** (`Ctrl`/`Shift`-click) with bulk complete, date, priority,

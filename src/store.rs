@@ -83,6 +83,16 @@ pub struct Item {
     pub added_at: String,
     pub child_order: i64,
     pub labels: Vec<Id>,
+    /// Latest acceptable completion date (Planify's "Deadline").
+    pub deadline: Option<NaiveDate>,
+}
+
+/// A local file attached to a task (path only; the file is not copied).
+#[derive(Clone, Debug)]
+pub struct Attachment {
+    pub id: Id,
+    pub item_id: Id,
+    pub path: String,
 }
 
 impl Item {
@@ -171,6 +181,7 @@ pub struct Store {
     pub items: Vec<Item>,
     pub labels: Vec<Label>,
     pub reminders: Vec<Reminder>,
+    pub attachments: Vec<Attachment>,
 }
 
 pub fn today() -> NaiveDate {
@@ -318,6 +329,21 @@ impl Store {
             }
         }
 
+        let has_deadline: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('items') WHERE name='deadline'")?
+            .exists([])?;
+        if !has_deadline {
+            conn.execute("ALTER TABLE items ADD COLUMN deadline TEXT", [])?;
+        }
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS attachments (
+                id INTEGER PRIMARY KEY,
+                item_id INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+                path TEXT NOT NULL,
+                added_at TEXT NOT NULL
+             );",
+        )?;
+
         let mut store = Store {
             conn,
             projects: vec![],
@@ -325,6 +351,7 @@ impl Store {
             items: vec![],
             labels: vec![],
             reminders: vec![],
+            attachments: vec![],
         };
         store.reload()?;
         if !store.projects.iter().any(|p| p.is_inbox) {
@@ -376,7 +403,7 @@ impl Store {
         drop(stmt);
 
         let mut stmt = self.conn.prepare(
-            "SELECT id,project_id,section_id,parent_id,content,description,priority,due,pinned,checked,completed_at,added_at,child_order
+            "SELECT id,project_id,section_id,parent_id,content,description,priority,due,pinned,checked,completed_at,added_at,child_order,deadline
              FROM items ORDER BY child_order, id",
         )?;
         let mut items: Vec<Item> = stmt
@@ -399,6 +426,9 @@ impl Store {
                     added_at: r.get(11)?,
                     child_order: r.get(12)?,
                     labels: vec![],
+                    deadline: r.get::<_, Option<String>>(13)?.and_then(|d| {
+                        NaiveDate::parse_from_str(d.get(..10).unwrap_or(""), "%Y-%m-%d").ok()
+                    }),
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -451,6 +481,18 @@ impl Store {
                 })
             })
             .collect();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id,item_id,path FROM attachments ORDER BY id")?;
+        self.attachments = stmt
+            .query_map([], |r| {
+                Ok(Attachment {
+                    id: r.get(0)?,
+                    item_id: r.get(1)?,
+                    path: r.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
         Ok(())
     }
 
@@ -621,7 +663,6 @@ impl Store {
         self.labels.iter().find(|l| l.id == id)
     }
 
-    #[cfg(test)]
     pub fn section(&self, id: Id) -> Option<&Section> {
         self.sections.iter().find(|s| s.id == id)
     }
@@ -670,6 +711,13 @@ impl Store {
         self.items
             .iter()
             .filter(|i| i.parent_id == Some(parent))
+            .collect()
+    }
+
+    pub fn attachments_of(&self, item: Id) -> Vec<&Attachment> {
+        self.attachments
+            .iter()
+            .filter(|a| a.item_id == item)
             .collect()
     }
 
@@ -826,7 +874,7 @@ impl Store {
         let previous = self.item(item.id).map(|i| (i.project_id, i.section_id));
         let tx = self.conn.transaction()?;
         tx.execute(
-            "UPDATE items SET content=?2, description=?3, priority=?4, due=?5, pinned=?6, project_id=?7, section_id=?8 WHERE id=?1",
+            "UPDATE items SET content=?2, description=?3, priority=?4, due=?5, pinned=?6, project_id=?7, section_id=?8, deadline=?9 WHERE id=?1",
             params![
                 item.id,
                 item.content,
@@ -835,7 +883,8 @@ impl Store {
                 format_due(item.due, item.due_time),
                 item.pinned,
                 item.project_id,
-                item.section_id
+                item.section_id,
+                item.deadline.map(|d| d.format("%Y-%m-%d").to_string())
             ],
         )?;
         if previous.is_some_and(|p| p != (item.project_id, item.section_id)) {
@@ -989,6 +1038,22 @@ impl Store {
         Ok(id)
     }
 
+    pub fn add_attachment(&mut self, item: Id, path: &str) -> Result<Id> {
+        self.conn.execute(
+            "INSERT INTO attachments (item_id,path,added_at) VALUES (?1,?2,?3)",
+            params![item, path, now_string()],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        self.reload()?;
+        Ok(id)
+    }
+
+    pub fn delete_attachment(&mut self, id: Id) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM attachments WHERE id=?1", [id])?;
+        self.reload()
+    }
+
     pub fn delete_reminder(&mut self, id: Id) -> Result<()> {
         self.conn
             .execute("DELETE FROM reminders WHERE id=?1", [id])?;
@@ -1051,6 +1116,10 @@ impl Store {
                 "checked": i.checked, "completed_at": i.completed_at, "added_at": i.added_at,
                 "child_order": i.child_order, "labels": i.labels,
                 "source_ref": item_refs.get(&i.id),
+                "deadline": i.deadline.map(|d| d.format("%Y-%m-%d").to_string()),
+            })).collect::<Vec<_>>(),
+            "attachments": self.attachments.iter().map(|a| serde_json::json!({
+                "id": a.id, "item_id": a.item_id, "path": a.path,
             })).collect::<Vec<_>>(),
             "labels": self.labels.iter().map(|l| serde_json::json!({
                 "id": l.id, "name": l.name, "color": l.color,
@@ -1119,7 +1188,7 @@ impl Store {
         let tx = self.conn.transaction()?;
         tx.execute_batch(
             "PRAGMA defer_foreign_keys = ON;
-             DELETE FROM auto_reminders_fired; DELETE FROM reminders; DELETE FROM item_labels;
+             DELETE FROM auto_reminders_fired; DELETE FROM reminders; DELETE FROM attachments; DELETE FROM item_labels;
              DELETE FROM items; DELETE FROM sections; DELETE FROM labels; DELETE FROM projects;",
         )?;
         for p in &projects {
@@ -1152,8 +1221,8 @@ impl Store {
         }
         for it in arr("items") {
             tx.execute(
-                "INSERT INTO items (id,project_id,section_id,parent_id,content,description,priority,due,pinned,checked,completed_at,added_at,child_order,source_ref)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+                "INSERT INTO items (id,project_id,section_id,parent_id,content,description,priority,due,pinned,checked,completed_at,added_at,child_order,source_ref,deadline)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
                 params![
                     i(&it, "id"), i(&it, "project_id"), i(&it, "section_id"), i(&it, "parent_id"),
                     s(&it, "content"), s(&it, "description"), i(&it, "priority").unwrap_or(4),
@@ -1161,7 +1230,8 @@ impl Store {
                     it.get("completed_at").and_then(|v| v.as_str()),
                     it.get("added_at").and_then(|v| v.as_str()).map(String::from).unwrap_or_else(now_string),
                     i(&it, "child_order").unwrap_or(0),
-                    it.get("source_ref").and_then(|v| v.as_str())
+                    it.get("source_ref").and_then(|v| v.as_str()),
+                    it.get("deadline").and_then(|v| v.as_str())
                 ],
             )?;
             for l in it
@@ -1175,6 +1245,12 @@ impl Store {
                     params![i(&it, "id"), l.as_i64()],
                 )?;
             }
+        }
+        for a in arr("attachments") {
+            tx.execute(
+                "INSERT INTO attachments (id,item_id,path,added_at) VALUES (?1,?2,?3,?4)",
+                params![i(&a, "id"), i(&a, "item_id"), s(&a, "path"), now_string()],
+            )?;
         }
         for r in arr("reminders") {
             tx.execute(
@@ -1206,7 +1282,7 @@ impl Store {
     pub fn clear_all(&mut self) -> Result<()> {
         let tx = self.conn.transaction()?;
         tx.execute_batch(
-            "DELETE FROM auto_reminders_fired; DELETE FROM reminders; DELETE FROM item_labels;
+            "DELETE FROM auto_reminders_fired; DELETE FROM reminders; DELETE FROM attachments; DELETE FROM item_labels;
              DELETE FROM items; DELETE FROM sections; DELETE FROM labels; DELETE FROM projects;
              INSERT INTO projects (name,color,emoji,is_inbox,child_order) VALUES ('Inbox','blue','',1,0);",
         )?;
@@ -1457,6 +1533,10 @@ mod tests {
             })
             .unwrap();
         s.add_reminder(id, now()).unwrap();
+        let mut item = s.item(id).unwrap().clone();
+        item.deadline = Some(today());
+        s.update_item(&item).unwrap();
+        s.add_attachment(id, "/tmp/plan.pdf").unwrap();
         let json = s.to_backup_json();
         let count = s.items.len();
         s.add_item(NewItem::new(inbox, "added after backup"))
@@ -1465,6 +1545,8 @@ mod tests {
         assert_eq!(s.items.len(), count);
         assert_eq!(s.item(id).unwrap().labels, vec![l]);
         assert_eq!(s.reminders_of(id).len(), 1);
+        assert_eq!(s.item(id).unwrap().deadline, Some(today()));
+        assert_eq!(s.attachments_of(id)[0].path, "/tmp/plan.pdf");
     }
 
     #[test]

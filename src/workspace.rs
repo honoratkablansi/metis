@@ -246,6 +246,8 @@ pub struct Workspace {
     /// Task ids in on-screen order, rebuilt every frame (for shift-click ranges).
     pub visible_order: Vec<Id>,
     pub productivity_range: u64,
+    /// Description box in the details panel shown tall.
+    pub description_expanded: bool,
     toast_counter: u64,
 
     pub title_input: Entity<InputState>,
@@ -379,6 +381,7 @@ impl Workspace {
             selection_anchor: None,
             visible_order: vec![],
             productivity_range: 7,
+            description_expanded: false,
             toast_counter: 0,
             title_input,
             description_input,
@@ -1004,10 +1007,7 @@ impl Workspace {
             self.collapse_all(window, cx);
         } else if self.detail_item.is_some() && !cx.global::<Settings>().always_show_details_sidebar
         {
-            self.commit_edit(window, cx);
-            self.detail_item = None;
-            self.editing = None;
-            cx.notify();
+            self.close_details(window, cx);
         }
     }
 
@@ -1598,8 +1598,39 @@ impl Render for Workspace {
                 )
             })
             .child(self.render_content(window, cx))
-            .when(self.detail_panel_visible(cx), |d| {
-                d.child(self.render_detail_panel(window, cx))
+            // "Always Show Details Sidebar": a fixed right column.
+            .when(
+                self.detail_panel_visible(cx) && settings.always_show_details_sidebar,
+                |d| d.child(self.render_detail_panel(window, cx)),
+            );
+        // Otherwise the panel slides over the dimmed content (Planify).
+        let details_overlay =
+            (self.detail_panel_visible(cx) && !settings.always_show_details_sidebar).then(|| {
+                let panel = self.render_detail_panel(window, cx);
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .bottom(px(if settings.show_status_bar { 26. } else { 0. }))
+                    .child(
+                        div()
+                            .id("details-backdrop")
+                            .absolute()
+                            .inset_0()
+                            .bg(t.overlay.opacity(0.5))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    if this.menu.take().is_some() {
+                                        cx.notify();
+                                    } else {
+                                        this.close_details(window, cx);
+                                    }
+                                }),
+                            ),
+                    )
+                    .child(div().absolute().top_0().right_0().bottom_0().child(panel))
             });
 
         let menu = self.render_menu(cx);
@@ -1746,6 +1777,7 @@ impl Render for Workspace {
             .when(settings.show_status_bar, |d| {
                 d.child(self.render_status_bar(window, cx))
             })
+            .children(details_overlay)
             .children(selection_bar)
             .children(toast)
             .children(modal)

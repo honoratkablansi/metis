@@ -1,7 +1,8 @@
 //! Board (kanban) view, laid out like Planify's `Views/Project/Board.vala`:
 //! one column per section (plus "No Section" when it has tasks), a header with
-//! an accent bar, count and menu, and uniform cards — title (up to two lines),
-//! a one-line description cut off with "…", then pills for the date and labels.
+//! an accent bar, count and menu, and cards that fit their content: the full
+//! title, a one-line description cut off where it doesn't fit, then pills for
+//! the date and labels right below.
 //! Cards can be dragged within and across columns.
 
 use chrono::Days;
@@ -15,8 +16,6 @@ use crate::ui::{self, MenuItem, icon, theme};
 use crate::workspace::{DragPreview, DraggedTasks, Modal, Workspace, click_point};
 
 const COLUMN_WIDTH: f32 = 340.;
-/// Every card has the same height; text that doesn't fit is cut off.
-const CARD_HEIGHT: f32 = 106.;
 
 /// A small rounded pill (date, label, "+N").
 fn pill(text: impl Into<SharedString>, fg: Hsla, bg: Hsla) -> gpui::Div {
@@ -346,9 +345,7 @@ impl Workspace {
             .flex()
             .items_start()
             .gap(px(10.))
-            .h(px(CARD_HEIGHT))
             .flex_shrink_0()
-            .overflow_hidden()
             .px(px(12.))
             .py(px(10.))
             .rounded(px(8.))
@@ -371,10 +368,9 @@ impl Workspace {
                 div()
                     .flex()
                     .flex_col()
-                    .justify_between()
+                    .gap(px(6.))
                     .flex_1()
                     .min_w_0()
-                    .h_full()
                     .child(
                         div()
                             .flex()
@@ -388,8 +384,6 @@ impl Workspace {
                                     .w_full()
                                     .text_sm()
                                     .line_height(px(19.))
-                                    .line_clamp(2)
-                                    .text_ellipsis()
                                     .when(item.checked, |d| {
                                         d.text_color(t.text_muted).line_through()
                                     })
