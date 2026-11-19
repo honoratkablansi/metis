@@ -10,11 +10,11 @@ use chrono::{Datelike, Days, NaiveDate, Weekday};
 use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div, prelude::*, px};
 use gpui_component::input::Input;
 
-use crate::content::{format_time, friendly_date, priority_menu, time_menu};
+use crate::content::{format_time, friendly_date, time_menu};
 use crate::settings::{ClockFormat, Settings};
 use crate::store::{Id, Item, today};
 use crate::ui::{self, MenuItem, icon, theme};
-use crate::workspace::{Modal, Workspace, click_point};
+use crate::workspace::{Modal, Workspace};
 
 pub const PANEL_WIDTH: f32 = 360.;
 
@@ -168,8 +168,10 @@ impl Workspace {
             .border_1()
             .border_color(t.border_variant)
             .shadow_sm()
+            .relative()
             .cursor_pointer()
             .hover(|s| s.border_color(t.border))
+            .child(self.track_anchor(key))
             .child(icon(icon_name, px(18.), t.text))
             .child(
                 div()
@@ -259,9 +261,10 @@ impl Workspace {
                     })),
             )
             .child(
-                ui::icon_button("panel-more", "ellipsis-vertical", cx).on_click(cx.listener(
-                    move |this, _, window, cx| {
-                        let pos = click_point(window);
+                ui::icon_button("panel-more", "ellipsis-vertical", cx)
+                    .relative()
+                    .child(self.track_anchor("panel-more"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         let checked = this.store.item(id).is_some_and(|i| i.checked);
                         let mut items = vec![
                             MenuItem::entry(
@@ -285,9 +288,8 @@ impl Workspace {
                             .icon("trash-2", None)
                             .danger(),
                         );
-                        this.open_menu(pos, items, cx);
-                    },
-                )),
+                        this.open_menu_below("panel-more", true, items, window, cx);
+                    })),
             )
             // Column mode: the window controls live at the far right here.
             .when(settings.always_show_details_sidebar, |d| {
@@ -358,7 +360,6 @@ impl Workspace {
                 cx,
             )
             .on_click(cx.listener(move |this, _, window, cx| {
-                let pos = click_point(window);
                 let mut items = vec![
                     MenuItem::Header("Section".into()),
                     MenuItem::entry("No Section", move |this, _, cx| {
@@ -376,7 +377,7 @@ impl Workspace {
                         .icon("list", None),
                     );
                 }
-                this.open_menu(pos, items, cx);
+                this.open_menu_below("tile-section", true, items, window, cx);
             }));
         let date = self
             .tile(
@@ -387,8 +388,7 @@ impl Workspace {
                 cx,
             )
             .on_click(cx.listener(move |this, _, window, cx| {
-                let pos = click_point(window);
-                this.open_menu(pos, date_menu(id, clock), cx)
+                this.open_menu_below("tile-date", false, date_menu(id, clock), window, cx)
             }));
         let priority = self
             .tile(
@@ -399,9 +399,16 @@ impl Workspace {
                 cx,
             )
             .on_click(cx.listener(move |this, _, window, cx| {
-                let pos = click_point(window);
-                let items = priority_menu(id, theme(cx));
-                this.open_menu(pos, items, cx)
+                let t = theme(cx).clone();
+                let items = (1..=4u8)
+                    .map(|p| {
+                        MenuItem::entry(priority_text(p), move |this: &mut Workspace, _, cx| {
+                            this.edit_item(id, cx, |i| i.priority = p)
+                        })
+                        .icon("flag", Some(t.priority_color(p)))
+                    })
+                    .collect();
+                this.open_menu_below("tile-priority", true, items, window, cx)
             }));
         let labels_tile = self
             .tile(
@@ -416,9 +423,8 @@ impl Workspace {
                 cx,
             )
             .on_click(cx.listener(move |this, _, window, cx| {
-                let pos = click_point(window);
                 let items = this.label_menu(id);
-                this.open_menu(pos, items, cx)
+                this.open_menu_below("tile-labels", false, items, window, cx)
             }));
         let reminders_tile = self
             .tile(
@@ -433,9 +439,8 @@ impl Workspace {
                 cx,
             )
             .on_click(cx.listener(move |this, _, window, cx| {
-                let pos = click_point(window);
                 let items = this.reminder_menu(id, clock);
-                this.open_menu(pos, items, cx)
+                this.open_menu_below("tile-reminders", true, items, window, cx)
             }));
         let deadline = self
             .tile(
@@ -448,8 +453,7 @@ impl Workspace {
                 cx,
             )
             .on_click(cx.listener(move |this, _, window, cx| {
-                let pos = click_point(window);
-                this.open_menu(pos, deadline_menu(id), cx)
+                this.open_menu_below("tile-deadline", false, deadline_menu(id), window, cx)
             }));
         let grid_row = |a: AnyElement, b: AnyElement| {
             div()
@@ -487,32 +491,62 @@ impl Workspace {
 
         // ----- sub-tasks
         let subtasks: Vec<Item> = self.store.children(id).into_iter().cloned().collect();
+        // Each sub-task is its own card: checkbox, title, one-line
+        // description (full text in a tooltip), like Planify.
         let subtask_rows: Vec<AnyElement> = subtasks
             .iter()
             .map(|sub| {
                 let sid = sub.id;
                 let chip = self.due_chip(sub, cx);
+                let description = sub.description.trim().to_string();
+                let tip = description.clone();
                 div()
                     .id(SharedString::from(format!("panel-sub-{sid}")))
                     .flex()
-                    .items_center()
+                    .items_start()
                     .gap(px(10.))
-                    .h(px(32.))
-                    .px(px(4.))
-                    .rounded(px(6.))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(10.))
+                    .bg(t.elevated)
+                    .border_1()
+                    .border_color(t.border_variant)
+                    .shadow_sm()
                     .cursor_pointer()
-                    .hover(|s| s.bg(t.element_hover))
-                    .child(self.checkbox(sub, cx))
+                    .hover(|s| s.border_color(t.border))
+                    .child(div().pt(px(1.)).child(self.checkbox(sub, cx)))
                     .child(
                         div()
+                            .flex()
+                            .flex_col()
                             .flex_1()
                             .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .when(sub.checked, |d| d.text_color(t.text_muted).line_through())
-                            .child(sub.content.clone()),
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .text_sm()
+                                    .when(sub.checked, |d| {
+                                        d.text_color(t.text_muted).line_through()
+                                    })
+                                    .child(sub.content.clone()),
+                            )
+                            .when(!description.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .w_full()
+                                        .text_xs()
+                                        .line_height(px(16.))
+                                        .text_color(t.text_muted)
+                                        .line_clamp(1)
+                                        .child(description.replace('\n', " ")),
+                                )
+                            }),
                     )
                     .children(chip)
+                    .when(!tip.is_empty(), |d| {
+                        d.tooltip(move |w, cx| crate::sidebar::tooltip(&tip, w, cx))
+                    })
                     .on_click(
                         cx.listener(move |this, _, window, cx| this.open_details(sid, window, cx)),
                     )
@@ -676,16 +710,18 @@ impl Workspace {
                             cx,
                         ),
                     )
-                    .child(
+                    .child(if subtask_rows.is_empty() {
                         self.panel_box(cx)
+                            .child(empty_note("No subtasks added yet. Get started!"))
+                            .into_any_element()
+                    } else {
+                        div()
                             .flex()
                             .flex_col()
-                            .gap(px(2.))
-                            .when(subtask_rows.is_empty(), |d| {
-                                d.child(empty_note("No subtasks added yet. Get started!"))
-                            })
-                            .children(subtask_rows),
-                    )
+                            .gap(px(8.))
+                            .children(subtask_rows)
+                            .into_any_element()
+                    })
                     .child(
                         self.panel_heading(
                             "Attachments",

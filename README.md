@@ -118,7 +118,9 @@ Board view (B):                      Click a card → details sheet:
 - **Multi-select** (`Ctrl`/`Shift`-click) with bulk complete, date, priority,
   labels, move and delete.
 - **Reminders:** explicit or automatic, as desktop notifications.
-- **Quick Add** (`A` or the `+` button) understands natural language:
+- **Quick Add** (`A` or the `+` button) is Planify's add dialog: name,
+  description, a toolbar for date, labels, priority, reminder, deadline and pin,
+  and a Project → Section picker. It also understands natural language:
   `Pay rent friday 9am p2 #Home @bills`.
 - **Summary & Productivity:** daily and weekly goals, a streak, a completion
   chart and a per-project breakdown.
