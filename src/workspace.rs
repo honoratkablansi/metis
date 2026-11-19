@@ -1742,7 +1742,11 @@ impl Render for Workspace {
                 let panel = self.render_detail_panel(window, cx);
                 div()
                     .absolute()
-                    .top(crate::title_bar::TITLE_BAR_HEIGHT)
+                    .top(if crate::title_bar::visible(&settings) {
+                        crate::title_bar::TITLE_BAR_HEIGHT
+                    } else {
+                        px(0.)
+                    })
                     .left_0()
                     .right_0()
                     .bottom(px(if settings.show_status_bar { 26. } else { 0. }))
@@ -1905,11 +1909,9 @@ impl Render for Workspace {
                     },
                 )
             })
-            // The title bar stays outside the focus-tracking element: a
-            // focusable ancestor marks every mouse-down as handled, and on
-            // Windows that stops the OS from acting on caption-button and
-            // drag clicks.
-            .child(self.render_title_bar(window, cx))
+            .when(crate::title_bar::visible(&settings), |d| {
+                d.child(self.render_title_bar(window, cx))
+            })
             .child(
                 div()
                     .id("workspace-body")
@@ -1944,31 +1946,23 @@ impl Workspace {
         }
     }
 
-    /// Empty header area: drag to move, double-click to maximise (Linux).
-    /// Windows uses [`Self::caption_region`] in the title bar instead.
+    /// Empty header area: drag to move, double-click to maximise or restore.
     pub fn drag_region(id: &'static str) -> gpui::Stateful<gpui::Div> {
-        let d = div().id(id).flex_1().h_full();
-        if cfg!(windows) {
-            return d;
-        }
-        d.on_mouse_down(MouseButton::Left, |ev, window, cx| {
-            if ev.click_count == 2 {
-                window.zoom_window();
-            } else {
-                window.start_window_move();
-            }
-            cx.stop_propagation();
-        })
-        .on_mouse_down(MouseButton::Right, |ev, window, _| {
-            window.show_window_menu(ev.position);
-        })
-    }
-
-    /// The title bar's empty area. On Windows it is hit-tested as the window
-    /// caption, so moving, snapping, double-click to maximise and the system
-    /// menu are native; it must not consume the mouse-down for that to work.
-    pub fn caption_region(id: &'static str) -> gpui::Stateful<gpui::Div> {
-        Self::drag_region(id).window_control_area(gpui::WindowControlArea::Drag)
+        div()
+            .id(id)
+            .flex_1()
+            .h_full()
+            .on_mouse_down(MouseButton::Left, |ev, window, cx| {
+                if ev.click_count == 2 {
+                    crate::platform::toggle_maximize(window);
+                } else {
+                    crate::platform::start_window_move(window);
+                }
+                cx.stop_propagation();
+            })
+            .on_mouse_down(MouseButton::Right, |ev, window, _| {
+                window.show_window_menu(ev.position);
+            })
     }
 }
 

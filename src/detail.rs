@@ -291,6 +291,12 @@ impl Workspace {
                         this.open_menu_below("panel-more", true, items, window, cx);
                     })),
             )
+            // Pinned column with the title bar hidden: the window buttons sit
+            // at the far right, here.
+            .when(
+                settings.always_show_details_sidebar && !crate::title_bar::visible(&settings),
+                |d| d.children(self.window_controls(window, cx)),
+            )
             .when(!settings.always_show_details_sidebar, |d| {
                 d.child(
                     ui::icon_button("panel-close", "log-out", cx)

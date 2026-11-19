@@ -604,7 +604,20 @@ impl Workspace {
                         |s, v| s.show_status_bar = v,
                         cx,
                     ),
-                ],
+                ]
+                .into_iter()
+                // macOS keeps the title bar: it holds the traffic lights.
+                .chain((!crate::platform::NATIVE_CHROME).then(|| {
+                    switch_row(
+                        "title-bar",
+                        "Show Title Bar",
+                        Some("Bar at the top with the menu and window buttons. When hidden, they move into the header"),
+                        |s| s.show_title_bar,
+                        |s, v| s.show_title_bar = v,
+                        cx,
+                    )
+                }))
+                .collect(),
                 cx,
             )
             .into_any_element(),

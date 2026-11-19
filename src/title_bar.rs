@@ -6,21 +6,28 @@
 //! - **Linux:** small ghost buttons for minimise / maximise / close (Zed's
 //!   Linux controls). Only shown when the compositor asks for client-side
 //!   decorations.
-//! - **Windows:** full-height caption buttons, close turns red on hover. The
-//!   areas are hit-tested by Windows (`WindowControlArea`), so snapping and
-//!   the system menu behave natively.
+//! - **Windows:** full-height caption buttons, close turns red on hover.
+//!   Moving and maximise/restore go through Win32 (see `platform.rs`).
+//!
+//! It can be hidden in Preferences → Sidebar (not on macOS). The ☰ menu and
+//! the window buttons then move into the content header.
 
 use gpui::{
-    AnyElement, Context, Decorations, FontWeight, Hsla, Pixels, Window, WindowControlArea, div,
-    prelude::*, px, rgb,
+    AnyElement, Context, Decorations, FontWeight, Hsla, Pixels, Window, div, prelude::*, px, rgb,
 };
 
 use crate::platform::{NATIVE_CHROME, TRAFFIC_LIGHT_INSET};
+use crate::settings::Settings;
 use crate::sidebar::tooltip;
 use crate::ui::{self, MenuItem, icon, theme};
 use crate::workspace::{Modal, PrefPage, Workspace};
 
 pub const TITLE_BAR_HEIGHT: Pixels = px(34.);
+
+/// macOS always keeps it: the traffic lights live there.
+pub fn visible(settings: &Settings) -> bool {
+    NATIVE_CHROME || settings.show_title_bar
+}
 
 impl Workspace {
     pub fn render_title_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -39,21 +46,7 @@ impl Workspace {
             .flex_shrink_0()
             .when(NATIVE_CHROME, |d| d.pl(TRAFFIC_LIGHT_INSET))
             .when(!NATIVE_CHROME, |d| {
-                d.pl(px(6.)).child(
-                    ui::icon_button("app-menu", "menu", cx)
-                        .relative()
-                        .child(self.track_anchor("app-menu"))
-                        .tooltip(|w, cx| tooltip("Application Menu", w, cx))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_menu_below(
-                                "app-menu",
-                                false,
-                                Self::app_menu_items(),
-                                window,
-                                cx,
-                            );
-                        })),
-                )
+                d.pl(px(6.)).child(self.app_menu_button(cx))
             })
             .child(
                 div()
@@ -109,8 +102,21 @@ impl Workspace {
             .border_b_1()
             .border_color(t.border)
             .child(left)
-            .child(Workspace::caption_region("title-drag"))
+            .child(Workspace::drag_region("title-drag"))
             .child(right)
+            .into_any_element()
+    }
+
+    /// The ☰ button (Linux / Windows), in the title bar or, when that is
+    /// hidden, in the content header.
+    pub fn app_menu_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        ui::icon_button("app-menu", "menu", cx)
+            .relative()
+            .child(self.track_anchor("app-menu"))
+            .tooltip(|w, cx| tooltip("Application Menu", w, cx))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_menu_below("app-menu", false, Self::app_menu_items(), window, cx);
+            }))
             .into_any_element()
     }
 
@@ -142,7 +148,7 @@ impl Workspace {
     }
 
     /// Minimise / maximise / close, when Metis draws the window chrome.
-    fn window_controls(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub fn window_controls(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         if NATIVE_CHROME {
             return None;
         }
@@ -152,10 +158,9 @@ impl Workspace {
         if cfg!(windows) {
             // Windows hides its caption for us, so the buttons are always ours.
             let t = theme(cx).clone();
-            let button = move |id: &'static str, name: &'static str, area, close: bool| {
+            let button = move |id: &'static str, name: &'static str, close: bool| {
                 div()
                     .id(id)
-                    .window_control_area(area)
                     .flex()
                     .items_center()
                     .justify_center()
@@ -174,9 +179,18 @@ impl Workspace {
                 div()
                     .flex()
                     .h_full()
-                    .child(button("win-min", "minus", WindowControlArea::Min, false))
-                    .child(button("win-max", max_icon, WindowControlArea::Max, false))
-                    .child(button("win-close", "x", WindowControlArea::Close, true))
+                    .child(
+                        button("win-min", "minus", false)
+                            .on_click(|_, window, _| window.minimize_window()),
+                    )
+                    .child(
+                        button("win-max", max_icon, false)
+                            .on_click(|_, window, _| crate::platform::toggle_maximize(window)),
+                    )
+                    .child(
+                        button("win-close", "x", true)
+                            .on_click(|_, window, _| window.remove_window()),
+                    )
                     .into_any_element(),
             );
         }
@@ -205,7 +219,10 @@ impl Workspace {
                 .gap(px(4.))
                 .pl(px(6.))
                 .child(button("win-min", "minus").on_click(|_, window, _| window.minimize_window()))
-                .child(button("win-max", max_icon).on_click(|_, window, _| window.zoom_window()))
+                .child(
+                    button("win-max", max_icon)
+                        .on_click(|_, window, _| crate::platform::toggle_maximize(window)),
+                )
                 .child(button("win-close", "x").on_click(|_, window, _| window.remove_window()))
                 .into_any_element(),
         )

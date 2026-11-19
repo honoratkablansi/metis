@@ -182,6 +182,9 @@ pub struct Settings {
 
     // Status bar (Zed-style info bar, Metis-specific)
     pub show_status_bar: bool,
+    // Title bar across the top (Zed-style, Metis-specific). Always shown on
+    // macOS, where it holds the traffic lights.
+    pub show_title_bar: bool,
 }
 
 impl Default for Settings {
@@ -232,6 +235,7 @@ impl Default for Settings {
             daily_task_goal: 5,
             weekly_task_goal: 25,
             show_status_bar: true,
+            show_title_bar: true,
         }
     }
 }

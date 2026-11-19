@@ -92,6 +92,12 @@ impl Workspace {
         let (title, icon_name, color, emoji) = self.view_title_and_icon();
         let board = self.is_board();
         let can_board = self.board_project().is_some();
+        // Title bar hidden: the ☰ menu and window buttons live here instead
+        // (the window buttons go to the details column when that is pinned).
+        let settings = cx.global::<Settings>().clone();
+        let chrome_here = !crate::title_bar::visible(&settings);
+        let controls_here =
+            chrome_here && !(self.detail_panel_visible(cx) && settings.always_show_details_sidebar);
 
         let header = div()
             .flex()
@@ -100,6 +106,7 @@ impl Workspace {
             .px(px(8.))
             .gap(px(2.))
             .flex_shrink_0()
+            .when(chrome_here, |d| d.child(self.app_menu_button(cx)))
             .child(
                 ui::icon_button("toggle-sidebar", "panel-left", cx)
                     .tooltip(|w, cx| crate::sidebar::tooltip("Toggle Sidebar  M", w, cx))
@@ -207,7 +214,10 @@ impl Workspace {
                         this.open_menu(pos, items, cx);
                     },
                 )),
-            );
+            )
+            .when(controls_here, |d| {
+                d.children(self.window_controls(window, cx))
+            });
 
         let description = match &self.view {
             View::Project(id) => self
