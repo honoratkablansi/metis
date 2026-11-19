@@ -7,18 +7,22 @@
 //! metis backup                                 write a backup now
 //! metis verify-proof [--offline] [--indexer <url>] <file>   check a .metis-proof.json file
 //! metis notarize --dry-run --task <id>|--project <id>
+//! metis notarize --task <id>|--project <id> --dev-sidecar <main.js> --dev-config <file> [--out <file>]
 //! ```
 
 use std::io::{BufRead as _, IsTerminal as _, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-use anyhow::Context as _;
+use anyhow::{Context as _, anyhow, bail};
+use serde_json::{Value, json};
 
 use crate::import::{FileKind, OnExisting, detect_file, read_planify_file};
 use crate::indexer;
 use crate::notary::{self, ProofFile, Target};
 use crate::settings::Settings;
-use crate::store::Store;
+use crate::sidecar::Sidecar;
+use crate::store::{NotarizationStatus, NotarizationTx, Store};
 
 const HELP: &str = "\
 Metis — your light private project management system
@@ -43,6 +47,14 @@ Usage:
                                               show the snapshot and a commitment for it
                                               (nothing is stored or sent)
   metis --help | --version
+
+Development (local Midnight devnet only, see docs/NOTARIZE.md):
+  metis notarize --task <id> | --project <id> --dev-sidecar <main.js> --dev-config <file> [--out <file>]
+                                              notarize through the sidecar and export the proof
+        --dev-sidecar     the built sidecar (midnight/sidecar/dist/main.js), run with `node`
+        --dev-config      JSON file with the sidecar's init parameters, seed included;
+                          networkId must be \"undeployed\"
+        --out <file>      where to write the proof (default notarization-<id>.metis-proof.json)
 ";
 
 /// Handle CLI arguments. `None` means "no command: start the GUI".
@@ -472,7 +484,8 @@ fn verify_proof_to(
 }
 
 fn notarize(args: &[String]) -> i32 {
-    const USAGE: &str = "usage: metis notarize --dry-run --task <id> | --project <id>";
+    const USAGE: &str = "usage: metis notarize --dry-run --task <id> | --project <id>\n       \
+                         metis notarize --task <id> | --project <id> --dev-sidecar <main.js> --dev-config <file> [--out <file>]";
     let target = match args
         .iter()
         .position(|a| a == "--task" || a == "--project")
@@ -485,8 +498,37 @@ fn notarize(args: &[String]) -> i32 {
             return 2;
         }
     };
+    let value = |flag: &str| {
+        args.iter()
+            .position(|a| a == flag)
+            .map(|at| args.get(at + 1).map(String::as_str))
+    };
+    if let Some(sidecar) = value("--dev-sidecar") {
+        let (Some(sidecar), Some(Some(config))) = (sidecar, value("--dev-config")) else {
+            eprintln!("{USAGE}");
+            return 2;
+        };
+        let out = match value("--out") {
+            Some(Some(out)) => Some(out),
+            Some(None) => {
+                eprintln!("{USAGE}");
+                return 2;
+            }
+            None => None,
+        };
+        return match dev_notarize(target, Path::new(sidecar), Path::new(config), out) {
+            Ok(code) => code,
+            Err(err) => {
+                eprintln!("metis: {err:#}");
+                1
+            }
+        };
+    }
     if !args.iter().any(|a| a == "--dry-run" || a == "-n") {
-        eprintln!("notarizing needs Midnight, which isn't available yet; only --dry-run works");
+        eprintln!(
+            "notarizing from the app comes in phase N3; for now there is --dry-run, \
+             and --dev-sidecar on a local devnet"
+        );
         eprintln!("{USAGE}");
         return 2;
     }
@@ -515,6 +557,109 @@ fn notarize(args: &[String]) -> i32 {
             1
         }
     }
+}
+
+/// `metis notarize --dev-sidecar`: the whole notarization on a local devnet,
+/// through the sidecar run as a child process the way the app will (N3).
+/// Stores the notarization, records its transaction, and exports the proof.
+fn dev_notarize(
+    target: Target,
+    main_js: &Path,
+    config_path: &Path,
+    out: Option<&str>,
+) -> anyhow::Result<i32> {
+    // The file holds the seed: read it, never print it.
+    let config: Value = serde_json::from_slice(
+        &std::fs::read(config_path)
+            .with_context(|| format!("reading {}", config_path.display()))?,
+    )
+    .with_context(|| format!("{} is not JSON", config_path.display()))?;
+    let field = |key: &str| config.get(key).and_then(Value::as_str);
+    let network = field("networkId").context("the dev config has no networkId")?;
+    if network != "undeployed" {
+        bail!(
+            "--dev-sidecar is for the local devnet only (networkId \"undeployed\"), not {network:?}"
+        );
+    }
+    let contract = field("contractAddress")
+        .context("the dev config has no contractAddress")?
+        .trim_start_matches("0x")
+        .to_ascii_lowercase();
+    let network = network.to_string();
+
+    let mut store =
+        Store::open_default().with_context(|| format!("opening {}", Store::db_path().display()))?;
+    let pending = notary::prepare_on(&mut store, target, &network, &contract)?;
+    let commitment = notary::to_hex(&pending.commitment);
+    println!(
+        "notarization {}: commitment {commitment} on {network}, contract {contract}",
+        pending.id
+    );
+
+    let started = Instant::now();
+    let mut sidecar = Sidecar::spawn("node", main_js)?;
+    let init = sidecar
+        .call("init", config)?
+        .map_err(|e| anyhow!("the sidecar refused init: {e}"))?;
+    println!(
+        "sidecar started; wallet {}",
+        init.get("address").and_then(Value::as_str).unwrap_or("?")
+    );
+    let answer = sidecar.call("notarize", json!({ "commitment": commitment }))?;
+    let elapsed = started.elapsed().as_secs_f64();
+    let code = match answer {
+        Ok(r) if r.get("alreadyNotarized") == Some(&Value::Bool(true)) => {
+            let why = "already notarized; the sidecar knows no transaction for it";
+            store.update_notarization(
+                pending.id,
+                NotarizationStatus::Failed,
+                &NotarizationTx::default(),
+                Some(why),
+            )?;
+            eprintln!("\u{2718} {why}");
+            1
+        }
+        Ok(r) => {
+            let tx = NotarizationTx {
+                tx_hash: r.get("txHash").and_then(Value::as_str).map(str::to_string),
+                block_height: r.get("blockHeight").and_then(Value::as_i64),
+                block_time_ms: r.get("blockTimeMs").and_then(Value::as_i64),
+            };
+            let (Some(hash), Some(height)) = (tx.tx_hash.clone(), tx.block_height) else {
+                bail!("the sidecar's answer has no txHash or blockHeight: {r}");
+            };
+            store.update_notarization(pending.id, NotarizationStatus::Confirmed, &tx, None)?;
+            println!(
+                "\u{2714} notarized in block {height}, transaction {hash} ({elapsed:.1} s from start)"
+            );
+            0
+        }
+        Err(e) => {
+            store.update_notarization(
+                pending.id,
+                NotarizationStatus::Failed,
+                &NotarizationTx::default(),
+                Some(&e.to_string()),
+            )?;
+            eprintln!("\u{2718} notarize failed: {e}");
+            1
+        }
+    };
+    if let Err(e) = sidecar.shutdown(Duration::from_secs(30)) {
+        eprintln!("metis: stopping the sidecar: {e:#}");
+    }
+
+    let n = store
+        .notarization(pending.id)
+        .context("the notarization disappeared")?;
+    let path = out.map_or_else(
+        || PathBuf::from(format!("notarization-{}.metis-proof.json", pending.id)),
+        PathBuf::from,
+    );
+    let proof = serde_json::to_vec_pretty(&notary::export_proof(n))?;
+    std::fs::write(&path, proof).with_context(|| format!("writing {}", path.display()))?;
+    println!("proof written to {}", path.display());
+    Ok(code)
 }
 
 #[cfg(test)]

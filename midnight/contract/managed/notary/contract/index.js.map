@@ -1,0 +1,8 @@
+{
+  "version": 3,
+  "file": "index.js",
+  "sourceRoot": "../../../",
+  "sources": ["notary.compact"],
+  "names": [],
+  "mappings": ";;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;EAKA;;;;;;;;;;MAaA,AAAA,QAKC;;;;;cALuB,GAAY;;;;;;;;;;;;;;;;;;yCAAZ,GAAY;;;;;;;2EAAZ,GAAY;;;;OAKnC;;;;GACA;EAnBD;;;;;;;;;;;;;;;;;;;;;;;;;;;IAMA;;;;;;;;;;yEAA0C;IAI1C;;;;;;;;;yEAA6B;;;;;;;GAS5B;EAND,AAAA,iBAKC,4BALuB,GAAY;UAC5B,IAAgB,GAAF,GAAC;qDACb;;;;;;;;;;;4KAAmB,IAAE;;;;0HAAV;;IACnB;;;;;;;;;;2HAAmB,IAAE;;;;;wEAAV;UACX,KAAK;IAAL;;;;;;;;;;6FAAA,KAAK;;;;wEAAA;;GACN;;;;;;;;;;;;;;;;IAZD;;;;;uCAAA;;;;;;;;;;;;;;;;4GAA0C;;;;;;uCAA1C;;;;;;;;;;;;4GAA0C;;;;;;;;;;;;;;uCAA1C;;;;;;;;;;;;;;;4GAA0C;;;;;;;;;KAAA;IAI1C;qCAAA;;;;;;;;;;;0GAA6B;KAAA;;;;;;;;;;;;;;;;;;"
+}

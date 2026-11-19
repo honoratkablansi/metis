@@ -65,6 +65,15 @@ asked. `metis --help` lists every command.
 
 Data lives in `$XDG_DATA_HOME/metis/` (override with `METIS_DATA_DIR`).
 
+## Developing Notarize
+
+Notarize (opt-in, not in the app yet) is designed in
+[docs/NOTARIZE.md](docs/NOTARIZE.md). Its Midnight side lives in `midnight/`:
+the notary contract (`midnight/contract`), a Node sidecar that Metis talks
+to over stdin/stdout (`midnight/sidecar`), and a local devnet with test
+wallets and an end-to-end test (`midnight/devnet`). NOTARIZE.md §9 ("What N2
+does") explains how to run them.
+
 ## Third-party assets and code
 
 - Icons: [Lucide](https://lucide.dev) (ISC), see `assets/icons/LICENSE`

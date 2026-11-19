@@ -248,10 +248,6 @@ fn write_json_string(s: &str, out: &mut Vec<u8>) {
 // ----- records -------------------------------------------------------------
 
 /// A stored notarization that hasn't been sent yet.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "submitted from the UI in phase N3")
-)]
 #[derive(Clone, Debug)]
 pub struct PendingNotarization {
     pub id: Id,
@@ -259,12 +255,23 @@ pub struct PendingNotarization {
 }
 
 /// Take a snapshot, pick a salt, compute the commitment and store it all as
-/// a `pending` notarization. Nothing is sent anywhere.
+/// a `pending` notarization for the default network, with no contract yet.
+/// Nothing is sent anywhere.
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "called from the Notarize dialog in phase N3")
 )]
 pub fn prepare(store: &mut Store, target: Target) -> Result<PendingNotarization> {
+    prepare_on(store, target, DEFAULT_NETWORK, "")
+}
+
+/// [`prepare`] for a given network and notary contract address (hex).
+pub fn prepare_on(
+    store: &mut Store,
+    target: Target,
+    network: &str,
+    contract_address: &str,
+) -> Result<PendingNotarization> {
     let snapshot = snapshot(store, target)?;
     let salt = new_salt()?;
     let commitment = commitment(&salt, &digest(&snapshot));
@@ -278,8 +285,8 @@ pub fn prepare(store: &mut Store, target: Target) -> Result<PendingNotarization>
         snapshot: &snapshot,
         salt: &salt,
         commitment: &commitment,
-        network: DEFAULT_NETWORK,
-        contract_address: "",
+        network,
+        contract_address,
     })?;
     Ok(PendingNotarization { id, commitment })
 }
@@ -327,10 +334,6 @@ impl ProofFile {
 }
 
 /// The proof file for a stored notarization.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called from Export proof… in phase N3")
-)]
 pub fn export_proof(n: &Notarization) -> ProofFile {
     let on_chain = n.tx_hash.is_some();
     let tx = |v: Option<String>| v.filter(|_| on_chain);

@@ -20,6 +20,7 @@ mod productivity;
 mod quick_parse;
 mod settings;
 mod sidebar;
+mod sidecar;
 mod status_bar;
 mod store;
 mod theme;
