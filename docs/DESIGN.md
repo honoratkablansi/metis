@@ -382,5 +382,7 @@ Root (gpui-component) ── Workspace (single GPUI Entity, Render)
 - Re-import matching by title can mistake two different tasks with the same title in the same project for one another. The confirmation shows the counts, so the user can Cancel or Skip.
 - Not tried in the headless setup: dropping files from a real file manager (onto the window or onto Attachments), and the portal file picker ("Choose File…", "Restore from File…", the Attachments +). All are expected to work on a normal GNOME/KDE desktop.
 - GPUI 0.2.2 doesn't reliably draw "…" on single-line truncated text inside columns, so board descriptions are cut at the card edge instead of ending in "…".
+- Tooltips (e.g. a sub-task's full description) open near the mouse pointer, as GPUI places them, rather than anchored under the card as in Planify. Near the panel's left edge they can be partly cut off.
+- The add dialog's Date menu offers presets and fixed times. Planify's popover also has a typed-date field, a calendar and repeat rules (the inline card and details panel use the gpui-component calendar).
 - Attachments store a path only. Moving or deleting the file breaks the link, and the panel marks it as missing.
 - Next: recurrence, Markdown descriptions, command palette, keyboard navigation in lists, packaging, and possibly the move to gpui-component 0.10 / `gpui-pre`.
