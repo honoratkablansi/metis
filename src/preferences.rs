@@ -1968,7 +1968,7 @@ impl Workspace {
                             div()
                                 .text_xs()
                                 .text_color(t.text_muted)
-                                .child("Planify's Inbox tasks go to your Inbox; other projects are added next to yours. Labels with the same name are merged. Your existing data is not changed, and the Planify file is only read."),
+                                .child("Planify's Inbox tasks go to your Inbox; other projects are added next to yours. Labels with the same name are merged. Your existing data is backed up first and not changed, and the Planify file is only read."),
                         )
                     }),
             )

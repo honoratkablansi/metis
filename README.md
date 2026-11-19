@@ -43,6 +43,27 @@ metis restore metis-backup-….json                       # replace data (backs 
 metis backup
 ```
 
+## Importing from Planify
+
+Metis reads Planify's backup files (`Planify backup <date>.json`) and its
+database. Use whichever is easiest:
+
+1. **Preferences → Backups → Import from Planify.** Planify's own backups are
+   listed automatically, newest first. Click **Import** on one.
+2. **Choose File…** on the same page, for a backup kept somewhere else (for
+   example in your notes).
+3. **Drop the file** onto the Metis window.
+4. **Command line:** `metis import-planify --dry-run "<file>"` to preview,
+   then without `--dry-run` to import.
+
+What comes across: projects (emoji, colour, Board/List, subprojects),
+sections, tasks with priority, dates and times, completion, pin and
+subtasks, plus labels (merged by name) and reminders. Planify's Inbox goes
+into your Inbox. Importing only adds data: nothing existing is changed and
+the Planify file is only read. Importing the same backup twice adds its tasks
+twice. Metis writes a backup just before every import, so to undo one,
+restore that backup (Preferences → Backups, or `metis restore`).
+
 ## Layout
 
 ```
@@ -76,9 +97,7 @@ metis backup
   `Pay rent friday 9am p2 #Home @bills`.
 - **Summary & Productivity:** daily and weekly goals, a streak, a completion
   chart and a per-project breakdown.
-- **Restore** any backup, and **import from Planify**: your Planify backup
-  files are listed automatically under Preferences → Backups. You can also
-  choose a file, or drop a Planify backup onto the window.
+- **Restore** any backup, and **import from Planify** (see below).
 - **Quick Find** (`Ctrl+F` / `Ctrl+K`) searches views, projects, labels and
   tasks.
 - Complete a task with an optional **Undo** toast. **JSON backups** can be

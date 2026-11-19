@@ -1066,10 +1066,32 @@ impl Workspace {
 
     pub fn import_planify(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.close_modal(window, cx);
+        // Back up first so an import can be undone by restoring.
+        let safety = match self.store.backup_to(&Self::backup_dir(cx)) {
+            Ok(path) => path,
+            Err(err) => {
+                return self.show_error(
+                    err.context("could not back up before importing; nothing was changed"),
+                    cx,
+                );
+            }
+        };
+        self.refresh_backup_list(cx);
         let result = crate::import::read_planify_file(&path)
             .and_then(|data| crate::import::apply(&mut self.store, &data));
         match result {
-            Ok(report) => self.show_message(format!("Imported from Planify: {report}"), cx),
+            Ok(report) => {
+                let name = safety
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                self.set_toast(
+                    format!("Imported from Planify: {report} — previous data saved as {name}"),
+                    vec![],
+                );
+                self.schedule_toast_dismiss_after(Duration::from_secs(10), cx);
+                cx.notify();
+            }
             Err(err) => self.show_error(
                 err.context("Planify import failed; nothing was changed"),
                 cx,

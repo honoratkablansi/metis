@@ -76,6 +76,7 @@ fn import_planify(args: &[String]) -> i32 {
         Err(code) => return code,
     };
     let mut failed = 0;
+    let mut backed_up = dry_run;
     for path in &files {
         let name = path.display();
         match detect_file(path) {
@@ -113,6 +114,17 @@ fn import_planify(args: &[String]) -> i32 {
                 data.reminders.len()
             );
             continue;
+        }
+        // Back up once, before the first real import, so it can be undone.
+        if !backed_up {
+            match store.backup_to(&backup_dir()) {
+                Ok(safety) => println!("current data saved to {}", safety.display()),
+                Err(err) => {
+                    eprintln!("cannot write a backup, not importing: {err:#}");
+                    return 1;
+                }
+            }
+            backed_up = true;
         }
         match crate::import::apply(&mut store, &data) {
             Ok(report) => println!("{name}: imported {report}"),
