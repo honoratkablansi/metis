@@ -424,8 +424,10 @@ pub(crate) fn from_hex(s: &str) -> Result<Vec<u8>> {
         })
     };
     s.as_bytes()
-        .chunks_exact(2)
-        .map(|pair| Ok((nibble(pair[0])? << 4) | nibble(pair[1])?))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[hi, lo]| Ok((nibble(hi)? << 4) | nibble(lo)?))
         .collect()
 }
 

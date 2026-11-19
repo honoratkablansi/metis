@@ -5,7 +5,7 @@
 //! metis import-planify [--dry-run] [--replace|--skip-existing] <file>...
 //! metis restore [--yes] <file>                 Metis backup (asks; current data backed up first)
 //! metis backup                                 write a backup now
-//! metis verify-proof <file>                    check a .metis-proof.json file
+//! metis verify-proof [--offline] [--indexer <url>] <file>   check a .metis-proof.json file
 //! metis notarize --dry-run --task <id>|--project <id>
 //! ```
 
@@ -15,6 +15,7 @@ use std::path::PathBuf;
 use anyhow::Context as _;
 
 use crate::import::{FileKind, OnExisting, detect_file, read_planify_file};
+use crate::indexer;
 use crate::notary::{self, ProofFile, Target};
 use crate::settings::Settings;
 use crate::store::Store;
@@ -32,7 +33,12 @@ Usage:
   metis restore [--yes] <file>                replace all data with a Metis or Planify backup
                                               (asks first; current data is backed up first)
   metis backup                                write a Metis backup now
-  metis verify-proof <file>                   check a .metis-proof.json notarization proof
+  metis verify-proof [options] <file>         check a .metis-proof.json notarization proof: the file,
+                                              then on-chain through the network's public indexer
+        --offline         check the file only; don't contact the indexer
+        --indexer <url>   use this indexer GraphQL URL instead of the network's default
+                          (preprod needs METIS_BLOCKFROST_TOKEN unless --indexer is given)
+        exit status: 0 valid, 1 not valid or not found, 3 couldn't check (network or indexer trouble)
   metis notarize --dry-run --task <id> | --project <id>
                                               show the snapshot and a commitment for it
                                               (nothing is stored or sent)
@@ -329,33 +335,138 @@ fn backup() -> i32 {
     }
 }
 
+/// `verify-proof` exit codes (also in `HELP`).
+const PROOF_VALID: i32 = 0;
+const PROOF_INVALID: i32 = 1;
+const USAGE_ERROR: i32 = 2;
+const PROOF_UNCHECKED: i32 = 3;
+
 fn verify_proof(args: &[String]) -> i32 {
-    let [file] = args else {
-        eprintln!("usage: metis verify-proof <file>");
-        return 2;
+    verify_proof_to(
+        args,
+        &mut std::io::stdout().lock(),
+        &mut std::io::stderr().lock(),
+    )
+}
+
+/// `metis verify-proof`: the offline check (N0), then the on-chain check
+/// (N1) unless `--offline`. Writes to `out`/`err` so tests can read them.
+fn verify_proof_to(
+    args: &[String],
+    out: &mut dyn std::io::Write,
+    err: &mut dyn std::io::Write,
+) -> i32 {
+    const USAGE: &str = "usage: metis verify-proof [--offline] [--indexer <url>] <file>";
+    let mut offline = false;
+    let mut indexer_url = None;
+    let mut files = Vec::new();
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--offline" => offline = true,
+            "--indexer" => {
+                let Some(url) = rest.next() else {
+                    let _ = writeln!(err, "{USAGE}");
+                    return USAGE_ERROR;
+                };
+                indexer_url = Some(url.as_str());
+            }
+            a if a.starts_with('-') => {
+                let _ = writeln!(err, "unknown option {a}\n{USAGE}");
+                return USAGE_ERROR;
+            }
+            _ => files.push(arg),
+        }
+    }
+    let [file] = files[..] else {
+        let _ = writeln!(err, "{USAGE}");
+        return USAGE_ERROR;
     };
     let checked = std::fs::read(file)
         .with_context(|| format!("reading {file}"))
         .and_then(|bytes| ProofFile::parse(&bytes))
         .and_then(|proof| Ok((notary::verify_offline(&proof)?, proof)));
-    match checked {
-        Ok((ok, proof)) => {
-            println!(
-                "\u{2714} Snapshot matches commitment {}. {:?} ({})",
-                notary::to_hex(&ok.commitment),
-                ok.title,
-                ok.kind.as_str()
-            );
-            if proof.tx_hash.is_some() {
-                println!("On-chain check: not available yet (phase N1)");
-            } else {
-                println!("On-chain check: not yet submitted");
-            }
-            0
+    let (ok, proof) = match checked {
+        Ok(checked) => checked,
+        Err(e) => {
+            let _ = writeln!(err, "\u{2718} {file}: {e:#}");
+            return PROOF_INVALID;
         }
-        Err(err) => {
-            eprintln!("\u{2718} {file}: {err:#}");
-            1
+    };
+    let what = format!("{:?} ({})", ok.title, ok.kind.as_str());
+    let snapshot_ok = format!(
+        "\u{2714} Snapshot matches commitment {}. {what}",
+        notary::to_hex(&ok.commitment)
+    );
+    if offline {
+        let _ = writeln!(out, "{snapshot_ok}\nOn-chain check: skipped (--offline)");
+        return PROOF_VALID;
+    }
+    let (Some(tx_hash), Some(contract), Some(network)) =
+        (&proof.tx_hash, &proof.contract, &proof.network)
+    else {
+        let _ = writeln!(out, "{snapshot_ok}");
+        let missing = if proof.tx_hash.is_none() {
+            "the proof has no transaction: it was not submitted, so it proves nothing about time"
+        } else if proof.contract.is_none() {
+            "the proof has a transaction but no contract address"
+        } else {
+            "the proof has a transaction but no network"
+        };
+        let _ = writeln!(err, "\u{2718} Not verifiable on-chain: {missing}");
+        return PROOF_INVALID;
+    };
+    let endpoint = match indexer_url.map_or_else(
+        || indexer::Endpoint::for_network(network),
+        indexer::Endpoint::custom,
+    ) {
+        Ok(endpoint) => endpoint,
+        Err(e) => {
+            let _ = writeln!(out, "{snapshot_ok}");
+            let _ = writeln!(err, "? Couldn't check on-chain: {e:#}");
+            return PROOF_UNCHECKED;
+        }
+    };
+    let claim = indexer::Claim {
+        contract,
+        tx_hash,
+        commitment: &ok.commitment,
+        block_height: proof.block_height,
+        block_time_ms: proof.block_time_ms,
+    };
+    match indexer::verify(&endpoint, &claim) {
+        Ok(indexer::Verdict::Valid(chain)) => {
+            let _ = writeln!(
+                out,
+                "\u{2714} Valid. {what} existed in this form no later than block {}, {}, on Midnight {network}.",
+                chain.block_height,
+                indexer::format_block_time(chain.block_time_ms)
+            );
+            for warning in &chain.warnings {
+                let _ = writeln!(out, "\u{26a0} Note: {warning}.");
+            }
+            let _ = writeln!(
+                out,
+                "This relies on the indexer at {endpoint} reporting the chain honestly."
+            );
+            PROOF_VALID
+        }
+        Ok(indexer::Verdict::Invalid(why)) => {
+            let _ = writeln!(out, "{snapshot_ok}");
+            let _ = writeln!(
+                err,
+                "\u{2718} Not valid on Midnight {network}: {why} (indexer at {endpoint})."
+            );
+            PROOF_INVALID
+        }
+        Err(e) => {
+            let _ = writeln!(out, "{snapshot_ok}");
+            let _ = writeln!(err, "? Couldn't check on-chain: {e:#}");
+            let _ = writeln!(
+                err,
+                "Try again later, or ask another indexer with --indexer <url>."
+            );
+            PROOF_UNCHECKED
         }
     }
 }
@@ -403,5 +514,174 @@ fn notarize(args: &[String]) -> i32 {
             eprintln!("metis: {err:#}");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::indexer::tests::{CONTRACT, KNOWN, TX, fake_indexer, reply, state_with};
+    use crate::notary::{commitment, digest, to_base64, to_hex};
+
+    const TIME_MS: i64 = 1_795_059_852_000;
+
+    /// A valid on-chain proof file of a "Ship v1" task, written to a temp file.
+    fn proof_file(name: &str, edit: impl FnOnce(&mut ProofFile)) -> (PathBuf, [u8; 32]) {
+        let snapshot =
+            br#"{"kind":"task","schema":"metis.snapshot.v1","task":{"content":"Ship v1"}}"#;
+        let salt = [7u8; 32];
+        let c = commitment(&salt, &digest(snapshot));
+        let mut proof = ProofFile {
+            format: notary::PROOF_FORMAT.into(),
+            network: Some("preview".into()),
+            contract: Some(CONTRACT.into()),
+            tx_hash: Some(TX.into()),
+            block_height: Some(179_926),
+            block_time_ms: Some(TIME_MS),
+            salt: to_hex(&salt),
+            domain: notary::DOMAIN_STR.into(),
+            commitment: to_hex(&c),
+            snapshot: to_base64(snapshot),
+            readme: None,
+        };
+        edit(&mut proof);
+        let dir = std::env::temp_dir().join(format!("metis-verify-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{name}.metis-proof.json"));
+        std::fs::write(&path, serde_json::to_vec(&proof).unwrap()).unwrap();
+        (path, c)
+    }
+
+    /// Run `metis verify-proof <args…>`: exit code, stdout, stderr.
+    fn run(args: &[&str]) -> (i32, String, String) {
+        let args: Vec<String> = args.iter().map(ToString::to_string).collect();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = verify_proof_to(&args, &mut out, &mut err);
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    }
+
+    #[test]
+    fn verify_proof_end_to_end() {
+        let (path, c) = proof_file("valid", |_| {});
+        let (url, seen) = fake_indexer(200, reply(CONTRACT, TX, &state_with(c), TIME_MS));
+        let (code, out, err) = run(&["--indexer", &url, path.to_str().unwrap()]);
+        assert_eq!(code, 0, "{out}{err}");
+        let host = url.split('/').nth(2).unwrap();
+        assert_eq!(
+            out,
+            format!(
+                "\u{2714} Valid. \"Ship v1\" (task) existed in this form no later than block 179926, \
+                 19 Nov 2026 03:44 UTC, on Midnight preview.\n\
+                 This relies on the indexer at {host} reporting the chain honestly.\n"
+            )
+        );
+        assert_eq!(err, "");
+        assert_eq!(seen.recv().unwrap().body["variables"]["hash"], TX);
+    }
+
+    #[test]
+    fn verify_proof_warns_about_recorded_block() {
+        let (path, c) = proof_file("stale", |p| p.block_height = Some(1));
+        let (url, _seen) = fake_indexer(200, reply(CONTRACT, TX, &state_with(c), TIME_MS));
+        let (code, out, _) = run(&["--indexer", &url, path.to_str().unwrap()]);
+        assert_eq!(code, 0);
+        assert!(out.contains("block 179926"), "{out}");
+        assert!(
+            out.contains("Note: the proof records block 1, but the indexer puts"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn verify_proof_not_on_chain() {
+        let (path, _) = proof_file("absent", |_| {});
+        // The commitment isn't in state_known.hex.
+        let (url, _seen) = fake_indexer(200, reply(CONTRACT, TX, KNOWN, TIME_MS));
+        let (code, out, err) = run(&["--indexer", &url, path.to_str().unwrap()]);
+        assert_eq!(code, 1, "{out}{err}");
+        assert!(
+            out.starts_with("\u{2714} Snapshot matches commitment"),
+            "{out}"
+        );
+        assert!(
+            err.contains("Not valid on Midnight preview: the commitment is not in contract"),
+            "{err}"
+        );
+
+        let (url, _seen) = fake_indexer(200, r#"{"data":{"contractAction":null}}"#.into());
+        let (code, _, err) = run(&["--indexer", &url, path.to_str().unwrap()]);
+        assert_eq!(code, 1);
+        assert!(err.contains("the indexer has no transaction"), "{err}");
+    }
+
+    #[test]
+    fn verify_proof_indexer_trouble_is_exit_3() {
+        let (path, _) = proof_file("trouble", |_| {});
+        let p = path.to_str().unwrap();
+        for (status, body, expect) in [
+            (500, "boom".to_string(), "answered HTTP 500: boom"),
+            (
+                200,
+                r#"{"errors":[{"message":"rate limited"}]}"#.to_string(),
+                "query failed: rate limited",
+            ),
+            (
+                200,
+                reply(&"99".repeat(32), TX, KNOWN, TIME_MS),
+                "answered for contract 9999",
+            ),
+        ] {
+            let (url, _seen) = fake_indexer(status, body);
+            let (code, _, err) = run(&["--indexer", &url, p]);
+            assert_eq!(code, 3, "{err}");
+            assert!(err.contains(expect), "{err}");
+            assert!(err.contains("--indexer <url>"), "{err}");
+        }
+    }
+
+    #[test]
+    fn verify_proof_offline_and_incomplete_files() {
+        let (path, _) = proof_file("offline", |p| p.network = Some("mainnet".into()));
+        let p = path.to_str().unwrap();
+        // --offline never asks anyone, whatever the network.
+        let (code, out, _) = run(&["--offline", p]);
+        assert_eq!(code, 0);
+        assert!(
+            out.ends_with("On-chain check: skipped (--offline)\n"),
+            "{out}"
+        );
+        // An unknown network can't be checked without --indexer.
+        let (code, _, err) = run(&[p]);
+        assert_eq!(code, 3);
+        assert!(err.contains("unknown network \"mainnet\""), "{err}");
+
+        let (path, _) = proof_file("pending", |p| p.tx_hash = None);
+        let (code, out, err) = run(&[path.to_str().unwrap()]);
+        assert_eq!(code, 1);
+        assert!(out.starts_with("\u{2714} Snapshot matches"), "{out}");
+        assert!(err.contains("not submitted"), "{err}");
+        let (path, _) = proof_file("nocontract", |p| p.contract = None);
+        let (code, _, err) = run(&[path.to_str().unwrap()]);
+        assert_eq!(code, 1);
+        assert!(err.contains("no contract address"), "{err}");
+
+        let (path, _) = proof_file("tampered", |p| p.salt = to_hex(&[1u8; 32]));
+        let (code, _, err) = run(&["--offline", path.to_str().unwrap()]);
+        assert_eq!(code, 1);
+        assert!(err.contains("don't match the commitment"), "{err}");
+    }
+
+    #[test]
+    fn verify_proof_usage() {
+        assert_eq!(run(&[]).0, 2);
+        assert_eq!(run(&["a", "b"]).0, 2);
+        assert_eq!(run(&["--indexer"]).0, 2);
+        assert_eq!(run(&["x.json", "--indexer"]).0, 2);
+        assert_eq!(run(&["--bogus", "x.json"]).0, 2);
+        assert_eq!(run(&["/nonexistent/x.json"]).0, 1);
     }
 }

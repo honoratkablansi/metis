@@ -2,6 +2,7 @@
 name = "metis"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.95"
 
 [dependencies]
 anyhow = "1.0.104"
@@ -13,6 +14,10 @@ getrandom = "0.4.3"
 gpui = "=0.2.2"
 gpui-component = "=0.5.1"
 log = "0.4.35"
+midnight-base-crypto = "1.1.1"
+midnight-onchain-state = "4.0.1"
+midnight-serialize = "1.2.1"
+midnight-storage = "3.1.0"
 notify-rust = "4"
 rusqlite = { version = "0.37", features = ["bundled"] }
 rust-embed = "8.14.0"
@@ -20,6 +25,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.1"
 unicode-segmentation = "1.13.3"
+ureq = { version = "3.5.2", default-features = false, features = ["rustls", "platform-verifier", "json"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_Console"] }

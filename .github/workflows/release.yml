@@ -39,6 +39,11 @@ jobs:
             libssl-dev libzstd-dev libdbus-1-dev
 
       - name: Build
+        env:
+          # aws-lc-sys (pulled in by the Midnight crates) needs NASM on Windows
+          # x86_64. Without it, use the prebuilt NASM objects the crate ships
+          # (checked against source builds in aws-lc-rs CI). Ignored elsewhere.
+          AWS_LC_SYS_PREBUILT_NASM: "1"
         run: cargo build --release --locked
 
       # Tag name for releases; branch names (manual runs) may contain "/".

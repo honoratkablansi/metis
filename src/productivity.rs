@@ -131,7 +131,7 @@ impl Workspace {
             })
             .filter(|(_, _, n)| *n > 0)
             .collect();
-        by_project.sort_by(|a, b| b.2.cmp(&a.2));
+        by_project.sort_by_key(|a| std::cmp::Reverse(a.2));
         let max_project = by_project.first().map(|p| p.2).unwrap_or(1).max(1);
 
         let goals = div()

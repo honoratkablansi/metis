@@ -27,7 +27,7 @@ Items marked ✅ are built and were checked by hand in a headless session. ⏳ m
 - A fast, keyboard-first desktop task manager that **looks and is arranged like Planify**, drawn with Zed's flat, dense chrome.
 - Feature parity with Planify's core (§4).
 - **The same Preferences dialog as Planify**: the same pages, options, wording and defaults (§5).
-- Local-first and private: one SQLite file on disk, no account, no telemetry, no network calls.
+- Local-first and private: one SQLite file on disk, no account, no telemetry, no network calls. The one exception is `metis verify-proof`, which reads from a public Midnight indexer (Notarize, N1).
 - Light: starts quickly and stays idle at near-zero CPU.
 
 **Non-goals**
@@ -51,7 +51,9 @@ Items marked ✅ are built and were checked by hand in a headless session. ⏳ m
 | Settings | `serde` JSON at `$XDG_CONFIG_HOME/metis/settings.json` | Mirrors Planify's GSettings schema. Missing keys fall back to defaults. |
 | Icons | Lucide (ISC), embedded with `rust-embed` | `assets/icons/`, including the names gpui-component asks for. |
 | UI font | IBM Plex Sans (OFL), bundled | Zed's UI typeface. GPUI doesn't render bold for variable system fonts such as Adwaita Sans. |
-| Dev env | `shell.nix` (pkg-config, Vulkan, Wayland/X11, fontconfig, rustfmt, clippy) | |
+| HTTP | `ureq` 3 (blocking, rustls with ring, platform certificate verifier) | Only `metis verify-proof` uses it, for one GraphQL query to a Midnight indexer. |
+| Midnight | `midnight-onchain-state` 4, `midnight-base-crypto` 1, `midnight-serialize` 1, `midnight-storage` 3 | The official crates, to decode a contract's state and look up a notarized commitment. They need Rust ≥ 1.95 and build native code (aws-lc-sys, blst): cmake and a C compiler, NASM or its prebuilt objects on Windows. |
+| Dev env | `shell.nix` (Rust toolchain from a pinned nixpkgs, pkg-config, cmake, Vulkan, Wayland/X11, fontconfig) | `rust-version = "1.95"` in `Cargo.toml`. |
 
 **Build note.** `gpui 0.2.2` → `zed-async-tar` → `xattr 0.2.3` uses `libc::ENOATTR`, which recent `libc` no longer exports on Linux. `vendor/xattr` patches it to `ENODATA` via `[patch.crates-io]`.
 
@@ -60,7 +62,9 @@ Items marked ✅ are built and were checked by hand in a headless session. ⏳ m
 ```
 src/
   main.rs          app init, assets + fonts, gpui-component init, Root window
-  cli.rs           command line: import-planify, restore, backup
+  cli.rs           command line: import-planify, restore, backup, verify-proof, notarize --dry-run
+  notary.rs        Notarize: canonical snapshots, commitments, proof files, offline checks
+  indexer.rs       Notarize: indexer GraphQL lookup, contract state decoding, on-chain checks
   platform.rs      macOS native menu bar + inset traffic lights vs. drawn chrome elsewhere
   workspace.rs     Workspace view: state, actions/keymap, navigation, editing, selection,
                    drag & drop, reminder loop, menus, toasts, backup/restore/import, window frame
@@ -283,7 +287,7 @@ Opened from the status bar goal chip, the ☰/View menu, or ⋮. It shows **Toda
   - Subtasks are linked to their parent and inherit its project and section. A subtask whose parent isn't in the file is kept as a normal task, and the summary says so.
   - Labels are merged by name. Absolute reminders are kept. Deleted and trashed rows are skipped.
   - Everything runs in one transaction: a failure changes nothing. To undo an import, restore the safety backup written just before it.
-- No network access. ⏳ Encryption at rest.
+- No network access, except `metis verify-proof` reading from a Midnight indexer. ⏳ Encryption at rest.
 
 ---
 
@@ -338,10 +342,11 @@ Root (gpui-component) ── Workspace (single GPUI Entity, Render)
 
 ## 7. Testing
 
-- `nix-shell --run 'cargo test'`: **43 tests** (+1 ignored).
+- `nix-shell --run 'cargo test'`: **66 tests** (+2 ignored). None of them need the network.
   - Store: seeding, add/complete/delete, due times, subtask cascade, labels, new-task position, move/reorder, explicit and automatic reminders, backup→restore round trip, rejection of bad backups, productivity counts and streak.
   - Parser: dates, weekdays, relative dates, times, smart dates off.
   - Notarize (N0): the §2 golden vector, canonical snapshots (exact bytes, sorted keys, dates as stored, no ids or colours), random salts, pending rows, proof export and parsing, offline verification and its errors (tampering, bad hex/base64, wrong versions, bad snapshots), notarizations kept when a task is deleted. Store: notarizations survive backup → restore (v3); v2 restores keep them; damaged ones are refused.
+  - Notarize (N1): commitment lookup in contract states made by the compiled notary contract (members, non-members, a key ending in `0x00` and its `0x01` neighbour), a live Preview state that isn't a notary, unknown tags, future versions and damaged states. Indexer client against a local fake server: success (query in variables), not found, GraphQL errors, HTTP 500, non-JSON, bad timestamps, connection refused. Endpoints: preprod needs a token and never shows it. `verify-proof` end to end: valid, warnings when the file disagrees with the indexer, not on-chain, exit 3 on indexer trouble, `--offline`, files without a transaction, usage errors. An ignored test (`METIS_LIVE_INDEXER=1 cargo test live_preview -- --ignored`) queries the real Preview indexer for a known transaction.
   - Planify import: a database using Planify's real schema, a backup JSON, rejection of Metis backups, detection of dropped file types, re-import detection with Skip adding nothing, Replace updating changed tasks without duplicates (subtasks stay linked), title matching for data without provenance, provenance surviving backup/restore, and the import summary text. Store: unique backup names. Restore from a Planify backup replaces everything. An ignored test (`METIS_PLANIFY_SAMPLES=<dir> cargo test real_planify_backups -- --ignored`) imports real Planify backups into a throwaway store and prints counts only.
 - `cargo clippy --all-targets` is clean.
 - **Manual UI check (headless sway + lavapipe + grim, virtual keyboard and pointer).**
