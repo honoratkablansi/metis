@@ -981,93 +981,76 @@ impl Workspace {
             .id(SharedString::from(format!("item-{id}")))
             .group("item")
             .flex()
-            .items_start()
+            .items_center()
             .gap(px(10.))
             .pl(px(4. + depth as f32 * 28.))
             .pr(px(6.))
-            .py(px(7.))
+            .py(px(8.))
             .rounded(px(6.))
             .border_t_2()
             .border_color(gpui::transparent_black())
             .cursor_pointer()
             .when(selected, |d| d.bg(t.element_selected))
             .when(!selected, |d| d.hover(|s| s.bg(t.element_hover)))
-            .child(div().pt(px(1.)).child(self.checkbox(item, cx)))
+            .child(self.checkbox(item, cx))
+            // One line: title, then its chips right next to it (Planify).
             .child(
                 div()
                     .flex()
-                    .flex_col()
+                    .items_center()
                     .flex_1()
                     .min_w_0()
-                    .gap(px(3.))
+                    .gap(px(8.))
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_sm()
-                                    .when(item.checked, |d| d.text_color(t.text_muted))
-                                    .when(strike, |d| d.line_through())
-                                    .child(item.content.clone()),
-                            )
-                            .when(!item.description.is_empty(), |d| {
-                                d.child(icon("file-text", px(12.), t.text_muted))
-                            })
-                            .when(item.pinned, |d| {
-                                d.child(icon("pin", px(12.), filter_color("pinboard")))
-                            }),
+                            .min_w_0()
+                            .flex_shrink()
+                            .truncate()
+                            .text_sm()
+                            .when(item.checked, |d| d.text_color(t.text_muted))
+                            .when(strike, |d| d.line_through())
+                            .child(item.content.clone()),
                     )
-                    .when(
-                        due_chip.is_some()
-                            || !labels.is_empty()
-                            || sub_total > 0
-                            || project_name.is_some(),
-                        |d| {
-                            d.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(10.))
-                                    .children(due_chip)
-                                    .when(sub_total > 0, |d| {
-                                        d.child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(4.))
-                                                .text_xs()
-                                                .text_color(t.text_muted)
-                                                .child(icon("circle-check", px(12.), t.text_muted))
-                                                .child(format!("{sub_done}/{sub_total}")),
-                                        )
-                                    })
-                                    .children(labels.into_iter().map(|(name, color)| {
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(3.))
-                                            .text_xs()
-                                            .text_color(color)
-                                            .child(icon("tag", px(11.), color))
-                                            .child(name)
-                                    }))
-                                    .when_some(project_name, |d, name| {
-                                        d.child(
-                                            div()
-                                                .flex_1()
-                                                .flex()
-                                                .justify_end()
-                                                .text_xs()
-                                                .text_color(t.text_muted)
-                                                .child(name),
-                                        )
-                                    }),
-                            )
-                        },
-                    ),
+                    .when(!item.description.is_empty(), |d| {
+                        d.child(icon("file-text", px(12.), t.text_muted))
+                    })
+                    .when(item.pinned, |d| {
+                        d.child(icon("pin", px(12.), filter_color("pinboard")))
+                    })
+                    .children(due_chip.map(|c| div().flex_shrink_0().child(c)))
+                    .children(labels.into_iter().map(|(name, color)| {
+                        div()
+                            .flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap(px(3.))
+                            .text_xs()
+                            .text_color(color)
+                            .child(icon("tag", px(11.), color))
+                            .child(name)
+                    }))
+                    .when(sub_total > 0, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap(px(4.))
+                                .text_xs()
+                                .text_color(t.text_muted)
+                                .child(icon("circle-check", px(12.), t.text_muted))
+                                .child(format!("{sub_done}/{sub_total}")),
+                        )
+                    })
+                    .when_some(project_name, |d, name| {
+                        d.child(div().flex_1()).child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(t.text_muted)
+                                .child(name),
+                        )
+                    }),
             )
             .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
                 this.click_item(id, ev.modifiers(), window, cx)

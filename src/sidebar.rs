@@ -226,17 +226,14 @@ impl Workspace {
                     .items_center()
                     .justify_between()
                     .child(icon(view_icon(view), px(16.), color))
-                    .when(
-                        settings.show_tasks_count && count > 0 && view != "labels",
-                        |d| {
-                            d.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(t.text_muted)
-                                    .child(count.to_string()),
-                            )
-                        },
-                    ),
+                    .when(settings.show_tasks_count && count > 0, |d| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(t.text_muted)
+                                .child(count.to_string()),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -282,17 +279,14 @@ impl Workspace {
         )
         .child(icon(view_icon(view), px(16.), filter_color(view)))
         .child(div().flex_1().truncate().child(view_title(view)))
-        .when(
-            settings.show_tasks_count && count > 0 && view != "labels",
-            |d| {
-                d.child(
-                    div()
-                        .text_xs()
-                        .text_color(t.text_muted)
-                        .child(count.to_string()),
-                )
-            },
-        )
+        .when(settings.show_tasks_count && count > 0, |d| {
+            d.child(
+                div()
+                    .text_xs()
+                    .text_color(t.text_muted)
+                    .child(count.to_string()),
+            )
+        })
         .on_click(cx.listener({
             let view_owned = view_owned.clone();
             move |this, _, window, cx| this.navigate(View::Filter(view_owned.clone()), window, cx)
