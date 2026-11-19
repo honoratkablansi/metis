@@ -1823,15 +1823,22 @@ impl Workspace {
             .items_center()
             .gap(px(8.))
             .p(px(24.))
+            // The app icon: black tile in light themes, white in dark ones.
             .child(
                 div()
-                    .size(px(64.))
+                    .size(px(72.))
                     .rounded(px(16.))
-                    .bg(t.accent)
+                    .bg(t.text)
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(icon("circle-check-big", px(36.), t.on_accent)),
+                    .child(
+                        gpui::svg()
+                            .path("icons/metis-mark.svg")
+                            .w(px(38.))
+                            .h(px(42.))
+                            .text_color(t.background),
+                    ),
             )
             .child(div().text_lg().font_weight(FontWeight::BOLD).child("Metis"))
             .child(
