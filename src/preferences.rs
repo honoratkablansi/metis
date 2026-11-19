@@ -1916,71 +1916,149 @@ impl Workspace {
         path: std::path::PathBuf,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        use crate::import::OnExisting;
         let t = theme(cx).clone();
-        let preview = crate::import::read_planify_file(&path);
-        let (summary, ok) = match &preview {
-            Ok(d) => (
-                format!(
-                    "{} projects · {} sections · {} tasks · {} labels · {} reminders",
-                    d.projects.iter().filter(|p| !p.inbox).count(),
-                    d.sections.len(),
-                    d.items.len(),
-                    d.labels.len(),
-                    d.reminders.len()
-                ),
-                true,
-            ),
-            Err(err) => (format!("{err:#}"), false),
+        // Compute the preview once per file (reading + matching), not every frame.
+        if self.import_preview.as_ref().is_none_or(|(p, _)| p != &path) {
+            let result = crate::import::read_planify_file(&path)
+                .and_then(|data| crate::import::plan(&self.store, &data))
+                .map_err(|err| format!("{err:#}"));
+            self.import_preview = Some((path.clone(), result));
+        }
+        let Some((_, preview)) = self.import_preview.clone() else {
+            return div().into_any_element();
         };
-        let (summary, ok) = match &preview {
-            Ok(d)
-                if d.items.is_empty()
-                    && d.projects.iter().all(|p| p.inbox)
-                    && d.labels.is_empty() =>
-            {
-                (
-                    "This backup is empty — there is nothing to import.".to_string(),
-                    false,
-                )
+        let plan = match preview {
+            Ok(plan) if plan.is_empty() => {
+                Err("This backup is empty — there is nothing to import.".to_string())
             }
-            _ => (summary, ok),
+            other => other,
         };
-        let target = path.clone();
-        self.dialog_frame("confirm-import", 480., cx)
-            .child(self.dialog_header("Import from Planify", "import-close", cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.))
-                    .px(px(16.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.))
-                            .child(icon("file-up", px(20.), t.accent))
-                            .child(div().text_xs().text_color(t.text_muted).truncate().child(path.display().to_string())),
-                    )
-                    .child(div().text_sm().text_color(if ok { t.text } else { t.danger }).child(summary))
-                    .when(ok, |d| {
-                        d.child(
-                            div()
-                                .text_xs()
-                                .text_color(t.text_muted)
-                                .child("Planify's Inbox tasks go to your Inbox; other projects are added next to yours. Labels with the same name are merged. Your existing data is backed up first and not changed, and the Planify file is only read."),
-                        )
-                    }),
-            )
-            .child(if ok {
-                self.confirm_buttons("Import", false, move |this, window, cx| this.import_planify(target.clone(), window, cx), cx)
-            } else {
+
+        let body = div().flex().flex_col().gap(px(10.)).px(px(16.)).child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(icon("file-up", px(20.), t.accent))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(t.text_muted)
+                        .truncate()
+                        .child(path.display().to_string()),
+                ),
+        );
+        let (body, buttons) = match &plan {
+            Err(message) => (
+                body.child(div().text_sm().text_color(t.danger).child(message.clone())),
                 div().flex().justify_end().p(px(16.)).child(
                     Button::new("import-invalid-close")
                         .label("Close")
                         .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx))),
-                )
-            })
+                ),
+            ),
+            Ok(plan) => {
+                let summary = format!(
+                    "{} new tasks · {} new projects · {} new sections · {} labels · {} reminders",
+                    plan.new_tasks,
+                    plan.new_projects,
+                    plan.new_sections,
+                    plan.labels,
+                    plan.reminders
+                );
+                let body = body
+                    .child(div().text_sm().child(summary))
+                    .when(plan.needs_choice(), |d| {
+                        let what = if plan.changed_tasks == 0 {
+                            format!(
+                                "{} task{} in this backup already exist{} in Metis and {} identical.",
+                                plan.existing_tasks,
+                                if plan.existing_tasks == 1 { "" } else { "s" },
+                                if plan.existing_tasks == 1 { "s" } else { "" },
+                                if plan.existing_tasks == 1 { "is" } else { "are" }
+                            )
+                        } else {
+                            format!(
+                                "{} task{} in this backup already exist{} in Metis — {} differ{} from the backup.",
+                                plan.existing_tasks,
+                                if plan.existing_tasks == 1 { "" } else { "s" },
+                                if plan.existing_tasks == 1 { "s" } else { "" },
+                                if plan.existing_tasks == 1 { "it".to_string() } else { format!("{} of them", plan.changed_tasks) },
+                                if plan.changed_tasks == 1 { "s" } else { "" }
+                            )
+                        };
+                        d.child(
+                            div()
+                                .flex()
+                                .gap(px(8.))
+                                .p(px(10.))
+                                .rounded(px(8.))
+                                .bg(t.danger.opacity(0.1))
+                                .child(icon("triangle-alert", px(16.), t.danger))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(px(4.))
+                                        .text_xs()
+                                        .child(div().font_weight(FontWeight::BOLD).child(what))
+                                        .child(div().text_color(t.text_muted).child(
+                                            "Replace updates their title, description, date, priority, labels, pin and completion to match the backup. Skip keeps them as they are and imports only the new tasks.",
+                                        )),
+                                ),
+                        )
+                    })
+                    .child(div().text_xs().text_color(t.text_muted).child(
+                        "Planify's Inbox tasks go to your Inbox; matching projects and sections are reused, others are added. Your current data is backed up first, and the Planify file is only read.",
+                    ));
+                let p1 = path.clone();
+                let p2 = path.clone();
+                let buttons = div().flex().justify_end().gap(px(8.)).p(px(16.)).child(
+                    Button::new("import-cancel")
+                        .label("Cancel")
+                        .ghost()
+                        .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx))),
+                );
+                let buttons = if plan.needs_choice() {
+                    buttons
+                        .child(
+                            Button::new("import-skip")
+                                .label(if plan.new_tasks > 0 {
+                                    "Skip Existing"
+                                } else {
+                                    "Skip (nothing new)"
+                                })
+                                .outline()
+                                .disabled(plan.new_tasks == 0 && plan.new_projects == 0)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.import_planify(p1.clone(), OnExisting::Skip, window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("import-replace")
+                                .label("Replace Existing")
+                                .danger()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.import_planify(p2.clone(), OnExisting::Replace, window, cx)
+                                })),
+                        )
+                } else {
+                    buttons.child(Button::new("import-ok").label("Import").primary().on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            this.import_planify(p1.clone(), OnExisting::Skip, window, cx)
+                        }),
+                    ))
+                };
+                (body, buttons)
+            }
+        };
+        self.dialog_frame("confirm-import", 500., cx)
+            .child(self.dialog_header("Import from Planify", "import-close", cx))
+            .child(body)
+            .child(buttons)
             .into_any_element()
     }
 }

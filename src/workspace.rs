@@ -238,6 +238,8 @@ pub struct Workspace {
     pub backups: Vec<String>,
     /// Planify backup files found on this computer (refreshed with `backups`).
     pub planify_backups: Vec<crate::import::PlanifyBackupFile>,
+    /// Cached preview for the import confirmation (path, plan or error).
+    pub import_preview: Option<(PathBuf, Result<crate::import::ImportPlan, String>)>,
     /// Multi-selection (ctrl/cmd-click, shift-click), in click order.
     pub selection: Vec<Id>,
     selection_anchor: Option<Id>,
@@ -372,6 +374,7 @@ impl Workspace {
             resizing_sidebar: false,
             backups: vec![],
             planify_backups: vec![],
+            import_preview: None,
             selection: vec![],
             selection_anchor: None,
             visible_order: vec![],
@@ -948,6 +951,9 @@ impl Workspace {
             Modal::NewProject { .. } | Modal::NewSection { .. } => Some(self.name_input.clone()),
             _ => None,
         };
+        if matches!(modal, Modal::ConfirmImport(_)) {
+            self.import_preview = None;
+        }
         if matches!(modal, Modal::Preferences(PrefPage::Backups)) {
             self.refresh_backup_list(cx);
         }
@@ -969,6 +975,7 @@ impl Workspace {
 
     pub fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.modal = None;
+        self.import_preview = None;
         window.focus(&self.focus_handle);
         cx.notify();
     }
@@ -1064,7 +1071,14 @@ impl Workspace {
         }
     }
 
-    pub fn import_planify(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn import_planify(
+        &mut self,
+        path: PathBuf,
+        on_existing: crate::import::OnExisting,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.import_preview = None;
         self.close_modal(window, cx);
         // Back up first so an import can be undone by restoring.
         let safety = match self.store.backup_to(&Self::backup_dir(cx)) {
@@ -1078,7 +1092,7 @@ impl Workspace {
         };
         self.refresh_backup_list(cx);
         let result = crate::import::read_planify_file(&path)
-            .and_then(|data| crate::import::apply(&mut self.store, &data));
+            .and_then(|data| crate::import::apply(&mut self.store, &data, on_existing));
         match result {
             Ok(report) => {
                 let name = safety
@@ -1150,10 +1164,23 @@ impl Workspace {
             return;
         }
         let mut files = Self::list_backups(&Self::backup_dir(cx));
-        files.sort();
+        files.sort_by_key(|p| Self::backup_age_key(p));
         while files.len() > max {
             let _ = std::fs::remove_file(files.remove(0));
         }
+    }
+
+    /// Oldest-first ordering for backups: modification time, then name.
+    fn backup_age_key(path: &std::path::Path) -> (std::time::SystemTime, String) {
+        let modified = std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        (
+            modified,
+            path.file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default(),
+        )
     }
 
     fn list_backups(dir: &std::path::Path) -> Vec<PathBuf> {
@@ -1171,12 +1198,12 @@ impl Workspace {
     }
 
     pub fn refresh_backup_list(&mut self, cx: &mut Context<Self>) {
-        let mut names: Vec<String> = Self::list_backups(&Self::backup_dir(cx))
+        let mut files = Self::list_backups(&Self::backup_dir(cx));
+        files.sort_by_key(|p| std::cmp::Reverse(Self::backup_age_key(p)));
+        let names: Vec<String> = files
             .iter()
             .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(String::from))
             .collect();
-        names.sort();
-        names.reverse();
         self.backups = names;
         self.planify_backups = crate::import::find_planify_backups();
     }
