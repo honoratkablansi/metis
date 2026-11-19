@@ -36,20 +36,23 @@ jobs:
             libvulkan-dev libgl1-mesa-dev libfontconfig1-dev libfreetype6-dev \
             libssl-dev libzstd-dev libdbus-1-dev
 
-      - name: Build
-        run: cargo build --release --locked
-
       # Tag name for releases; branch names (manual runs) may contain "/".
-      - name: Asset names
+      # VERSION is what About and `metis --version` show (see build.rs).
+      - name: Version and asset names
         shell: bash
         run: |
           echo "NAME=metis-${GITHUB_REF_NAME//\//-}" >> "$GITHUB_ENV"
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
           else
-            echo "VERSION=0.0.0-dev" >> "$GITHUB_ENV"
+            echo "VERSION=0.0.0-dev+${GITHUB_SHA::7}" >> "$GITHUB_ENV"
           fi
           mkdir -p dist
+
+      - name: Build
+        env:
+          METIS_VERSION: ${{ env.VERSION }}
+        run: cargo build --release --locked
 
       - name: Package AppImage (Linux)
         if: runner.os == 'Linux'
