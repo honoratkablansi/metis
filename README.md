@@ -1,4 +1,10 @@
-# metis
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/metis-logo-white-transparent.svg">
+    <img src="assets/brand/metis-logo-black.svg" alt="metis" height="96">
+  </picture>
+</h1>
+
 Your light private project management system
 
 Metis is a local-first desktop task manager written in Rust with

@@ -50,10 +50,21 @@ impl Workspace {
             })
             .child(
                 div()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.))
                     .pl(px(6.))
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t.text)
+                    .child(
+                        gpui::svg()
+                            .path("icons/metis-mark.svg")
+                            .w(px(14.5))
+                            .h(px(16.))
+                            .flex_shrink_0()
+                            .text_color(t.text),
+                    )
                     .child("Metis"),
             )
             .child(
