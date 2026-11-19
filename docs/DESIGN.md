@@ -4,7 +4,7 @@
 > **Layout, features and preferences modelled on [Planify](https://github.com/alainm23/planify). Window chrome (side panel, header, status bar) modelled on [Zed](https://github.com/zed-industries/zed).**
 > Stack: Rust + GPUI + gpui-component. Local-first and private. No network sync.
 
-Status: **v0.3** (2026-11-19), branch `feat/gpui-component` (built on `feat/gpui-planify-layout`).
+Status: **v0.3.1** (2026-11-19), branch `feat/gpui-component` (built on `feat/gpui-planify-layout`).
 Items marked ✅ are built and were checked by hand in a headless session. ⏳ marks planned work.
 
 | Version | Highlights |
@@ -12,6 +12,7 @@ Items marked ✅ are built and were checked by hand in a headless session. ⏳ m
 | v0.1 | Design draft (Zed-first shell) |
 | v0.2 | Planify layout + Zed chrome, store, views, inline editing, Quick Add/Find, full Preferences dialog, backups |
 | v0.3 | gpui-component adopted. M4 cleared: drag & drop, multi-select, board view, due times and reminders. Restore from backup, import from Planify, Summary & Productivity, macOS native chrome |
+| v0.3.1 | Planify backup files: listed automatically, drag & drop onto the window, `metis import-planify` command line; subtasks with a missing parent reported; empty backups refused |
 
 ---
 
@@ -221,19 +222,30 @@ Opened from the status bar goal chip, the ☰/View menu, or ⋮. It shows **Toda
 - DB `$XDG_DATA_HOME/metis/metis.db`, settings `$XDG_CONFIG_HOME/metis/settings.json`. Override with `METIS_DATA_DIR` / `METIS_CONFIG_DIR`. Settings are written atomically.
 - **Backups:** JSON, **format v2** (adds due times, reminders, view style). Automatic daily on first launch, plus manual. Pruned to "Backups to Keep".
 - **Restore:** from any listed backup or a file (v1 and v2). The confirmation previews the counts. A **safety backup** of the current data is written first. One transaction with a foreign-key check, so a bad file changes nothing.
-- **Import from Planify:** three ways in, all ending in a confirmation that previews the counts (empty backups are refused):
-  1. **Planify's own backups**, listed automatically on the Backups page (newest first, with date and task count), from Planify's `backups/` folder (native and Flatpak paths). Planify writes these daily and from its Backups page.
-  2. **Choose File…**: any Planify backup `.json` or `database.db` (needs the desktop file-picker portal).
-  3. **Drag and drop** a file onto the window. Planify files open the import confirmation; Metis backups open the restore confirmation.
-  4. **Command line** (no GUI or portal needed): `metis import-planify [--dry-run] <file>...`. `metis restore <file>` (writes a safety backup first) and `metis backup` also exist. Each command refuses the wrong kind of file and points to the right one.
+- **Import from Planify** (`src/import.rs`). It only **adds** data, and a **safety backup** of the current data is written first (in the app and on the command line). Ways in:
 
-  A subtask whose parent isn't in the file (seen in real backups) is imported as a normal task, and the import summary says so.
+  | Route | Notes |
+  |---|---|
+  | Backups page: **Planify on this computer** | Planify's live `database.db` (native or Flatpak path), opened **read-only** |
+  | Backups page: **Planify's backup files** | Listed automatically from Planify's `backups/` folder, newest first, with date and task/project counts. Empty ones are disabled. |
+  | Backups page: **Choose File…** | Any Planify backup `.json` or `database.db` anywhere on disk (uses the desktop file-picker portal) |
+  | **Drag & drop** onto the window | Planify file → import confirmation. Metis backup → restore confirmation. Anything else → a message. |
+  | **Command line** | `metis import-planify [--dry-run] <file>...` (no window or portal needed). Refuses Metis backups and points to `metis restore`. |
 
-  The database is opened **read-only**. Backup JSON is Planify's `BackupExporter` format: string ids, `labels` as label **names**, `due` as DueDate JSON, priority 4 = highest. Mapping:
+  Every GUI route ends in a confirmation that previews the counts. The command line has `--dry-run`. Empty backups are refused.
+
+  **Formats understood:**
+  - Planify's SQLite schema (`Projects`, `Sections`, `Items`, `Labels`, `Reminders`; item labels as `;`-separated ids).
+  - Planify's backup JSON (`BackupExporter`: `version`, `date`, `settings`, `sources`, `labels`, `projects`, `sections`, `items`; string ids, item `labels` as label **names**, `due` as DueDate JSON).
+
+  **Mapping:**
   - Planify Inbox → Metis Inbox. Other projects are appended (emoji, colour, favourite, archived, Board/List, subprojects).
-  - Sections and tasks. Priority 4→P1 … 1→none. DueDate JSON → date + time (midnight means no time). Completion time, pinned. Subtasks inherit the parent's section.
+  - Sections. Tasks: priority 4→P1, 3→P2, 2→P3, 1→none. DueDate `date` → date + time (midnight means no time). Completion time, pinned.
+  - Subtasks are linked to their parent and inherit its project and section. A subtask whose parent isn't in the file is kept as a normal task, and the summary says so.
   - Labels are merged by name. Absolute reminders are kept. Deleted and trashed rows are skipped.
-  - Runs in one transaction and only adds data.
+  - Everything runs in one transaction: a failure changes nothing.
+
+  ⚠️ There's no de-duplication: importing the same backup twice adds its tasks twice. To undo an import, restore the safety backup written just before it.
 - No network access. ⏳ Encryption at rest.
 
 ---
@@ -296,7 +308,9 @@ Root (gpui-component) ── Workspace (single GPUI Entity, Render)
 - `cargo clippy --all-targets` is clean.
 - **Manual UI check (headless sway + lavapipe + grim, virtual keyboard and pointer).**
   - v0.2: navigation, inline editing, Quick Add, Scheduled, Quick Find, all Preferences pages, themes, details panel, persistence.
-  - v0.3: component Input and DatePicker, time and reminder menus, multi-select and bulk priority, drag-reorder, drop on Today, board view and cross-column drag, productivity dialog, Planify import (synthetic database), restore with safety backup, reminder firing (toast plus graceful notification failure).
+  - v0.3: component Input and DatePicker, time and reminder menus, multi-select and bulk priority, drag-reorder, drop on Today, board view and cross-column drag, productivity dialog, Planify import (synthetic database and synthetic backup file in Planify's exact format, from the auto-list), restore with safety backup, reminder firing (toast plus graceful notification failure).
+  - v0.3.1: `metis import-planify` (dry run and import) and `metis restore` refusing a Planify file, run on real Planify backups in a throwaway data directory.
+- **Real Planify data:** the importer was run against 11 real Planify backup files, including a hand-edited "updated tasks" export. For each, the counts of tasks, due dates and labelled tasks matched the file exactly. Only counts were printed; the files were opened read-only.
 - ⏳ GPUI `TestAppContext` tests. A test run on macOS.
 
 ---
@@ -324,5 +338,6 @@ Root (gpui-component) ── Workspace (single GPUI Entity, Render)
 ## 10. Known limitations and next steps
 - The gpui-component 0.5.1 calendar always starts weeks on Sunday. The Scheduled strip respects the setting.
 - macOS chrome is untested. Linux/Wayland is the only platform tried so far.
-- The Planify importer was checked against 11 real Planify backup files, including a hand-edited "updated tasks" export, (counts of tasks, dates and labels matched the files exactly) and a synthetic database. Drag-and-drop of files from a file manager hasn't been tried in the headless setup.
+- Importing the same Planify backup twice duplicates its tasks (no de-duplication yet).
+- Not tried in the headless setup: dropping a file from a real file manager, and the "Choose File…" portal picker. Both are expected to work on a normal GNOME/KDE desktop.
 - Next: recurrence, Markdown descriptions, command palette, keyboard navigation in lists, packaging, and possibly the move to gpui-component 0.10 / `gpui-pre`.
