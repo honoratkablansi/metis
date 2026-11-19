@@ -236,6 +236,8 @@ pub struct Workspace {
     pub toast: Option<Toast>,
     pub resizing_sidebar: bool,
     pub backups: Vec<String>,
+    /// Planify backup files found on this computer (refreshed with `backups`).
+    pub planify_backups: Vec<crate::import::PlanifyBackupFile>,
     /// Multi-selection (ctrl/cmd-click, shift-click), in click order.
     pub selection: Vec<Id>,
     selection_anchor: Option<Id>,
@@ -369,6 +371,7 @@ impl Workspace {
             toast: None,
             resizing_sidebar: false,
             backups: vec![],
+            planify_backups: vec![],
             selection: vec![],
             selection_anchor: None,
             visible_order: vec![],
@@ -945,6 +948,9 @@ impl Workspace {
             Modal::NewProject { .. } | Modal::NewSection { .. } => Some(self.name_input.clone()),
             _ => None,
         };
+        if matches!(modal, Modal::Preferences(PrefPage::Backups)) {
+            self.refresh_backup_list(cx);
+        }
         let refocus = !matches!(
             (&self.modal, &modal),
             (Some(Modal::NewProject { .. }), Modal::NewProject { .. })
@@ -1150,6 +1156,36 @@ impl Workspace {
         names.sort();
         names.reverse();
         self.backups = names;
+        self.planify_backups = crate::import::find_planify_backups();
+    }
+
+    /// A file dropped from the file manager: Planify → import, Metis → restore.
+    fn open_dropped_file(
+        &mut self,
+        paths: &gpui::ExternalPaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = paths.paths().first().cloned() else {
+            return;
+        };
+        self.commit_edit(window, cx);
+        match crate::import::detect_file(&path) {
+            crate::import::FileKind::Planify => self.modal = Some(Modal::ConfirmImport(path)),
+            crate::import::FileKind::MetisBackup => self.modal = Some(Modal::ConfirmRestore(path)),
+            crate::import::FileKind::Unknown => {
+                self.show_message(
+                    format!(
+                        "{} is not a Planify or Metis backup",
+                        path.file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_default()
+                    ),
+                    cx,
+                );
+            }
+        }
+        cx.notify();
     }
 
     /// "Run on Startup": maintain an XDG autostart entry.
@@ -1582,6 +1618,12 @@ impl Render for Workspace {
                 this.cycle_project(-1, window, cx)
             }))
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| this.dismiss(window, cx)))
+            // Drop a Planify (or Metis) backup file anywhere on the window.
+            .on_drop(
+                cx.listener(|this, paths: &gpui::ExternalPaths, window, cx| {
+                    this.open_dropped_file(paths, window, cx)
+                }),
+            )
             .on_action(cx.listener(|this, _: &OpenProject1, w, cx| this.open_nth_project(0, w, cx)))
             .on_action(cx.listener(|this, _: &OpenProject2, w, cx| this.open_nth_project(1, w, cx)))
             .on_action(cx.listener(|this, _: &OpenProject3, w, cx| this.open_nth_project(2, w, cx)))

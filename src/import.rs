@@ -118,6 +118,100 @@ pub fn planify_db_candidates() -> Vec<PathBuf> {
     out
 }
 
+/// A Planify backup file found on disk.
+#[derive(Clone, Debug)]
+pub struct PlanifyBackupFile {
+    pub path: PathBuf,
+    /// Planify's own export date (`date` field), if present.
+    pub date: String,
+    pub tasks: usize,
+    pub projects: usize,
+}
+
+/// Planify's backup folders (native, then Flatpak).
+pub fn planify_backup_dirs() -> Vec<PathBuf> {
+    planify_db_candidates()
+        .into_iter()
+        .filter_map(|db| db.parent().map(|d| d.join("backups")))
+        .collect()
+}
+
+/// Every readable Planify backup, newest first.
+pub fn find_planify_backups() -> Vec<PlanifyBackupFile> {
+    let mut out: Vec<(std::time::SystemTime, PlanifyBackupFile)> = Vec::new();
+    for dir in planify_backup_dirs() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for path in entries.filter_map(|e| e.ok().map(|e| e.path())) {
+            if path.extension().is_none_or(|e| e != "json") {
+                continue;
+            }
+            let Some(json) = std::fs::read(&path)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            else {
+                continue;
+            };
+            let Ok(data) = read_planify_backup(&json) else {
+                continue;
+            };
+            let modified = std::fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            out.push((
+                modified,
+                PlanifyBackupFile {
+                    date: json
+                        .get("date")
+                        .and_then(|d| d.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    tasks: data.items.len(),
+                    projects: data.projects.iter().filter(|p| !p.inbox).count(),
+                    path,
+                },
+            ));
+        }
+    }
+    out.sort_by(|a, b| b.0.cmp(&a.0));
+    out.into_iter().map(|(_, f)| f).collect()
+}
+
+/// What a file dropped on the window is.
+#[derive(Debug, PartialEq, Eq)]
+pub enum FileKind {
+    MetisBackup,
+    Planify,
+    Unknown,
+}
+
+pub fn detect_file(path: &Path) -> FileKind {
+    let Ok(bytes) = std::fs::read(path) else {
+        return FileKind::Unknown;
+    };
+    if bytes.starts_with(b"SQLite format 3\0") {
+        return if read_planify_db(path).is_ok() {
+            FileKind::Planify
+        } else {
+            FileKind::Unknown
+        };
+    }
+    let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return FileKind::Unknown;
+    };
+    if json.get("app").and_then(|a| a.as_str()) == Some("metis")
+        || (json.get("version").and_then(|v| v.as_i64()).is_some()
+            && json.get("projects").is_some())
+    {
+        FileKind::MetisBackup
+    } else if read_planify_backup(&json).is_ok() {
+        FileKind::Planify
+    } else {
+        FileKind::Unknown
+    }
+}
+
 pub fn find_planify_db() -> Option<PathBuf> {
     planify_db_candidates().into_iter().find(|p| p.is_file())
 }
@@ -688,8 +782,74 @@ mod tests {
     }
 
     #[test]
+    fn detects_dropped_file_kind() {
+        let dir = std::env::temp_dir().join(format!("metis-detect-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let metis = dir.join("metis.json");
+        std::fs::write(
+            &metis,
+            serde_json::to_vec(&store().to_backup_json()).unwrap(),
+        )
+        .unwrap();
+        let planify = dir.join("Planify backup.json");
+        std::fs::write(
+            &planify,
+            br#"{"version":"2.0","date":"x","labels":[],"projects":[],"sections":[],"items":[]}"#,
+        )
+        .unwrap();
+        let junk = dir.join("junk.json");
+        std::fs::write(&junk, b"[1,2,3]").unwrap();
+        assert_eq!(detect_file(&metis), FileKind::MetisBackup);
+        assert_eq!(detect_file(&planify), FileKind::Planify);
+        assert_eq!(detect_file(&junk), FileKind::Unknown);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn rejects_metis_backup_as_planify() {
         let s = store();
         assert!(read_planify_backup(&s.to_backup_json()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod real_files {
+    use super::*;
+
+    /// Manual check against real Planify backups (never runs in CI):
+    /// `METIS_PLANIFY_SAMPLES=<dir> cargo test real_planify_backups -- --ignored --nocapture`
+    /// Imports each file into a throwaway in-memory store and prints counts only.
+    #[test]
+    #[ignore]
+    fn real_planify_backups() {
+        let Some(dir) = std::env::var_os("METIS_PLANIFY_SAMPLES") else {
+            return;
+        };
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .collect();
+        files.sort();
+        for path in files
+            .iter()
+            .filter(|p| p.extension().is_some_and(|e| e == "json"))
+        {
+            let mut store = Store::open(Connection::open_in_memory().unwrap()).unwrap();
+            let before = store.items.len();
+            let max_seed_id = store.items.iter().map(|i| i.id).max().unwrap_or(0);
+            let result = read_planify_file(path).and_then(|d| apply(&mut store, &d));
+            match result {
+                Ok(report) => {
+                    let imported = store.items.len() - before;
+                    let new = || store.items.iter().filter(|i| i.id > max_seed_id);
+                    let with_due = new().filter(|i| i.due.is_some()).count();
+                    let with_labels = new().filter(|i| !i.labels.is_empty()).count();
+                    println!(
+                        "OK   {report} | rows {imported}, with due {with_due}, with labels {with_labels}"
+                    );
+                }
+                Err(err) => println!("FAIL {err:#}"),
+            }
+        }
     }
 }

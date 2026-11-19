@@ -220,7 +220,12 @@ Opened from the status bar goal chip, the ☰/View menu, or ⋮. It shows **Toda
 - DB `$XDG_DATA_HOME/metis/metis.db`, settings `$XDG_CONFIG_HOME/metis/settings.json`. Override with `METIS_DATA_DIR` / `METIS_CONFIG_DIR`. Settings are written atomically.
 - **Backups:** JSON, **format v2** (adds due times, reminders, view style). Automatic daily on first launch, plus manual. Pruned to "Backups to Keep".
 - **Restore:** from any listed backup or a file (v1 and v2). The confirmation previews the counts. A **safety backup** of the current data is written first. One transaction with a foreign-key check, so a bad file changes nothing.
-- **Import from Planify:** reads Planify's SQLite database **read-only** (native or Flatpak path, auto-detected) or a Planify backup JSON. The confirmation previews the counts. Mapping:
+- **Import from Planify:** three ways in, all ending in a confirmation that previews the counts (empty backups are refused):
+  1. **Planify's own backups**, listed automatically on the Backups page (newest first, with date and task count), from Planify's `backups/` folder (native and Flatpak paths). Planify writes these daily and from its Backups page.
+  2. **Choose File…**: any Planify backup `.json` or `database.db` (needs the desktop file-picker portal).
+  3. **Drag and drop** a file onto the window. Planify files open the import confirmation; Metis backups open the restore confirmation.
+
+  The database is opened **read-only**. Backup JSON is Planify's `BackupExporter` format: string ids, `labels` as label **names**, `due` as DueDate JSON, priority 4 = highest. Mapping:
   - Planify Inbox → Metis Inbox. Other projects are appended (emoji, colour, favourite, archived, Board/List, subprojects).
   - Sections and tasks. Priority 4→P1 … 1→none. DueDate JSON → date + time (midnight means no time). Completion time, pinned. Subtasks inherit the parent's section.
   - Labels are merged by name. Absolute reminders are kept. Deleted and trashed rows are skipped.
@@ -248,7 +253,7 @@ A 480×640 dialog with a list of pages and back/close buttons. Rows use gpui-com
 | | Use System Accent Color | ⏳ saved only |
 | **Calendar Events** | Show Calendar Events | placeholder |
 | **Quick Add** | Save Last Selected Project, Keep Adding, Keep Task Properties | ✅ |
-| **Backups** | Automatic Daily Backup, Backups to Keep, Location, Create Backup Now, **Restore** (per backup / from file), **Import from Planify** (detected database / file) | ✅ |
+| **Backups** | Automatic Daily Backup, Backups to Keep, Location, Create Backup Now, **Restore** (per backup / from file), **Import from Planify** (detected database, Planify's backup files, any file, or drag & drop) | ✅ |
 
 Summary & Productivity goals (`daily_task_goal`, `weekly_task_goal`) are edited in that dialog, as in Planify.
 
@@ -280,10 +285,10 @@ Root (gpui-component) ── Workspace (single GPUI Entity, Render)
 
 ## 7. Testing
 
-- `nix-shell --run 'cargo test'`: **19 tests**.
+- `nix-shell --run 'cargo test'`: **20 tests** (+1 ignored).
   - Store: seeding, add/complete/delete, due times, subtask cascade, labels, new-task position, move/reorder, explicit and automatic reminders, backup→restore round trip, rejection of bad backups, productivity counts and streak.
   - Parser: dates, weekdays, relative dates, times, smart dates off.
-  - Planify import: a database using Planify's real schema, a backup JSON, and rejection of Metis backups.
+  - Planify import: a database using Planify's real schema, a backup JSON, rejection of Metis backups, and detection of dropped file types. An ignored test (`METIS_PLANIFY_SAMPLES=<dir> cargo test real_planify_backups -- --ignored`) imports real Planify backups into a throwaway store and prints counts only.
 - `cargo clippy --all-targets` is clean.
 - **Manual UI check (headless sway + lavapipe + grim, virtual keyboard and pointer).**
   - v0.2: navigation, inline editing, Quick Add, Scheduled, Quick Find, all Preferences pages, themes, details panel, persistence.
@@ -315,5 +320,5 @@ Root (gpui-component) ── Workspace (single GPUI Entity, Render)
 ## 10. Known limitations and next steps
 - The gpui-component 0.5.1 calendar always starts weeks on Sunday. The Scheduled strip respects the setting.
 - macOS chrome is untested. Linux/Wayland is the only platform tried so far.
-- The real-world Planify import has only been tried on a synthetic database built with Planify's schema.
+- The Planify importer was checked against 8 real Planify backup files (counts of tasks, dates and labels matched the files exactly) and a synthetic database. Drag-and-drop of files from a file manager hasn't been tried in the headless setup.
 - Next: recurrence, Markdown descriptions, command palette, keyboard navigation in lists, packaging, and possibly the move to gpui-component 0.10 / `gpui-pre`.
