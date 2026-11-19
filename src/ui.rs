@@ -56,20 +56,9 @@ pub fn window_button(id: impl Into<ElementId>, name: &str, cx: &App) -> Stateful
         .child(icon(name, px(14.), t.text))
 }
 
-pub fn switch(id: impl Into<ElementId>, on: bool, cx: &App) -> Stateful<Div> {
-    let t = theme(cx);
-    div()
-        .id(id.into())
-        .flex_shrink_0()
-        .w(px(40.))
-        .h(px(22.))
-        .rounded_full()
-        .p(px(2.))
-        .cursor_pointer()
-        .bg(if on { t.accent } else { t.element_active })
-        .flex()
-        .when(on, |d| d.justify_end())
-        .child(div().size(px(18.)).rounded_full().bg(gpui::white()))
+/// gpui-component `Switch`. The surrounding row handles the click.
+pub fn switch(id: impl Into<ElementId>, on: bool, _cx: &App) -> gpui_component::switch::Switch {
+    gpui_component::switch::Switch::new(id).checked(on)
 }
 
 /// Radio indicator.

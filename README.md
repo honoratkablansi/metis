@@ -2,7 +2,9 @@
 Your light private project management system
 
 Metis is a local-first desktop task manager written in Rust with
-[GPUI](https://gpui.rs), the UI framework behind Zed. It follows
+[GPUI](https://gpui.rs), the UI framework behind Zed, and
+[gpui-component](https://github.com/longbridge/gpui-component) for inputs, the
+date picker, switches, buttons and charts. It follows
 [Planify](https://github.com/alainm23/planify)'s layout, feature set and
 preferences, drawn with [Zed](https://github.com/zed-industries/zed)-style
 chrome: a flat side panel, a dense header and a status bar.
@@ -54,13 +56,25 @@ nix-shell --run 'cargo test'
 - **Projects** with sections (collapsible) and subprojects. **Tasks** with
   subtasks, a description, priority P1–P4, a due date, labels and pinning.
 - **Inline task card** (Planify's expanding editor), or a **Task Details**
-  sidebar if you prefer.
+  sidebar if you prefer. A calendar date picker, due times and reminders.
+- **Board view** (`B`): kanban columns per section, with drag and drop.
+- **Drag & drop:** reorder tasks; drop them on sections, projects, Today/Inbox/
+  Pinboard, or a day in Scheduled.
+- **Multi-select** (`Ctrl`/`Shift`-click) with bulk complete, date, priority,
+  labels, move and delete.
+- **Reminders:** explicit or automatic, as desktop notifications.
 - **Quick Add** (`A` or the `+` button) understands natural language:
-  `Pay rent friday p2 #Home @bills`.
+  `Pay rent friday 9am p2 #Home @bills`.
+- **Summary & Productivity:** daily and weekly goals, a streak, a completion
+  chart and a per-project breakdown.
+- **Restore** any backup, and **import from Planify** (its database or a
+  Planify backup file).
 - **Quick Find** (`Ctrl+F` / `Ctrl+K`) searches views, projects, labels and
   tasks.
 - Complete a task with an optional **Undo** toast. **JSON backups** can be
   automatic (daily) or manual.
+- **macOS:** native menu bar with inset traffic lights. Linux/Windows draw
+  Planify-style window buttons.
 - Planify's **keyboard shortcuts** (`F1` lists them).
 
 ## Preferences
@@ -74,18 +88,19 @@ The Preferences dialog (`Ctrl+,`) has the same pages and options as Planify's.
 | General | Run on Startup (writes an XDG autostart entry) | implemented, not yet tested on a real session |
 | General | Run in Background | saved only (needs a tray icon) |
 | Task Settings | completion with undo, default priority, cross out completed, new task position, always show completed subtasks, open in sidebar, single task focus, always show details sidebar | works |
-| Task Settings | complete tone, markdown, spell checking, automatic reminders | saved only |
+| Task Settings | Reminders: enabled + "Automatic reminders" lead time | works |
+| Task Settings | complete tone, markdown, spell checking | saved only |
 | Sidebar | task count, width (or drag the divider), list view for filters, show status bar, views and their order | works |
 | Appearance | follow system, Light / Dark / Dark Blue, accent colour, font size | works |
 | Appearance | use system accent | saved only |
 | Calendar Events, Accounts | | placeholders (Metis is local-only for now) |
 | Quick Add | save last project, keep adding, keep task properties | works |
-| Backups | automatic daily backup, number to keep, location, back up now | works |
+| Backups | automatic daily backup, number to keep, location, back up now, restore (list or file), import from Planify | works |
 
 ## Third-party assets and code
 
 - Icons: [Lucide](https://lucide.dev) (ISC), see `assets/icons/LICENSE`
 - UI font: IBM Plex Sans (SIL OFL 1.1), see `assets/fonts/LICENSE-IBM-Plex.txt`
-- `src/text_input.rs` is adapted from GPUI's `examples/input.rs` (Apache-2.0)
+- UI widgets: gpui-component 0.5.1 (Apache-2.0)
 - `vendor/xattr` is `xattr 0.2.3` (MIT/Apache-2.0) with a one-line patch so
   `gpui 0.2.2` builds against current `libc`

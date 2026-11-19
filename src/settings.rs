@@ -176,6 +176,10 @@ pub struct Settings {
     pub backup_folder: Option<String>,
     pub backup_last_date: Option<String>,
 
+    // Summary & Productivity (Planify: daily/weekly-task-goal)
+    pub daily_task_goal: u32,
+    pub weekly_task_goal: u32,
+
     // Status bar (Zed-style info bar, Metis-specific)
     pub show_status_bar: bool,
 }
@@ -225,6 +229,8 @@ impl Default for Settings {
             backup_max_count: 30,
             backup_folder: None,
             backup_last_date: None,
+            daily_task_goal: 5,
+            weekly_task_goal: 25,
             show_status_bar: true,
         }
     }

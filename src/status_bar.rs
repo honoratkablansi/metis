@@ -30,6 +30,9 @@ impl Workspace {
                 .cursor_pointer()
                 .hover(|s| s.bg(t.element_hover))
         };
+        let today_date = crate::store::today();
+        let done_today = self.store.completed_between(today_date, today_date);
+        let goal = settings.daily_task_goal.max(1) as usize;
         let db_name = Store::db_path()
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -93,6 +96,22 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .gap(px(2.))
+                    .child(
+                        item("sb-goal")
+                            .child(icon(
+                                "target",
+                                px(12.),
+                                if done_today >= goal {
+                                    filter_color("today")
+                                } else {
+                                    t.text_muted
+                                },
+                            ))
+                            .child(format!("{done_today}/{goal} done"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_modal(crate::workspace::Modal::Productivity, window, cx)
+                            })),
+                    )
                     .child(
                         item("sb-db")
                             .child(icon("hard-drive-download", px(12.), t.text_muted))

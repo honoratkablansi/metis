@@ -1,15 +1,19 @@
 //! Metis — your light private project management system.
 //!
-//! Planify's layout and feature set, Zed's window chrome, built with GPUI.
+//! Planify's layout and feature set, Zed's window chrome, built with GPUI and
+//! gpui-component.
 
+mod board;
 mod content;
+mod import;
+mod platform;
 mod preferences;
+mod productivity;
 mod quick_parse;
 mod settings;
 mod sidebar;
 mod status_bar;
 mod store;
-mod text_input;
 mod theme;
 mod ui;
 mod workspace;
@@ -18,8 +22,8 @@ use std::borrow::Cow;
 
 use anyhow::Result;
 use gpui::{
-    App, AppContext, Application, AssetSource, Bounds, SharedString, TitlebarOptions, WindowBounds,
-    WindowDecorations, WindowOptions, px, size,
+    App, AppContext, Application, AssetSource, Bounds, Focusable, SharedString, WindowBounds,
+    WindowOptions, px, size,
 };
 use rust_embed::RustEmbed;
 
@@ -28,6 +32,7 @@ use crate::store::Store;
 use crate::theme::Theme;
 use crate::workspace::Workspace;
 
+/// Lucide icons (ours and the ones gpui-component asks for) plus fonts.
 #[derive(RustEmbed)]
 #[folder = "assets"]
 #[include = "icons/*.svg"]
@@ -64,6 +69,8 @@ fn main() {
     Application::new()
         .with_assets(Assets)
         .run(move |cx: &mut App| {
+            gpui_component::init(cx);
+
             // Bundle IBM Plex Sans (Zed's UI typeface) so weights render the same
             // everywhere, independent of the system's (often variable) fonts.
             let fonts: Vec<Cow<'static, [u8]>> = Assets::iter()
@@ -77,19 +84,15 @@ fn main() {
             let settings = Settings::load();
             cx.set_global(Theme::from_settings(&settings, None));
             cx.set_global(settings);
-            cx.bind_keys(text_input::bindings());
             cx.bind_keys(workspace::bindings());
+            platform::install_menus(cx);
 
             let bounds = Bounds::centered(None, size(px(1180.), px(760.)), cx);
             let window = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("Metis".into()),
-                        appears_transparent: true,
-                        traffic_light_position: None,
-                    }),
-                    window_decorations: Some(WindowDecorations::Client),
+                    titlebar: Some(platform::titlebar_options()),
+                    window_decorations: platform::window_decorations(),
                     window_min_size: Some(size(px(640.), px(420.))),
                     app_id: Some("dev.metis.Metis".into()),
                     ..Default::default()
@@ -97,9 +100,9 @@ fn main() {
                 |window, cx| {
                     Theme::sync(window, cx);
                     let view = cx.new(|cx| Workspace::new(store, window, cx));
-                    let handle = gpui::Focusable::focus_handle(view.read(cx), cx);
+                    let handle = view.read(cx).focus_handle(cx);
                     window.focus(&handle);
-                    view
+                    cx.new(|cx| gpui_component::Root::new(view, window, cx))
                 },
             );
             if let Err(err) = window {

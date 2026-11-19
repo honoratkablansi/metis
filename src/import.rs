@@ -1,0 +1,695 @@
+//! Import from Planify.
+//!
+//! Two sources are supported:
+//! - Planify's SQLite database (`~/.local/share/io.github.alainm23.planify/database.db`,
+//!   or the Flatpak equivalent), opened **read-only**;
+//! - a Planify backup file (JSON written by Planify's Backups page).
+//!
+//! Both are normalised into [`PlanifyData`] and then inserted in one
+//! transaction. Planify ids are strings; Metis assigns new integer ids.
+//! Planify's Inbox merges into the Metis Inbox; every other project is added.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context as _, Result, bail};
+use rusqlite::{Connection, OpenFlags, params};
+
+use crate::store::{Id, Store, format_due, now_string, parse_due};
+
+#[derive(Debug, Default)]
+pub struct PlanifyData {
+    pub labels: Vec<PLabel>,
+    pub projects: Vec<PProject>,
+    pub sections: Vec<PSection>,
+    pub items: Vec<PItem>,
+    pub reminders: Vec<PReminder>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct PLabel {
+    pub id: String,
+    pub name: String,
+    pub color: String,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct PProject {
+    pub id: String,
+    pub name: String,
+    pub color: String,
+    pub emoji: String,
+    pub description: String,
+    pub parent_id: String,
+    pub child_order: i64,
+    pub inbox: bool,
+    pub archived: bool,
+    pub favorite: bool,
+    pub collapsed: bool,
+    pub board: bool,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct PSection {
+    pub id: String,
+    pub project_id: String,
+    pub name: String,
+    pub order: i64,
+    pub collapsed: bool,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct PItem {
+    pub id: String,
+    pub project_id: String,
+    pub section_id: String,
+    pub parent_id: String,
+    pub content: String,
+    pub description: String,
+    /// Planify's stored priority: 4 = highest … 1 = none.
+    pub priority: i64,
+    /// Raw `due` value: Planify's DueDate JSON (or a bare date string).
+    pub due: String,
+    pub added_at: String,
+    pub completed_at: String,
+    pub child_order: i64,
+    pub checked: bool,
+    pub pinned: bool,
+    /// Label references: ids (database) or names (backup).
+    pub labels: Vec<String>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct PReminder {
+    pub item_id: String,
+    pub due: String,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ImportReport {
+    pub projects: usize,
+    pub sections: usize,
+    pub tasks: usize,
+    pub labels: usize,
+    pub reminders: usize,
+}
+
+impl std::fmt::Display for ImportReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} projects, {} sections, {} tasks, {} labels, {} reminders",
+            self.projects, self.sections, self.tasks, self.labels, self.reminders
+        )
+    }
+}
+
+/// Default locations of Planify's database (native, then Flatpak).
+pub fn planify_db_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(data) = dirs::data_dir() {
+        out.push(data.join("io.github.alainm23.planify").join("database.db"));
+    }
+    if let Some(home) = dirs::home_dir() {
+        out.push(home.join(
+            ".var/app/io.github.alainm23.planify/data/io.github.alainm23.planify/database.db",
+        ));
+    }
+    out
+}
+
+pub fn find_planify_db() -> Option<PathBuf> {
+    planify_db_candidates().into_iter().find(|p| p.is_file())
+}
+
+/// Extract the `date` field from Planify's DueDate JSON (or accept a bare date).
+fn due_date_string(raw: &str) -> String {
+    let raw = raw.trim();
+    if raw.starts_with('{') {
+        serde_json::from_str::<serde_json::Value>(raw)
+            .ok()
+            .and_then(|v| v.get("date").and_then(|d| d.as_str()).map(String::from))
+            .unwrap_or_default()
+    } else {
+        raw.to_string()
+    }
+}
+
+/// Planify writes midnight for date-only dues; treat 00:00 as "no time".
+fn convert_due(raw: &str) -> Option<String> {
+    let (date, time) = parse_due(&due_date_string(raw));
+    let time = time.filter(|t| *t != chrono::NaiveTime::MIN);
+    format_due(date, time)
+}
+
+/// Keep `YYYY-MM-DDTHH:MM:SS`, dropping any timezone suffix.
+fn convert_datetime(raw: &str) -> Option<String> {
+    let raw = raw.trim().replace(' ', "T");
+    if raw.len() >= 19
+        && chrono::NaiveDateTime::parse_from_str(&raw[..19], "%Y-%m-%dT%H:%M:%S").is_ok()
+    {
+        Some(raw[..19].to_string())
+    } else if raw.len() >= 10 && chrono::NaiveDate::parse_from_str(&raw[..10], "%Y-%m-%d").is_ok() {
+        Some(format!("{}T00:00:00", &raw[..10]))
+    } else {
+        None
+    }
+}
+
+// ----- readers ----------------------------------------------------------------
+
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    Ok(conn
+        .prepare(&format!(
+            "SELECT 1 FROM pragma_table_info('{table}') WHERE name=?1"
+        ))?
+        .exists([column])?)
+}
+
+/// Read a Planify database without modifying it.
+pub fn read_planify_db(path: &Path) -> Result<PlanifyData> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| format!("opening {}", path.display()))?;
+    let tables: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type='table'")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for t in ["Projects", "Items", "Labels", "Sections"] {
+        if !tables.iter().any(|x| x == t) {
+            bail!(
+                "{} is not a Planify database (missing table {t})",
+                path.display()
+            );
+        }
+    }
+    let text = |r: &rusqlite::Row, i: usize| -> rusqlite::Result<String> {
+        Ok(r.get::<_, Option<String>>(i)?.unwrap_or_default())
+    };
+    let int = |r: &rusqlite::Row, i: usize| -> rusqlite::Result<i64> {
+        Ok(r.get::<_, Option<i64>>(i)?.unwrap_or(0))
+    };
+
+    let labels = conn
+        .prepare("SELECT id,name,color FROM Labels WHERE COALESCE(is_deleted,0)=0")?
+        .query_map([], |r| {
+            Ok(PLabel {
+                id: text(r, 0)?,
+                name: text(r, 1)?,
+                color: text(r, 2)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let projects = conn
+        .prepare(
+            "SELECT id,name,color,emoji,description,parent_id,child_order,inbox_project,is_archived,is_favorite,collapsed,view_style
+             FROM Projects WHERE COALESCE(is_deleted,0)=0",
+        )?
+        .query_map([], |r| {
+            Ok(PProject {
+                id: text(r, 0)?,
+                name: text(r, 1)?,
+                color: text(r, 2)?,
+                emoji: text(r, 3)?,
+                description: text(r, 4)?,
+                parent_id: text(r, 5)?,
+                child_order: int(r, 6)?,
+                inbox: int(r, 7)? != 0,
+                archived: int(r, 8)? != 0,
+                favorite: int(r, 9)? != 0,
+                collapsed: int(r, 10)? != 0,
+                board: text(r, 11)?.to_lowercase().contains("board"),
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let sections = conn
+        .prepare(
+            "SELECT id,project_id,name,section_order,collapsed FROM Sections
+             WHERE COALESCE(is_deleted,0)=0 AND COALESCE(is_archived,0)=0",
+        )?
+        .query_map([], |r| {
+            Ok(PSection {
+                id: text(r, 0)?,
+                project_id: text(r, 1)?,
+                name: text(r, 2)?,
+                order: int(r, 3)?,
+                collapsed: int(r, 4)? != 0,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let trash = if has_column(&conn, "Items", "is_trash")? {
+        "AND COALESCE(is_trash,0)=0"
+    } else {
+        ""
+    };
+    let items = conn
+        .prepare(&format!(
+            "SELECT id,project_id,section_id,parent_id,content,description,priority,due,added_at,completed_at,child_order,checked,pinned,labels
+             FROM Items WHERE COALESCE(is_deleted,0)=0 {trash}"
+        ))?
+        .query_map([], |r| {
+            Ok(PItem {
+                id: text(r, 0)?,
+                project_id: text(r, 1)?,
+                section_id: text(r, 2)?,
+                parent_id: text(r, 3)?,
+                content: text(r, 4)?,
+                description: text(r, 5)?,
+                priority: int(r, 6)?,
+                due: text(r, 7)?,
+                added_at: text(r, 8)?,
+                completed_at: text(r, 9)?,
+                child_order: int(r, 10)?,
+                checked: int(r, 11)? != 0,
+                pinned: int(r, 12)? != 0,
+                labels: text(r, 13)?.split(';').filter(|s| !s.is_empty()).map(String::from).collect(),
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let reminders = if tables.iter().any(|t| t == "Reminders") {
+        conn.prepare("SELECT item_id,due FROM Reminders WHERE COALESCE(is_deleted,0)=0")?
+            .query_map([], |r| {
+                Ok(PReminder {
+                    item_id: text(r, 0)?,
+                    due: text(r, 1)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?
+    } else {
+        Vec::new()
+    };
+    Ok(PlanifyData {
+        labels,
+        projects,
+        sections,
+        items,
+        reminders,
+    })
+}
+
+/// Read a Planify backup (JSON).
+pub fn read_planify_backup(json: &serde_json::Value) -> Result<PlanifyData> {
+    if json.get("items").is_none() || json.get("projects").is_none() || json.get("app").is_some() {
+        bail!("not a Planify backup file");
+    }
+    let arr = |key: &str| {
+        json.get(key)
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
+    };
+    let s = |v: &serde_json::Value, k: &str| match v.get(k) {
+        Some(serde_json::Value::String(x)) => x.clone(),
+        Some(serde_json::Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    };
+    let i = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_i64()).unwrap_or(0);
+    let b = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_bool()).unwrap_or(false);
+    let live = |v: &serde_json::Value| !b(v, "is_deleted") && !b(v, "is_trash");
+
+    let labels = arr("labels")
+        .iter()
+        .filter(|v| live(v))
+        .map(|v| PLabel {
+            id: s(v, "id"),
+            name: s(v, "name"),
+            color: s(v, "color"),
+        })
+        .collect();
+    let projects = arr("projects")
+        .iter()
+        .filter(|v| live(v))
+        .map(|v| PProject {
+            id: s(v, "id"),
+            name: s(v, "name"),
+            color: s(v, "color"),
+            emoji: s(v, "emoji"),
+            description: s(v, "description"),
+            parent_id: s(v, "parent_id"),
+            child_order: i(v, "child_order"),
+            inbox: b(v, "inbox_project"),
+            archived: b(v, "is_archived"),
+            favorite: b(v, "is_favorite"),
+            collapsed: b(v, "collapsed"),
+            board: s(v, "view_style").to_lowercase().contains("board"),
+        })
+        .collect();
+    let sections = arr("sections")
+        .iter()
+        .filter(|v| live(v) && !b(v, "is_archived"))
+        .map(|v| PSection {
+            id: s(v, "id"),
+            project_id: s(v, "project_id"),
+            name: s(v, "name"),
+            order: i(v, "section_order"),
+            collapsed: b(v, "collapsed") || b(v, "is_collapsed"),
+        })
+        .collect();
+    let items = arr("items")
+        .iter()
+        .filter(|v| live(v))
+        .map(|v| PItem {
+            id: s(v, "id"),
+            project_id: s(v, "project_id"),
+            section_id: s(v, "section_id"),
+            parent_id: s(v, "parent_id"),
+            content: s(v, "content"),
+            description: s(v, "description"),
+            priority: i(v, "priority"),
+            due: s(v, "due"),
+            added_at: s(v, "added_at"),
+            completed_at: s(v, "completed_at"),
+            child_order: i(v, "child_order"),
+            checked: b(v, "checked"),
+            pinned: b(v, "pinned"),
+            labels: v
+                .get("labels")
+                .and_then(|l| l.as_array())
+                .map(|l| {
+                    l.iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        })
+        .collect();
+    Ok(PlanifyData {
+        labels,
+        projects,
+        sections,
+        items,
+        reminders: Vec::new(),
+    })
+}
+
+/// Detect the format of `path` and read it.
+pub fn read_planify_file(path: &Path) -> Result<PlanifyData> {
+    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    if bytes.starts_with(b"SQLite format 3\0") {
+        read_planify_db(path)
+    } else {
+        let json: serde_json::Value = serde_json::from_slice(&bytes)
+            .context("file is neither a Planify database nor JSON")?;
+        read_planify_backup(&json)
+    }
+}
+
+// ----- writer -------------------------------------------------------------------
+
+/// Insert `data` into the Metis store in one transaction.
+pub fn apply(store: &mut Store, data: &PlanifyData) -> Result<ImportReport> {
+    let inbox = store.inbox_id();
+    let mut report = ImportReport::default();
+    let tx = store.conn.transaction()?;
+
+    // Labels merge by name.
+    let mut label_by_ref: HashMap<String, Id> = HashMap::new();
+    for l in &data.labels {
+        if l.name.trim().is_empty() {
+            continue;
+        }
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO labels (name,color) VALUES (?1,?2)",
+            params![
+                l.name.trim(),
+                if l.color.is_empty() {
+                    "charcoal"
+                } else {
+                    &l.color
+                }
+            ],
+        )?;
+        report.labels += inserted;
+        let id: Id = tx.query_row(
+            "SELECT id FROM labels WHERE name=?1",
+            [l.name.trim()],
+            |r| r.get(0),
+        )?;
+        label_by_ref.insert(l.id.clone(), id);
+        label_by_ref.insert(l.name.trim().to_string(), id);
+    }
+
+    // Projects: Planify's Inbox → Metis Inbox; others appended after existing ones.
+    let mut project_map: HashMap<String, Id> = HashMap::new();
+    let base_order: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(child_order),0) FROM projects",
+        [],
+        |r| r.get(0),
+    )?;
+    let mut projects = data.projects.clone();
+    projects.sort_by_key(|p| p.child_order);
+    for (ix, p) in projects.iter().enumerate() {
+        if p.inbox {
+            project_map.insert(p.id.clone(), inbox);
+            continue;
+        }
+        tx.execute(
+            "INSERT INTO projects (name,description,color,emoji,child_order,is_favorite,is_archived,collapsed,view_style)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![
+                if p.name.is_empty() { "Untitled" } else { &p.name },
+                p.description,
+                if p.color.is_empty() { "blue" } else { &p.color },
+                p.emoji,
+                base_order + 1 + ix as i64,
+                p.favorite,
+                p.archived,
+                p.collapsed,
+                if p.board { "board" } else { "list" }
+            ],
+        )?;
+        project_map.insert(p.id.clone(), tx.last_insert_rowid());
+        report.projects += 1;
+    }
+    for p in projects
+        .iter()
+        .filter(|p| !p.inbox && !p.parent_id.is_empty())
+    {
+        if let (Some(id), Some(parent)) = (project_map.get(&p.id), project_map.get(&p.parent_id))
+            && parent != &inbox
+        {
+            tx.execute(
+                "UPDATE projects SET parent_id=?2 WHERE id=?1",
+                params![id, parent],
+            )?;
+        }
+    }
+
+    let mut section_map: HashMap<String, Id> = HashMap::new();
+    for s in &data.sections {
+        let Some(project) = project_map.get(&s.project_id) else {
+            continue;
+        };
+        tx.execute(
+            "INSERT INTO sections (project_id,name,section_order,collapsed) VALUES (?1,?2,?3,?4)",
+            params![project, s.name, s.order, s.collapsed],
+        )?;
+        section_map.insert(s.id.clone(), tx.last_insert_rowid());
+        report.sections += 1;
+    }
+
+    let mut item_map: HashMap<String, Id> = HashMap::new();
+    for it in &data.items {
+        let project = project_map.get(&it.project_id).copied().unwrap_or(inbox);
+        let section = section_map.get(&it.section_id).copied();
+        let priority = (5 - it.priority.clamp(1, 4)).clamp(1, 4);
+        let completed_at = if it.checked {
+            convert_datetime(&it.completed_at).or_else(|| Some(now_string()))
+        } else {
+            None
+        };
+        tx.execute(
+            "INSERT INTO items (project_id,section_id,content,description,priority,due,pinned,checked,completed_at,added_at,child_order)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            params![
+                project,
+                section,
+                it.content,
+                it.description,
+                priority,
+                convert_due(&it.due),
+                it.pinned,
+                it.checked,
+                completed_at,
+                convert_datetime(&it.added_at).unwrap_or_else(now_string),
+                it.child_order
+            ],
+        )?;
+        let id = tx.last_insert_rowid();
+        item_map.insert(it.id.clone(), id);
+        report.tasks += 1;
+        for l in &it.labels {
+            if let Some(label) = label_by_ref.get(l) {
+                tx.execute(
+                    "INSERT OR IGNORE INTO item_labels (item_id,label_id) VALUES (?1,?2)",
+                    params![id, label],
+                )?;
+            }
+        }
+    }
+    // Subtasks: link to parents and inherit the parent's project/section.
+    for it in data.items.iter().filter(|i| !i.parent_id.is_empty()) {
+        if let (Some(id), Some(parent)) = (item_map.get(&it.id), item_map.get(&it.parent_id)) {
+            tx.execute(
+                "UPDATE items SET parent_id=?2,
+                   project_id=(SELECT project_id FROM items WHERE id=?2),
+                   section_id=(SELECT section_id FROM items WHERE id=?2)
+                 WHERE id=?1",
+                params![id, parent],
+            )?;
+        }
+    }
+    for r in &data.reminders {
+        let Some(item) = item_map.get(&r.item_id) else {
+            continue;
+        };
+        let (date, time) = parse_due(&due_date_string(&r.due));
+        if let (Some(d), Some(t)) = (date, time) {
+            tx.execute(
+                "INSERT INTO reminders (item_id,remind_at) VALUES (?1,?2)",
+                params![item, d.and_time(t).format("%Y-%m-%dT%H:%M:%S").to_string()],
+            )?;
+            report.reminders += 1;
+        }
+    }
+    tx.commit()?;
+    store.reload()?;
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store() -> Store {
+        Store::open(Connection::open_in_memory().unwrap()).unwrap()
+    }
+
+    /// A miniature Planify database using Planify's real column names.
+    fn planify_db(path: &Path) {
+        let c = Connection::open(path).unwrap();
+        c.execute_batch(
+            r#"
+            CREATE TABLE Projects (id TEXT PRIMARY KEY, name TEXT, color TEXT, backend_type TEXT, inbox_project INTEGER,
+              team_inbox INTEGER, child_order INTEGER, is_deleted INTEGER, is_archived INTEGER, is_favorite INTEGER,
+              shared INTEGER, view_style TEXT, sort_order INTEGER, parent_id TEXT, collapsed INTEGER, icon_style TEXT,
+              emoji TEXT, show_completed INTEGER, description TEXT, due_date TEXT);
+            CREATE TABLE Sections (id TEXT PRIMARY KEY, name TEXT, archived_at TEXT, added_at TEXT, project_id TEXT,
+              section_order INTEGER, collapsed INTEGER, is_deleted INTEGER, is_archived INTEGER, color TEXT,
+              description TEXT, hidded INTEGER);
+            CREATE TABLE Items (id TEXT PRIMARY KEY, content TEXT, description TEXT, due TEXT, added_at TEXT,
+              completed_at TEXT, updated_at TEXT, section_id TEXT, project_id TEXT, parent_id TEXT, priority INTEGER,
+              child_order INTEGER, checked INTEGER, is_deleted INTEGER, day_order INTEGER, collapsed INTEGER,
+              pinned INTEGER, labels TEXT, extra_data TEXT, item_type TEXT, is_trash INTEGER);
+            CREATE TABLE Labels (id TEXT PRIMARY KEY, name TEXT, color TEXT, item_order INTEGER, is_deleted INTEGER,
+              is_favorite INTEGER, backend_type TEXT, source_id TEXT);
+            CREATE TABLE Reminders (id TEXT PRIMARY KEY, notify_uid INTEGER, item_id TEXT, service TEXT, type TEXT,
+              due TEXT, mm_offset INTEGER, is_deleted INTEGER, fired_at TEXT);
+            INSERT INTO Projects VALUES ('in','Inbox','blue','LOCAL',1,0,0,0,0,0,0,'LIST',0,'',0,'','',0,'','');
+            INSERT INTO Projects VALUES ('p1','Home','green','LOCAL',0,0,1,0,0,1,0,'BOARD',0,'',0,'','🏠',0,'Chores','');
+            INSERT INTO Projects VALUES ('p2','Garden','teal','LOCAL',0,0,2,0,0,0,0,'LIST',0,'p1',0,'','',0,'','');
+            INSERT INTO Projects VALUES ('gone','Deleted','red','LOCAL',0,0,3,1,0,0,0,'LIST',0,'',0,'','',0,'','');
+            INSERT INTO Sections VALUES ('s1','Kitchen','','', 'p1',0,0,0,0,'','',0);
+            INSERT INTO Labels VALUES ('l1','urgent','red',0,0,0,'LOCAL','');
+            INSERT INTO Items VALUES ('i1','Buy milk','2L','{"date":"2026-11-20T00:00:00","is_recurring":false}','2026-11-01T10:00:00+0100','','', '', 'in','',4,0,0,0,0,0,1,'l1','','TASK',0);
+            INSERT INTO Items VALUES ('i2','Clean oven','','{"date":"2026-11-21T18:30:00"}','2026-11-01T10:00:00','','', 's1','p1','',1,0,0,0,0,0,0,'','','TASK',0);
+            INSERT INTO Items VALUES ('i3','Buy cleaner','','{"date":""}','2026-11-01T10:00:00','2026-11-02T09:00:00','', '', 'p1','i2',3,0,1,0,0,0,0,'','','TASK',0);
+            INSERT INTO Items VALUES ('i4','In trash','','','','','', '', 'in','',1,0,0,0,0,0,0,'','','TASK',1);
+            INSERT INTO Reminders VALUES ('r1',0,'i2','','ABSOLUTE','{"date":"2026-11-21T18:00:00"}',0,0,'');
+            "#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn imports_planify_database() {
+        let dir = std::env::temp_dir().join(format!("metis-import-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("database.db");
+        let _ = std::fs::remove_file(&path);
+        planify_db(&path);
+
+        let mut s = store();
+        let inbox_before = s.open_count(s.inbox_id());
+        let data = read_planify_file(&path).unwrap();
+        let report = apply(&mut s, &data).unwrap();
+        assert_eq!(
+            report,
+            ImportReport {
+                projects: 2,
+                sections: 1,
+                tasks: 3,
+                labels: 1,
+                reminders: 1
+            }
+        );
+
+        let milk = s.items.iter().find(|i| i.content == "Buy milk").unwrap();
+        assert_eq!(
+            milk.project_id,
+            s.inbox_id(),
+            "Planify Inbox merges into Metis Inbox"
+        );
+        assert_eq!(milk.priority, 1, "Planify priority 4 is P1");
+        assert_eq!(milk.due.unwrap().to_string(), "2026-11-20");
+        assert_eq!(milk.due_time, None, "midnight means no time");
+        assert!(milk.pinned);
+        assert_eq!(s.label(milk.labels[0]).unwrap().name, "urgent");
+        assert_eq!(s.open_count(s.inbox_id()), inbox_before + 1);
+
+        let home = s.projects.iter().find(|p| p.name == "Home").unwrap();
+        assert_eq!(home.emoji, "🏠");
+        assert_eq!(home.view_style, crate::store::ViewStyle::Board);
+        let garden = s.projects.iter().find(|p| p.name == "Garden").unwrap();
+        assert_eq!(garden.parent_id, Some(home.id));
+        assert!(!s.projects.iter().any(|p| p.name == "Deleted"));
+
+        let oven = s.items.iter().find(|i| i.content == "Clean oven").unwrap();
+        assert_eq!(oven.priority, 4);
+        assert_eq!(oven.due_time.unwrap().to_string(), "18:30:00");
+        assert_eq!(s.section(oven.section_id.unwrap()).unwrap().name, "Kitchen");
+        assert_eq!(s.reminders_of(oven.id).len(), 1);
+        let cleaner = s.items.iter().find(|i| i.content == "Buy cleaner").unwrap();
+        assert_eq!(cleaner.parent_id, Some(oven.id));
+        assert_eq!(cleaner.section_id, oven.section_id);
+        assert!(cleaner.checked);
+        assert_eq!(cleaner.completed_at.as_deref(), Some("2026-11-02T09:00:00"));
+        assert!(!s.items.iter().any(|i| i.content == "In trash"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn imports_planify_backup_json() {
+        let json = serde_json::json!({
+            "version": "2.0", "date": "2026-11-18",
+            "labels": [{"id": "l1", "name": "work", "color": "blue", "is_deleted": false}],
+            "projects": [
+                {"id": "in", "name": "Inbox", "inbox_project": true, "is_deleted": false},
+                {"id": "p", "name": "Work", "color": "red", "is_deleted": false, "view_style": "LIST"}
+            ],
+            "sections": [],
+            "items": [
+                {"id": "a", "content": "Report", "project_id": "p", "section_id": null, "parent_id": null,
+                 "priority": 3, "due": "{\"date\":\"2026-12-01T00:00:00\"}", "checked": false,
+                 "is_deleted": false, "labels": ["work"], "added_at": "2026-11-18T08:00:00"}
+            ]
+        });
+        let mut s = store();
+        let data = read_planify_backup(&json).unwrap();
+        let report = apply(&mut s, &data).unwrap();
+        assert_eq!(report.tasks, 1);
+        let item = s.items.iter().find(|i| i.content == "Report").unwrap();
+        assert_eq!(item.priority, 2);
+        assert_eq!(s.project(item.project_id).unwrap().name, "Work");
+        assert_eq!(
+            s.label(item.labels[0]).unwrap().name,
+            "work",
+            "existing label reused by name"
+        );
+    }
+
+    #[test]
+    fn rejects_metis_backup_as_planify() {
+        let s = store();
+        assert!(read_planify_backup(&s.to_backup_json()).is_err());
+    }
+}

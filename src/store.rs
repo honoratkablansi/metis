@@ -1,17 +1,43 @@
 //! Local data store.
 //!
 //! Same object model as Planify (`core/Objects`): projects (nestable), sections,
-//! items (tasks, nestable as subtasks) and labels. Everything lives in a single
-//! SQLite file; the whole dataset is cached in memory and every mutation is
-//! written through immediately.
+//! items (tasks, nestable as subtasks), labels and reminders. Everything lives
+//! in a single SQLite file; the whole dataset is cached in memory and every
+//! mutation is written through immediately.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, Result};
-use chrono::{Local, NaiveDate};
-use rusqlite::{Connection, params};
+use anyhow::{Context as _, Result, bail};
+use chrono::{Duration, Local, NaiveDate, NaiveDateTime, NaiveTime};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 
 pub type Id = i64;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ViewStyle {
+    #[default]
+    List,
+    Board,
+}
+
+impl ViewStyle {
+    fn as_str(self) -> &'static str {
+        match self {
+            ViewStyle::List => "list",
+            ViewStyle::Board => "board",
+        }
+    }
+
+    fn parse(s: &str) -> Self {
+        if s == "board" {
+            ViewStyle::Board
+        } else {
+            ViewStyle::List
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Project {
@@ -26,6 +52,7 @@ pub struct Project {
     pub is_favorite: bool,
     pub is_archived: bool,
     pub collapsed: bool,
+    pub view_style: ViewStyle,
 }
 
 #[derive(Clone, Debug)]
@@ -45,10 +72,11 @@ pub struct Item {
     pub parent_id: Option<Id>,
     pub content: String,
     pub description: String,
-    /// 1 (highest) – 4 (none), like Planify/Todoist.
+    /// 1 (highest) – 4 (none), like Planify's UI.
     pub priority: u8,
-    /// Due date, `YYYY-MM-DD`.
     pub due: Option<NaiveDate>,
+    /// Optional time of day for `due`.
+    pub due_time: Option<NaiveTime>,
     pub pinned: bool,
     pub checked: bool,
     pub completed_at: Option<String>,
@@ -57,11 +85,49 @@ pub struct Item {
     pub labels: Vec<Id>,
 }
 
+impl Item {
+    pub fn due_datetime(&self) -> Option<NaiveDateTime> {
+        Some(self.due?.and_time(self.due_time?))
+    }
+
+    pub fn completed_date(&self) -> Option<NaiveDate> {
+        let s = self.completed_at.as_deref()?;
+        NaiveDate::parse_from_str(s.get(..10)?, "%Y-%m-%d").ok()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Label {
     pub id: Id,
     pub name: String,
     pub color: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Reminder {
+    pub id: Id,
+    pub item_id: Id,
+    pub remind_at: NaiveDateTime,
+    pub fired: bool,
+}
+
+/// A reminder that is due now.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DueReminder {
+    /// An explicit reminder row.
+    Explicit { reminder_id: Id, item_id: Id },
+    /// "Automatic reminders": derived from the task's due date and time.
+    Automatic { item_id: Id, due: NaiveDateTime },
+}
+
+impl DueReminder {
+    pub fn item_id(&self) -> Id {
+        match self {
+            DueReminder::Explicit { item_id, .. } | DueReminder::Automatic { item_id, .. } => {
+                *item_id
+            }
+        }
+    }
 }
 
 /// Arguments for [`Store::add_item`].
@@ -72,8 +138,9 @@ pub struct NewItem<'a> {
     pub content: &'a str,
     pub priority: u8,
     pub due: Option<NaiveDate>,
+    pub due_time: Option<NaiveTime>,
     pub labels: &'a [Id],
-    /// Insert before existing items ("New Task Position: Start").
+    /// Insert before existing siblings ("New Task Position: Start").
     pub at_start: bool,
 }
 
@@ -87,6 +154,7 @@ impl<'a> NewItem<'a> {
             content,
             priority: 4,
             due: None,
+            due_time: None,
             labels: &[],
             at_start: false,
         }
@@ -97,20 +165,47 @@ impl<'a> NewItem<'a> {
 type SeedRow<'a> = (Option<Id>, &'a str, &'a str, u8, Option<String>, bool);
 
 pub struct Store {
-    conn: Connection,
+    pub(crate) conn: Connection,
     pub projects: Vec<Project>,
     pub sections: Vec<Section>,
     pub items: Vec<Item>,
     pub labels: Vec<Label>,
+    pub reminders: Vec<Reminder>,
 }
 
 pub fn today() -> NaiveDate {
     Local::now().date_naive()
 }
 
-fn now_string() -> String {
+pub fn now() -> NaiveDateTime {
+    Local::now().naive_local()
+}
+
+pub(crate) fn now_string() -> String {
     Local::now().format("%Y-%m-%dT%H:%M:%S").to_string()
 }
+
+pub(crate) fn format_due(date: Option<NaiveDate>, time: Option<NaiveTime>) -> Option<String> {
+    date.map(|d| match time {
+        Some(t) => format!("{}T{}", d.format("%Y-%m-%d"), t.format("%H:%M")),
+        None => d.format("%Y-%m-%d").to_string(),
+    })
+}
+
+/// Parse `YYYY-MM-DD`, `YYYY-MM-DDTHH:MM[:SS]` or `YYYY-MM-DD HH:MM[:SS]`.
+pub(crate) fn parse_due(s: &str) -> (Option<NaiveDate>, Option<NaiveTime>) {
+    let s = s.trim();
+    let date = s
+        .get(..10)
+        .and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok());
+    let time = s
+        .get(11..16)
+        .filter(|_| date.is_some())
+        .and_then(|t| NaiveTime::parse_from_str(t, "%H:%M").ok());
+    (date, time)
+}
+
+const DT_FMT: &str = "%Y-%m-%dT%H:%M:%S";
 
 impl Store {
     pub fn data_dir() -> PathBuf {
@@ -183,14 +278,37 @@ impl Store {
                 item_id INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
                 label_id INTEGER NOT NULL REFERENCES labels(id) ON DELETE CASCADE,
                 PRIMARY KEY (item_id, label_id)
+             );
+             CREATE TABLE IF NOT EXISTS reminders (
+                id INTEGER PRIMARY KEY,
+                item_id INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+                remind_at TEXT NOT NULL,
+                fired INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE IF NOT EXISTS auto_reminders_fired (
+                item_id INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+                due TEXT NOT NULL,
+                PRIMARY KEY (item_id, due)
              );",
         )?;
+        // Migrations for databases created by earlier versions.
+        let has_view_style: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('projects') WHERE name='view_style'")?
+            .exists([])?;
+        if !has_view_style {
+            conn.execute(
+                "ALTER TABLE projects ADD COLUMN view_style TEXT NOT NULL DEFAULT 'list'",
+                [],
+            )?;
+        }
+
         let mut store = Store {
             conn,
             projects: vec![],
             sections: vec![],
             items: vec![],
             labels: vec![],
+            reminders: vec![],
         };
         store.reload()?;
         if !store.projects.iter().any(|p| p.is_inbox) {
@@ -200,9 +318,9 @@ impl Store {
         Ok(store)
     }
 
-    fn reload(&mut self) -> Result<()> {
+    pub(crate) fn reload(&mut self) -> Result<()> {
         let mut stmt = self.conn.prepare(
-            "SELECT id,name,description,color,emoji,parent_id,child_order,is_inbox,is_favorite,is_archived,collapsed
+            "SELECT id,name,description,color,emoji,parent_id,child_order,is_inbox,is_favorite,is_archived,collapsed,view_style
              FROM projects ORDER BY child_order, id",
         )?;
         self.projects = stmt
@@ -219,6 +337,7 @@ impl Store {
                     is_favorite: r.get(8)?,
                     is_archived: r.get(9)?,
                     collapsed: r.get(10)?,
+                    view_style: ViewStyle::parse(&r.get::<_, String>(11)?),
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -247,6 +366,7 @@ impl Store {
         let mut items: Vec<Item> = stmt
             .query_map([], |r| {
                 let due: Option<String> = r.get(7)?;
+                let (due, due_time) = due.as_deref().map(parse_due).unwrap_or((None, None));
                 Ok(Item {
                     id: r.get(0)?,
                     project_id: r.get(1)?,
@@ -255,9 +375,8 @@ impl Store {
                     content: r.get(4)?,
                     description: r.get(5)?,
                     priority: r.get::<_, i64>(6)?.clamp(1, 4) as u8,
-                    due: due.and_then(|d| {
-                        NaiveDate::parse_from_str(&d[..10.min(d.len())], "%Y-%m-%d").ok()
-                    }),
+                    due,
+                    due_time,
                     pinned: r.get(8)?,
                     checked: r.get(9)?,
                     completed_at: r.get(10)?,
@@ -295,6 +414,27 @@ impl Store {
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
+        drop(stmt);
+
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id,item_id,remind_at,fired FROM reminders ORDER BY remind_at")?;
+        self.reminders = stmt
+            .query_map([], |r| {
+                let at: String = r.get(2)?;
+                Ok((r.get(0)?, r.get(1)?, at, r.get(3)?))
+            })?
+            .collect::<rusqlite::Result<Vec<(Id, Id, String, bool)>>>()?
+            .into_iter()
+            .filter_map(|(id, item_id, at, fired)| {
+                Some(Reminder {
+                    id,
+                    item_id,
+                    remind_at: NaiveDateTime::parse_from_str(&at, DT_FMT).ok()?,
+                    fired,
+                })
+            })
+            .collect();
         Ok(())
     }
 
@@ -318,7 +458,10 @@ impl Store {
             [meet],
         )?;
         let tune = tx.last_insert_rowid();
-        tx.execute("INSERT INTO sections (project_id,name,section_order) VALUES (?1,'Boost your productivity',1)", [meet])?;
+        tx.execute(
+            "INSERT INTO sections (project_id,name,section_order) VALUES (?1,'Boost your productivity',1)",
+            [meet],
+        )?;
         let boost = tx.last_insert_rowid();
         for (name, color) in [("work", "blue"), ("home", "green"), ("errand", "orange")] {
             tx.execute(
@@ -328,7 +471,7 @@ impl Store {
         }
         let today = today();
         let fmt = |d: NaiveDate| d.format("%Y-%m-%d").to_string();
-        let rows: [SeedRow; 9] = [
+        let rows: [SeedRow; 10] = [
             (
                 None,
                 "Tap this task",
@@ -370,6 +513,14 @@ impl Store {
                 false,
             ),
             (
+                None,
+                "Drag tasks to reorder them",
+                "Drop a task on a section, a project in the sidebar or a day in Scheduled.",
+                4,
+                None,
+                false,
+            ),
+            (
                 Some(tune),
                 "Pick a style in Appearance",
                 "Light, Dark or Dark Blue, plus an accent colour.",
@@ -393,7 +544,14 @@ impl Store {
                 Some(fmt(today - chrono::Days::new(1))),
                 false,
             ),
-            (Some(boost), "Set timely reminders!", "", 4, None, false),
+            (
+                Some(boost),
+                "Set timely reminders!",
+                "Give a task a time, then use the alarm button.",
+                4,
+                Some(format!("{}T18:00", fmt(today + chrono::Days::new(1)))),
+                false,
+            ),
         ];
         let now = now_string();
         for (order, (section, content, desc, prio, due, pinned)) in rows.iter().enumerate() {
@@ -403,7 +561,11 @@ impl Store {
                 params![meet, section, content, desc, prio, due, pinned, now, order as i64],
             )?;
         }
-        tx.execute("INSERT INTO item_labels (item_id,label_id) SELECT i.id, l.id FROM items i, labels l WHERE i.content='Add labels to your tasks!' AND l.name IN ('work','home')", [])?;
+        tx.execute(
+            "INSERT INTO item_labels (item_id,label_id) SELECT i.id, l.id FROM items i, labels l
+             WHERE i.content='Add labels to your tasks!' AND l.name IN ('work','home')",
+            [],
+        )?;
         let parent: Id = tx.query_row(
             "SELECT id FROM items WHERE content='Create a project'",
             [],
@@ -441,6 +603,11 @@ impl Store {
 
     pub fn label(&self, id: Id) -> Option<&Label> {
         self.labels.iter().find(|l| l.id == id)
+    }
+
+    #[cfg(test)]
+    pub fn section(&self, id: Id) -> Option<&Section> {
+        self.sections.iter().find(|s| s.id == id)
     }
 
     /// Non-inbox, non-archived top-level projects in sidebar order.
@@ -490,6 +657,13 @@ impl Store {
             .collect()
     }
 
+    pub fn reminders_of(&self, item: Id) -> Vec<&Reminder> {
+        self.reminders
+            .iter()
+            .filter(|r| r.item_id == item)
+            .collect()
+    }
+
     /// Unchecked items in a project (all depths), used for sidebar counts.
     pub fn open_count(&self, project: Id) -> usize {
         self.items
@@ -535,40 +709,84 @@ impl Store {
             .count()
     }
 
+    /// Reminders due at or before `now`. `auto_offset_minutes` is the
+    /// "Automatic reminders" lead time, or `None` if disabled.
+    pub fn due_reminders(
+        &self,
+        now: NaiveDateTime,
+        auto_offset_minutes: Option<i64>,
+    ) -> Result<Vec<DueReminder>> {
+        let mut out: Vec<DueReminder> = self
+            .reminders
+            .iter()
+            .filter(|r| !r.fired && r.remind_at <= now)
+            .filter(|r| self.item(r.item_id).is_some_and(|i| !i.checked))
+            .map(|r| DueReminder::Explicit {
+                reminder_id: r.id,
+                item_id: r.item_id,
+            })
+            .collect();
+        if let Some(offset) = auto_offset_minutes {
+            for item in self.open_items() {
+                let Some(due) = item.due_datetime() else {
+                    continue;
+                };
+                // Only remind within a day of the trigger; never resurrect old tasks.
+                let trigger = due - Duration::minutes(offset);
+                if trigger <= now && now - trigger < Duration::hours(24) {
+                    let key = due.format(DT_FMT).to_string();
+                    let fired: bool = self
+                        .conn
+                        .prepare_cached(
+                            "SELECT 1 FROM auto_reminders_fired WHERE item_id=?1 AND due=?2",
+                        )?
+                        .exists(params![item.id, key])?;
+                    if !fired {
+                        out.push(DueReminder::Automatic {
+                            item_id: item.id,
+                            due,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
     // ----- mutations -------------------------------------------------------
 
     pub fn add_item(&mut self, new: NewItem<'_>) -> Result<Id> {
-        let NewItem {
-            project_id,
-            section_id,
-            parent_id,
-            content,
-            priority,
-            due,
-            labels,
-            at_start,
-        } = new;
-        let order = if at_start {
-            self.items.iter().map(|i| i.child_order).min().unwrap_or(0) - 1
+        let siblings: Vec<i64> = self
+            .items
+            .iter()
+            .filter(|i| {
+                i.project_id == new.project_id
+                    && i.section_id == new.section_id
+                    && i.parent_id == new.parent_id
+            })
+            .map(|i| i.child_order)
+            .collect();
+        let order = if new.at_start {
+            siblings.iter().min().copied().unwrap_or(0) - 1
         } else {
-            self.items.iter().map(|i| i.child_order).max().unwrap_or(0) + 1
+            siblings.iter().max().copied().unwrap_or(-1) + 1
         };
         self.conn.execute(
             "INSERT INTO items (project_id,section_id,parent_id,content,priority,due,added_at,child_order)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
             params![
-                project_id,
-                section_id,
-                parent_id,
-                content,
-                priority,
-                due.map(|d| d.format("%Y-%m-%d").to_string()),
+                new.project_id,
+                new.section_id,
+                new.parent_id,
+                new.content,
+                new.priority,
+                format_due(new.due, new.due_time),
                 now_string(),
                 order
             ],
         )?;
         let id = self.conn.last_insert_rowid();
-        for label in labels {
+        for label in new.labels {
             self.conn.execute(
                 "INSERT OR IGNORE INTO item_labels (item_id,label_id) VALUES (?1,?2)",
                 params![id, label],
@@ -588,32 +806,90 @@ impl Store {
     }
 
     pub fn update_item(&mut self, item: &Item) -> Result<()> {
-        self.conn.execute(
+        // Subtasks follow their parent when it moves to another project/section.
+        let previous = self.item(item.id).map(|i| (i.project_id, i.section_id));
+        let tx = self.conn.transaction()?;
+        tx.execute(
             "UPDATE items SET content=?2, description=?3, priority=?4, due=?5, pinned=?6, project_id=?7, section_id=?8 WHERE id=?1",
             params![
                 item.id,
                 item.content,
                 item.description,
                 item.priority,
-                item.due.map(|d| d.format("%Y-%m-%d").to_string()),
+                format_due(item.due, item.due_time),
                 item.pinned,
                 item.project_id,
                 item.section_id
             ],
         )?;
-        self.conn
-            .execute("DELETE FROM item_labels WHERE item_id=?1", [item.id])?;
+        if previous.is_some_and(|p| p != (item.project_id, item.section_id)) {
+            tx.execute(
+                "WITH RECURSIVE sub(id) AS (SELECT id FROM items WHERE parent_id=?1
+                   UNION ALL SELECT i.id FROM items i JOIN sub ON i.parent_id = sub.id)
+                 UPDATE items SET project_id=?2, section_id=?3 WHERE id IN (SELECT id FROM sub)",
+                params![item.id, item.project_id, item.section_id],
+            )?;
+        }
+        tx.execute("DELETE FROM item_labels WHERE item_id=?1", [item.id])?;
         for label in &item.labels {
-            self.conn.execute(
+            tx.execute(
                 "INSERT OR IGNORE INTO item_labels (item_id,label_id) VALUES (?1,?2)",
                 params![item.id, label],
             )?;
         }
+        tx.commit()?;
         self.reload()
     }
 
     pub fn delete_item(&mut self, id: Id) -> Result<()> {
         self.conn.execute("DELETE FROM items WHERE id=?1", [id])?;
+        self.reload()
+    }
+
+    /// Move a root task to `project`/`section`, placed before `before` (or at
+    /// the end). Sibling order is rewritten densely. Subtasks follow.
+    pub fn move_item(
+        &mut self,
+        id: Id,
+        project: Id,
+        section: Option<Id>,
+        before: Option<Id>,
+    ) -> Result<()> {
+        if before == Some(id) {
+            return Ok(());
+        }
+        let Some(mut item) = self.item(id).cloned() else {
+            bail!("task {id} not found")
+        };
+        let mut siblings: Vec<Id> = self
+            .items
+            .iter()
+            .filter(|i| {
+                i.project_id == project
+                    && i.section_id == section
+                    && i.parent_id.is_none()
+                    && i.id != id
+            })
+            .map(|i| i.id)
+            .collect();
+        let at = before
+            .and_then(|b| siblings.iter().position(|s| *s == b))
+            .unwrap_or(siblings.len());
+        siblings.insert(at, id);
+        item.project_id = project;
+        item.section_id = section;
+        item.parent_id = None;
+        self.conn
+            .execute("UPDATE items SET parent_id=NULL WHERE id=?1", [id])?;
+        self.update_item(&item)?;
+        let tx = self.conn.transaction()?;
+        for (ix, sid) in siblings.iter().enumerate() {
+            tx.execute(
+                "UPDATE items SET child_order=?2 WHERE id=?1",
+                params![sid, ix as i64],
+            )?;
+        }
+        tx.commit()?;
         self.reload()
     }
 
@@ -632,6 +908,14 @@ impl Store {
         let id = self.conn.last_insert_rowid();
         self.reload()?;
         Ok(id)
+    }
+
+    pub fn set_view_style(&mut self, project: Id, style: ViewStyle) -> Result<()> {
+        self.conn.execute(
+            "UPDATE projects SET view_style=?2 WHERE id=?1",
+            params![project, style.as_str()],
+        )?;
+        self.reload()
     }
 
     pub fn add_section(&mut self, project_id: Id, name: &str) -> Result<Id> {
@@ -679,36 +963,243 @@ impl Store {
         Ok(id)
     }
 
+    pub fn add_reminder(&mut self, item: Id, at: NaiveDateTime) -> Result<Id> {
+        self.conn.execute(
+            "INSERT INTO reminders (item_id,remind_at) VALUES (?1,?2)",
+            params![item, at.format(DT_FMT).to_string()],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        self.reload()?;
+        Ok(id)
+    }
+
+    pub fn delete_reminder(&mut self, id: Id) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM reminders WHERE id=?1", [id])?;
+        self.reload()
+    }
+
+    pub fn mark_fired(&mut self, reminder: &DueReminder) -> Result<()> {
+        match reminder {
+            DueReminder::Explicit { reminder_id, .. } => {
+                self.conn
+                    .execute("UPDATE reminders SET fired=1 WHERE id=?1", [reminder_id])?;
+            }
+            DueReminder::Automatic { item_id, due } => {
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO auto_reminders_fired (item_id,due) VALUES (?1,?2)",
+                    params![item_id, due.format(DT_FMT).to_string()],
+                )?;
+            }
+        }
+        self.reload()
+    }
+
+    // ----- backup / restore ------------------------------------------------
+
+    /// Serialise the whole database (backup format version 2).
+    pub fn to_backup_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "app": "metis",
+            "version": 2,
+            "date": now_string(),
+            "projects": self.projects.iter().map(|p| serde_json::json!({
+                "id": p.id, "name": p.name, "description": p.description, "color": p.color,
+                "emoji": p.emoji, "parent_id": p.parent_id, "child_order": p.child_order,
+                "is_inbox": p.is_inbox, "is_favorite": p.is_favorite, "is_archived": p.is_archived,
+                "collapsed": p.collapsed, "view_style": p.view_style,
+            })).collect::<Vec<_>>(),
+            "sections": self.sections.iter().map(|s| serde_json::json!({
+                "id": s.id, "project_id": s.project_id, "name": s.name,
+                "section_order": s.section_order, "collapsed": s.collapsed,
+            })).collect::<Vec<_>>(),
+            "items": self.items.iter().map(|i| serde_json::json!({
+                "id": i.id, "project_id": i.project_id, "section_id": i.section_id, "parent_id": i.parent_id,
+                "content": i.content, "description": i.description, "priority": i.priority,
+                "due": format_due(i.due, i.due_time), "pinned": i.pinned,
+                "checked": i.checked, "completed_at": i.completed_at, "added_at": i.added_at,
+                "child_order": i.child_order, "labels": i.labels,
+            })).collect::<Vec<_>>(),
+            "labels": self.labels.iter().map(|l| serde_json::json!({
+                "id": l.id, "name": l.name, "color": l.color,
+            })).collect::<Vec<_>>(),
+            "reminders": self.reminders.iter().map(|r| serde_json::json!({
+                "id": r.id, "item_id": r.item_id, "remind_at": r.remind_at.format(DT_FMT).to_string(),
+                "fired": r.fired,
+            })).collect::<Vec<_>>(),
+        })
+    }
+
     /// Write a JSON backup of the whole database. Returns the file path.
-    pub fn backup_to(&self, dir: &std::path::Path) -> Result<PathBuf> {
+    pub fn backup_to(&self, dir: &Path) -> Result<PathBuf> {
         std::fs::create_dir_all(dir)?;
         let path = dir.join(format!(
             "metis-backup-{}.json",
             Local::now().format("%Y%m%d-%H%M%S")
         ));
-        let json = serde_json::json!({
-            "version": 1,
-            "projects": self.projects.iter().map(|p| serde_json::json!({
-                "id": p.id, "name": p.name, "description": p.description, "color": p.color,
-                "emoji": p.emoji, "parent_id": p.parent_id, "child_order": p.child_order,
-                "is_inbox": p.is_inbox, "is_favorite": p.is_favorite, "is_archived": p.is_archived,
-            })).collect::<Vec<_>>(),
-            "sections": self.sections.iter().map(|s| serde_json::json!({
-                "id": s.id, "project_id": s.project_id, "name": s.name, "section_order": s.section_order,
-            })).collect::<Vec<_>>(),
-            "items": self.items.iter().map(|i| serde_json::json!({
-                "id": i.id, "project_id": i.project_id, "section_id": i.section_id, "parent_id": i.parent_id,
-                "content": i.content, "description": i.description, "priority": i.priority,
-                "due": i.due.map(|d| d.format("%Y-%m-%d").to_string()), "pinned": i.pinned,
-                "checked": i.checked, "completed_at": i.completed_at, "added_at": i.added_at,
-                "labels": i.labels,
-            })).collect::<Vec<_>>(),
-            "labels": self.labels.iter().map(|l| serde_json::json!({
-                "id": l.id, "name": l.name, "color": l.color,
-            })).collect::<Vec<_>>(),
-        });
-        std::fs::write(&path, serde_json::to_vec_pretty(&json)?)?;
+        std::fs::write(&path, serde_json::to_vec_pretty(&self.to_backup_json())?)?;
         Ok(path)
+    }
+
+    /// Replace every row with the contents of a Metis backup (v1 or v2).
+    pub fn restore_from_json(&mut self, json: &serde_json::Value) -> Result<()> {
+        let version = json.get("version").and_then(|v| v.as_i64()).unwrap_or(0);
+        if !(1..=2).contains(&version) || json.get("projects").is_none() {
+            bail!("not a Metis backup file");
+        }
+        let arr = |key: &str| {
+            json.get(key)
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default()
+        };
+        let s = |v: &serde_json::Value, k: &str| {
+            v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string()
+        };
+        let i = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_i64());
+        let b =
+            |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_bool()).unwrap_or(false);
+        let projects = arr("projects");
+        if !projects.iter().any(|p| b(p, "is_inbox")) {
+            bail!("backup has no Inbox project");
+        }
+
+        let tx = self.conn.transaction()?;
+        tx.execute_batch(
+            "PRAGMA defer_foreign_keys = ON;
+             DELETE FROM auto_reminders_fired; DELETE FROM reminders; DELETE FROM item_labels;
+             DELETE FROM items; DELETE FROM sections; DELETE FROM labels; DELETE FROM projects;",
+        )?;
+        for p in &projects {
+            tx.execute(
+                "INSERT INTO projects (id,name,description,color,emoji,parent_id,child_order,is_inbox,is_favorite,is_archived,collapsed,view_style)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                params![
+                    i(p, "id"), s(p, "name"), s(p, "description"), s(p, "color"), s(p, "emoji"),
+                    i(p, "parent_id"), i(p, "child_order").unwrap_or(0), b(p, "is_inbox"), b(p, "is_favorite"),
+                    b(p, "is_archived"), b(p, "collapsed"),
+                    p.get("view_style").and_then(|v| v.as_str()).unwrap_or("list")
+                ],
+            )?;
+        }
+        for sec in arr("sections") {
+            tx.execute(
+                "INSERT INTO sections (id,project_id,name,section_order,collapsed) VALUES (?1,?2,?3,?4,?5)",
+                params![i(&sec, "id"), i(&sec, "project_id"), s(&sec, "name"), i(&sec, "section_order").unwrap_or(0), b(&sec, "collapsed")],
+            )?;
+        }
+        for l in arr("labels") {
+            tx.execute(
+                "INSERT INTO labels (id,name,color) VALUES (?1,?2,?3)",
+                params![i(&l, "id"), s(&l, "name"), s(&l, "color")],
+            )?;
+        }
+        for it in arr("items") {
+            tx.execute(
+                "INSERT INTO items (id,project_id,section_id,parent_id,content,description,priority,due,pinned,checked,completed_at,added_at,child_order)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                params![
+                    i(&it, "id"), i(&it, "project_id"), i(&it, "section_id"), i(&it, "parent_id"),
+                    s(&it, "content"), s(&it, "description"), i(&it, "priority").unwrap_or(4),
+                    it.get("due").and_then(|v| v.as_str()), b(&it, "pinned"), b(&it, "checked"),
+                    it.get("completed_at").and_then(|v| v.as_str()),
+                    it.get("added_at").and_then(|v| v.as_str()).map(String::from).unwrap_or_else(now_string),
+                    i(&it, "child_order").unwrap_or(0)
+                ],
+            )?;
+            for l in it
+                .get("labels")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default()
+            {
+                tx.execute(
+                    "INSERT OR IGNORE INTO item_labels (item_id,label_id) VALUES (?1,?2)",
+                    params![i(&it, "id"), l.as_i64()],
+                )?;
+            }
+        }
+        for r in arr("reminders") {
+            tx.execute(
+                "INSERT INTO reminders (id,item_id,remind_at,fired) VALUES (?1,?2,?3,?4)",
+                params![
+                    i(&r, "id"),
+                    i(&r, "item_id"),
+                    s(&r, "remind_at"),
+                    b(&r, "fired")
+                ],
+            )?;
+        }
+        // Validates every reference before committing.
+        let broken: Option<String> = tx
+            .query_row(
+                "SELECT \"table\" FROM pragma_foreign_key_check LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(table) = broken {
+            bail!("backup is inconsistent (broken reference in {table})");
+        }
+        tx.commit()?;
+        self.reload()
+    }
+
+    pub fn restore_from_file(&mut self, path: &Path) -> Result<()> {
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let json: serde_json::Value =
+            serde_json::from_str(&text).context("backup is not valid JSON")?;
+        self.restore_from_json(&json)
+    }
+
+    // ----- productivity ----------------------------------------------------
+
+    /// Tasks completed on each of the last `days` days (oldest first).
+    pub fn completed_per_day(&self, days: u64, until: NaiveDate) -> Vec<(NaiveDate, usize)> {
+        (0..days)
+            .rev()
+            .map(|back| {
+                let d = until - chrono::Days::new(back);
+                (
+                    d,
+                    self.items
+                        .iter()
+                        .filter(|i| i.checked && i.completed_date() == Some(d))
+                        .count(),
+                )
+            })
+            .collect()
+    }
+
+    pub fn completed_between(&self, from: NaiveDate, to: NaiveDate) -> usize {
+        self.items
+            .iter()
+            .filter(|i| i.checked && i.completed_date().is_some_and(|d| d >= from && d <= to))
+            .count()
+    }
+
+    /// Consecutive days, ending today (or yesterday if today has none yet),
+    /// with at least `goal` completions (minimum 1).
+    pub fn streak(&self, goal: usize, today: NaiveDate) -> usize {
+        let goal = goal.max(1);
+        let count = |d: NaiveDate| {
+            self.items
+                .iter()
+                .filter(|i| i.checked && i.completed_date() == Some(d))
+                .count()
+        };
+        let mut day = if count(today) >= goal {
+            today
+        } else {
+            today - chrono::Days::new(1)
+        };
+        let mut streak = 0;
+        while count(day) >= goal {
+            streak += 1;
+            day = day - chrono::Days::new(1);
+        }
+        streak
     }
 }
 
@@ -716,7 +1207,7 @@ impl Store {
 mod tests {
     use super::*;
 
-    fn store() -> Store {
+    pub(crate) fn store() -> Store {
         Store::open(Connection::open_in_memory().unwrap()).unwrap()
     }
 
@@ -747,6 +1238,25 @@ mod tests {
         assert!(s.item(id).unwrap().completed_at.is_some());
         s.delete_item(id).unwrap();
         assert!(s.item(id).is_none());
+    }
+
+    #[test]
+    fn due_time_round_trips() {
+        let mut s = store();
+        let inbox = s.inbox_id();
+        let t = NaiveTime::from_hms_opt(9, 30, 0).unwrap();
+        let id = s
+            .add_item(NewItem {
+                due: Some(today()),
+                due_time: Some(t),
+                ..NewItem::new(inbox, "call")
+            })
+            .unwrap();
+        assert_eq!(s.item(id).unwrap().due_time, Some(t));
+        assert_eq!(
+            s.item(id).unwrap().due_datetime(),
+            Some(today().and_time(t))
+        );
     }
 
     #[test]
@@ -793,5 +1303,146 @@ mod tests {
             })
             .unwrap();
         assert_eq!(s.root_items(inbox, None, false)[0].id, first);
+    }
+
+    #[test]
+    fn move_item_reorders_and_changes_section() {
+        let mut s = store();
+        let p = s.add_project("P", "", "blue").unwrap();
+        let sec = s.add_section(p, "S").unwrap();
+        let a = s.add_item(NewItem::new(p, "a")).unwrap();
+        let b = s.add_item(NewItem::new(p, "b")).unwrap();
+        let c = s.add_item(NewItem::new(p, "c")).unwrap();
+        let sub = s
+            .add_item(NewItem {
+                parent_id: Some(c),
+                ..NewItem::new(p, "c.1")
+            })
+            .unwrap();
+        // c before a
+        s.move_item(c, p, None, Some(a)).unwrap();
+        let order: Vec<Id> = s.root_items(p, None, true).iter().map(|i| i.id).collect();
+        assert_eq!(order, vec![c, a, b]);
+        // b into the section; its order there is first
+        s.move_item(b, p, Some(sec), None).unwrap();
+        assert_eq!(s.item(b).unwrap().section_id, Some(sec));
+        // subtasks follow a move to another project
+        let q = s.add_project("Q", "", "red").unwrap();
+        s.move_item(c, q, None, None).unwrap();
+        assert_eq!(s.item(sub).unwrap().project_id, q);
+    }
+
+    #[test]
+    fn explicit_and_automatic_reminders() {
+        let mut s = store();
+        let inbox = s.inbox_id();
+        let t = NaiveTime::from_hms_opt(10, 0, 0).unwrap();
+        let day = NaiveDate::from_ymd_opt(2030, 1, 1).unwrap();
+        let id = s
+            .add_item(NewItem {
+                due: Some(day),
+                due_time: Some(t),
+                ..NewItem::new(inbox, "meet")
+            })
+            .unwrap();
+        let r = s
+            .add_reminder(id, day.and_hms_opt(9, 0, 0).unwrap())
+            .unwrap();
+        let at = |h, m| day.and_hms_opt(h, m, 0).unwrap();
+        assert!(s.due_reminders(at(8, 59), Some(30)).unwrap().is_empty());
+        assert_eq!(
+            s.due_reminders(at(9, 0), Some(30)).unwrap(),
+            vec![DueReminder::Explicit {
+                reminder_id: r,
+                item_id: id
+            }]
+        );
+        let due = s.due_reminders(at(9, 31), Some(30)).unwrap();
+        assert_eq!(due.len(), 2);
+        for d in &due {
+            s.mark_fired(d).unwrap();
+        }
+        assert!(s.due_reminders(at(9, 45), Some(30)).unwrap().is_empty());
+        // Disabled automatic reminders → only explicit ones count.
+        let id2 = s
+            .add_item(NewItem {
+                due: Some(day),
+                due_time: Some(t),
+                ..NewItem::new(inbox, "b")
+            })
+            .unwrap();
+        assert!(s.due_reminders(at(10, 0), None).unwrap().is_empty());
+        assert_eq!(s.due_reminders(at(10, 0), Some(0)).unwrap().len(), 1);
+        let _ = id2;
+    }
+
+    #[test]
+    fn backup_restore_round_trip() {
+        let mut s = store();
+        let inbox = s.inbox_id();
+        let l = s.add_label("x").unwrap();
+        let id = s
+            .add_item(NewItem {
+                labels: &[l],
+                ..NewItem::new(inbox, "keep me")
+            })
+            .unwrap();
+        s.add_reminder(id, now()).unwrap();
+        let json = s.to_backup_json();
+        let count = s.items.len();
+        s.add_item(NewItem::new(inbox, "added after backup"))
+            .unwrap();
+        s.restore_from_json(&json).unwrap();
+        assert_eq!(s.items.len(), count);
+        assert_eq!(s.item(id).unwrap().labels, vec![l]);
+        assert_eq!(s.reminders_of(id).len(), 1);
+    }
+
+    #[test]
+    fn restore_rejects_foreign_json() {
+        let mut s = store();
+        let before = s.items.len();
+        assert!(
+            s.restore_from_json(&serde_json::json!({"hello": 1}))
+                .is_err()
+        );
+        let broken = serde_json::json!({"version": 2, "projects": [{"id": 1, "name": "Inbox", "is_inbox": true}],
+            "items": [{"id": 5, "project_id": 99, "content": "orphan"}]});
+        assert!(s.restore_from_json(&broken).is_err());
+        assert_eq!(
+            s.items.len(),
+            before,
+            "failed restore leaves data untouched"
+        );
+    }
+
+    #[test]
+    fn productivity_counts_and_streak() {
+        let mut s = store();
+        let inbox = s.inbox_id();
+        let today = NaiveDate::from_ymd_opt(2030, 5, 10).unwrap();
+        for (days_ago, n) in [(0u64, 2usize), (1, 3), (2, 1), (4, 5)] {
+            for k in 0..n {
+                let id = s
+                    .add_item(NewItem::new(inbox, &format!("t{days_ago}{k}")))
+                    .unwrap();
+                let d = today - chrono::Days::new(days_ago);
+                s.conn
+                    .execute(
+                        "UPDATE items SET checked=1, completed_at=?2 WHERE id=?1",
+                        params![id, format!("{}T12:00:00", d.format("%Y-%m-%d"))],
+                    )
+                    .unwrap();
+            }
+        }
+        s.reload().unwrap();
+        let per_day = s.completed_per_day(5, today);
+        assert_eq!(
+            per_day.iter().map(|(_, n)| *n).collect::<Vec<_>>(),
+            vec![5, 0, 1, 3, 2]
+        );
+        assert_eq!(s.completed_between(today - chrono::Days::new(2), today), 6);
+        assert_eq!(s.streak(1, today), 3);
+        assert_eq!(s.streak(2, today), 2);
     }
 }

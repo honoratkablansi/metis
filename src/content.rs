@@ -1,14 +1,17 @@
 //! Main content area: header bar, the active view, task rows, the inline task
 //! editor (Planify's expanding card) and the optional details sidebar.
 
-use chrono::{Datelike, Days, NaiveDate, Weekday};
+use chrono::{Datelike, Days, Duration, NaiveDate, NaiveTime, Timelike as _, Weekday};
 use gpui::{AnyElement, Context, FontWeight, Hsla, SharedString, Window, div, prelude::*, px};
+use gpui_component::Sizable as _;
+use gpui_component::date_picker::{DatePicker, DateRangePreset};
+use gpui_component::input::Input;
 
 use crate::settings::{ClockFormat, NewTaskPosition, Settings, StartOfWeek, view_icon, view_title};
-use crate::store::{Id, Item, today};
+use crate::store::{Id, Item, ViewStyle, today};
 use crate::theme::{filter_color, item_color};
 use crate::ui::{self, MenuItem, icon, theme};
-use crate::workspace::{Modal, View, Workspace, click_point};
+use crate::workspace::{DragPreview, DraggedTasks, Modal, View, Workspace, click_point};
 
 /// "Today", "Tomorrow", "Yesterday", weekday within a week, else "Nov 20".
 pub fn friendly_date(d: NaiveDate) -> String {
@@ -21,6 +24,13 @@ pub fn friendly_date(d: NaiveDate) -> String {
         2..=6 => d.format("%A").to_string(),
         _ if d.year() == today.year() => d.format("%b %-d").to_string(),
         _ => d.format("%b %-d, %Y").to_string(),
+    }
+}
+
+pub fn format_time(t: NaiveTime, clock: ClockFormat) -> String {
+    match clock {
+        ClockFormat::H24 => t.format("%H:%M").to_string(),
+        ClockFormat::H12 => t.format("%-I:%M %p").to_string(),
     }
 }
 
@@ -67,6 +77,12 @@ impl Workspace {
         }
     }
 
+    pub fn is_board(&self) -> bool {
+        self.board_project()
+            .and_then(|id| self.store.project(id))
+            .is_some_and(|p| p.view_style == ViewStyle::Board)
+    }
+
     pub fn render_content(
         &mut self,
         window: &mut Window,
@@ -74,12 +90,17 @@ impl Workspace {
     ) -> impl IntoElement {
         let t = theme(cx).clone();
         let (title, icon_name, color, emoji) = self.view_title_and_icon();
+        let board = self.is_board();
+        let can_board = self.board_project().is_some();
+        // On macOS the traffic lights sit here when the sidebar is hidden.
+        let inset = crate::platform::NATIVE_CHROME && !self.sidebar_open;
 
         let header = div()
             .flex()
             .items_center()
             .h(px(46.))
             .px(px(8.))
+            .when(inset, |d| d.pl(crate::platform::TRAFFIC_LIGHT_INSET))
             .gap(px(2.))
             .flex_shrink_0()
             .child(
@@ -91,23 +112,62 @@ impl Workspace {
                     })),
             )
             .child(Workspace::drag_region("content-drag"))
+            .when(can_board, |d| {
+                d.child(
+                    ui::icon_button(
+                        "toggle-board",
+                        if board { "list" } else { "square-kanban" },
+                        cx,
+                    )
+                    .tooltip(move |w, cx| {
+                        crate::sidebar::tooltip(
+                            if board {
+                                "List View  B"
+                            } else {
+                                "Board View  B"
+                            },
+                            w,
+                            cx,
+                        )
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_board(cx))),
+                )
+            })
             .child(
                 ui::icon_button("sort", "arrow-down-wide-narrow", cx).on_click(cx.listener(
-                    |this, _, window, cx| {
+                    move |this, _, window, cx| {
                         let pos = click_point(window);
                         let show = this.show_completed;
-                        this.open_menu(
-                            pos,
-                            vec![
-                                MenuItem::Header("View".into()),
-                                MenuItem::entry("Show Completed Tasks", |this, _, cx| {
-                                    this.show_completed = !this.show_completed;
-                                    cx.notify();
+                        let mut items = vec![
+                            MenuItem::Header("View".into()),
+                            MenuItem::entry("Show Completed Tasks", |this, _, cx| {
+                                this.show_completed = !this.show_completed;
+                                cx.notify();
+                            })
+                            .checked(show),
+                        ];
+                        if can_board {
+                            items.push(MenuItem::Separator);
+                            items.push(
+                                MenuItem::entry("List", |this, _, cx| {
+                                    if this.is_board() {
+                                        this.toggle_board(cx)
+                                    }
                                 })
-                                .checked(show),
-                            ],
-                            cx,
-                        );
+                                .icon("list", None)
+                                .checked(!board),
+                            );
+                            items.push(
+                                MenuItem::entry("Board", |this, _, cx| {
+                                    if !this.is_board() {
+                                        this.toggle_board(cx)
+                                    }
+                                })
+                                .icon("square-kanban", None)
+                                .checked(board),
+                            );
+                        }
+                        this.open_menu(pos, items, cx);
                     },
                 )),
             )
@@ -140,6 +200,13 @@ impl Workspace {
                                 .shortcut("S"),
                             );
                         }
+                        items.push(MenuItem::Separator);
+                        items.push(
+                            MenuItem::entry("Summary & Productivity", |this, window, cx| {
+                                this.open_modal(Modal::Productivity, window, cx)
+                            })
+                            .icon("chart-column", None),
+                        );
                         this.open_menu(pos, items, cx);
                     },
                 )),
@@ -148,22 +215,6 @@ impl Workspace {
                 d.children(self.window_controls(window, cx))
             });
 
-        let body: Vec<AnyElement> = match self.view.clone() {
-            View::Project(id) => self.render_project_body(id, cx),
-            View::Label(id) => {
-                let items: Vec<Item> = self
-                    .store
-                    .items
-                    .iter()
-                    .filter(|i| i.labels.contains(&id) && (self.show_completed || !i.checked))
-                    .cloned()
-                    .collect();
-                self.render_flat(items, cx)
-            }
-            View::Filter(v) => self.render_filter_body(&v, cx),
-        };
-
-        let empty = body.is_empty();
         let description = match &self.view {
             View::Project(id) => self
                 .store
@@ -171,6 +222,91 @@ impl Workspace {
                 .map(|p| p.description.clone())
                 .unwrap_or_default(),
             _ => String::new(),
+        };
+        let title_row = div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .pt(px(4.))
+            .pb(px(6.))
+            .child(if emoji.is_empty() {
+                div()
+                    .size(px(24.))
+                    .rounded(px(6.))
+                    .bg(color.opacity(0.16))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon(icon_name, px(15.), color))
+                    .into_any_element()
+            } else {
+                div().text_lg().child(emoji).into_any_element()
+            })
+            .child(div().text_xl().font_weight(FontWeight::BOLD).child(title));
+
+        let body: AnyElement = if board {
+            let project = self
+                .board_project()
+                .unwrap_or_else(|| self.store.inbox_id());
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .px(px(24.))
+                .child(title_row)
+                .when(!description.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .pb(px(10.))
+                            .text_sm()
+                            .text_color(t.text_muted)
+                            .child(description.clone()),
+                    )
+                })
+                .child(self.render_board(project, window, cx))
+                .into_any_element()
+        } else {
+            let rows: Vec<AnyElement> = match self.view.clone() {
+                View::Project(id) => self.render_project_body(id, cx),
+                View::Label(id) => {
+                    let items: Vec<Item> = self
+                        .store
+                        .items
+                        .iter()
+                        .filter(|i| i.labels.contains(&id) && (self.show_completed || !i.checked))
+                        .cloned()
+                        .collect();
+                    self.render_flat(items, cx)
+                }
+                View::Filter(v) => self.render_filter_body(&v, cx),
+            };
+            let empty = rows.is_empty();
+            div()
+                .id("content-scroll")
+                .flex_1()
+                .overflow_y_scroll()
+                .child(
+                    div()
+                        .mx_auto()
+                        .w_full()
+                        .max_w(px(840.))
+                        .px(px(36.))
+                        .pb(px(96.))
+                        .child(title_row)
+                        .when(!description.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .pb(px(10.))
+                                    .text_sm()
+                                    .text_color(t.text_muted)
+                                    .child(description),
+                            )
+                        })
+                        .when(empty, |d| d.child(self.render_empty_state(cx)))
+                        .children(rows),
+                )
+                .into_any_element()
         };
 
         div()
@@ -181,55 +317,7 @@ impl Workspace {
             .h_full()
             .relative()
             .child(header)
-            .child(
-                div()
-                    .id("content-scroll")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .child(
-                        div()
-                            .mx_auto()
-                            .w_full()
-                            .max_w(px(840.))
-                            .px(px(36.))
-                            .pb(px(96.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(10.))
-                                    .pt(px(4.))
-                                    .pb(px(6.))
-                                    .child(if emoji.is_empty() {
-                                        div()
-                                            .size(px(24.))
-                                            .rounded(px(6.))
-                                            .bg(color.opacity(0.16))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(icon(icon_name, px(15.), color))
-                                            .into_any_element()
-                                    } else {
-                                        div().text_lg().child(emoji).into_any_element()
-                                    })
-                                    .child(
-                                        div().text_xl().font_weight(FontWeight::BOLD).child(title),
-                                    ),
-                            )
-                            .when(!description.is_empty(), |d| {
-                                d.child(
-                                    div()
-                                        .pb(px(10.))
-                                        .text_sm()
-                                        .text_color(t.text_muted)
-                                        .child(description),
-                                )
-                            })
-                            .when(empty, |d| d.child(self.render_empty_state(cx)))
-                            .children(body),
-                    ),
-            )
+            .child(body)
             .child(
                 // Planify's floating "+" button.
                 div()
@@ -314,6 +402,7 @@ impl Workspace {
                 .cloned()
                 .collect();
             out.push(self.render_section_header(
+                project,
                 section.id,
                 &section.name,
                 items.len(),
@@ -337,13 +426,16 @@ impl Workspace {
     fn render_filter_body(&mut self, view: &str, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let today = today();
         let open = |i: &&Item| !i.checked;
+        let by_time = |items: &mut Vec<Item>| {
+            items.sort_by_key(|i| (i.due, i.due_time.is_none(), i.due_time))
+        };
         match view {
             "inbox" => {
                 let inbox = self.store.inbox_id();
                 self.render_project_body(inbox, cx)
             }
             "today" => {
-                let overdue: Vec<Item> = self
+                let mut overdue: Vec<Item> = self
                     .store
                     .items
                     .iter()
@@ -351,7 +443,7 @@ impl Workspace {
                     .filter(|i| i.due.is_some_and(|d| d < today))
                     .cloned()
                     .collect();
-                let due_today: Vec<Item> = self
+                let mut due_today: Vec<Item> = self
                     .store
                     .items
                     .iter()
@@ -359,6 +451,8 @@ impl Workspace {
                     .filter(|i| i.due == Some(today))
                     .cloned()
                     .collect();
+                by_time(&mut overdue);
+                by_time(&mut due_today);
                 let mut out = Vec::new();
                 if !overdue.is_empty() {
                     out.push(self.render_group_header("Overdue", overdue.len(), cx));
@@ -381,14 +475,14 @@ impl Workspace {
                     .filter(|i| i.due.is_some_and(|d| d > today))
                     .cloned()
                     .collect();
-                upcoming.sort_by_key(|i| i.due);
+                by_time(&mut upcoming);
                 let mut out = vec![self.render_week_strip(cx)];
                 let mut current: Option<NaiveDate> = None;
                 let mut bucket: Vec<Item> = Vec::new();
                 for item in upcoming {
                     if item.due != current && !bucket.is_empty() {
                         let d = current.unwrap();
-                        out.push(self.render_group_header(&scheduled_heading(d), bucket.len(), cx));
+                        out.push(self.render_day_header(d, bucket.len(), cx));
                         out.extend(self.render_flat(std::mem::take(&mut bucket), cx));
                     }
                     current = item.due;
@@ -397,11 +491,8 @@ impl Workspace {
                 if let Some(d) = current
                     && !bucket.is_empty()
                 {
-                    out.push(self.render_group_header(&scheduled_heading(d), bucket.len(), cx));
+                    out.push(self.render_day_header(d, bucket.len(), cx));
                     out.extend(self.render_flat(bucket, cx));
-                }
-                if out.len() == 1 {
-                    return Vec::new();
                 }
                 out
             }
@@ -430,7 +521,7 @@ impl Workspace {
             }
             "tomorrow" => {
                 let d = today + Days::new(1);
-                let items = self
+                let mut items: Vec<Item> = self
                     .store
                     .items
                     .iter()
@@ -438,6 +529,7 @@ impl Workspace {
                     .filter(|i| i.due == Some(d))
                     .cloned()
                     .collect();
+                by_time(&mut items);
                 self.render_flat(items, cx)
             }
             "anytime" => {
@@ -470,7 +562,8 @@ impl Workspace {
         }
     }
 
-    /// Week strip at the top of Scheduled (honours "Start of the Week").
+    /// Two-week strip at the top of Scheduled (honours "Start of the Week").
+    /// Each day is a drop target: drop tasks on it to reschedule them.
     fn render_week_strip(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx).clone();
         let start_week = cx.global::<Settings>().start_week;
@@ -484,11 +577,14 @@ impl Workspace {
             .flex()
             .gap(px(6.))
             .py(px(10.))
-            .children((0..7).map(|n| {
+            .children((0..14).map(|n| {
                 let d = start + Days::new(n);
                 let is_today = d == today;
+                let past = d < today;
                 let count = self.store.open_items().filter(|i| i.due == Some(d)).count();
+                let accent = t.accent;
                 div()
+                    .id(SharedString::from(format!("week-{d}")))
                     .flex_1()
                     .flex()
                     .flex_col()
@@ -497,6 +593,7 @@ impl Workspace {
                     .py(px(6.))
                     .rounded(px(8.))
                     .when(is_today, |d| d.bg(t.element_selected))
+                    .when(past, |d| d.opacity(0.5))
                     .child(
                         div()
                             .text_xs()
@@ -520,6 +617,10 @@ impl Workspace {
                             .rounded_full()
                             .when(count > 0, |d| d.bg(t.accent)),
                     )
+                    .drag_over::<DraggedTasks>(move |s, _, _, _| s.bg(accent.opacity(0.25)))
+                    .on_drop(cx.listener(move |this, dragged: &DraggedTasks, _, cx| {
+                        this.drop_on_date(dragged, d, cx)
+                    }))
             }))
             .into_any_element()
     }
@@ -536,6 +637,7 @@ impl Workspace {
                     .open_items()
                     .filter(|i| i.labels.contains(&id))
                     .count();
+                let accent = t.accent;
                 div()
                     .id(SharedString::from(format!("label-{id}")))
                     .flex()
@@ -556,6 +658,17 @@ impl Workspace {
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.navigate(View::Label(id), window, cx)
+                    }))
+                    // Drop tasks on a label to tag them.
+                    .drag_over::<DraggedTasks>(move |s, _, _, _| s.bg(accent.opacity(0.2)))
+                    .on_drop(cx.listener(move |this, dragged: &DraggedTasks, _, cx| {
+                        for tid in &dragged.ids {
+                            this.edit_item(*tid, cx, |i| {
+                                if !i.labels.contains(&id) {
+                                    i.labels.push(id)
+                                }
+                            });
+                        }
                     }))
                     .into_any_element()
             })
@@ -596,8 +709,44 @@ impl Workspace {
             .into_any_element()
     }
 
+    /// Scheduled day heading; dropping tasks on it moves them to that day.
+    fn render_day_header(&self, d: NaiveDate, count: usize, cx: &mut Context<Self>) -> AnyElement {
+        let t = theme(cx).clone();
+        let accent = t.accent;
+        div()
+            .id(SharedString::from(format!("day-{d}")))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .mt(px(18.))
+            .mb(px(4.))
+            .pb(px(6.))
+            .border_b_1()
+            .border_color(t.border_variant)
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::BOLD)
+                    .child(scheduled_heading(d)),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(t.text_muted)
+                    .child(count.to_string()),
+            )
+            .drag_over::<DraggedTasks>(move |s, _, _, _| {
+                s.border_color(accent).bg(accent.opacity(0.1))
+            })
+            .on_drop(cx.listener(move |this, dragged: &DraggedTasks, _, cx| {
+                this.drop_on_date(dragged, d, cx)
+            }))
+            .into_any_element()
+    }
+
     fn render_section_header(
         &self,
+        project: Id,
         id: Id,
         name: &str,
         count: usize,
@@ -605,6 +754,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = theme(cx).clone();
+        let accent = t.accent;
         div()
             .id(SharedString::from(format!("section-{id}")))
             .flex()
@@ -642,6 +792,12 @@ impl Workspace {
                 let _ = this.store.toggle_section_collapsed(id);
                 cx.notify();
             }))
+            .drag_over::<DraggedTasks>(move |s, _, _, _| {
+                s.border_color(accent).bg(accent.opacity(0.1))
+            })
+            .on_drop(cx.listener(move |this, dragged: &DraggedTasks, _, cx| {
+                this.drop_move(dragged, project, Some(id), None, cx)
+            }))
             .into_any_element()
     }
 
@@ -652,6 +808,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = theme(cx).clone();
+        let accent = t.accent;
         div()
             .id(SharedString::from(format!("add-{project}-{section:?}")))
             .flex()
@@ -677,6 +834,11 @@ impl Workspace {
                     cx,
                 )
             }))
+            // Dropping here appends to the end of this list.
+            .drag_over::<DraggedTasks>(move |s, _, _, _| s.bg(accent.opacity(0.12)))
+            .on_drop(cx.listener(move |this, dragged: &DraggedTasks, _, cx| {
+                this.drop_move(dragged, project, section, None, cx)
+            }))
             .into_any_element()
     }
 
@@ -689,8 +851,7 @@ impl Workspace {
     ) -> Vec<AnyElement> {
         let settings = cx.global::<Settings>().clone();
         let mut out = Vec::new();
-        let expanded = self.expanded.contains(&item.id);
-        if expanded {
+        if self.expanded.contains(&item.id) {
             out.push(self.render_item_card(item, depth, cx));
         } else {
             out.push(self.render_item_row(item, depth, cx));
@@ -710,7 +871,7 @@ impl Workspace {
         out
     }
 
-    fn checkbox(&self, item: &Item, cx: &mut Context<Self>) -> AnyElement {
+    pub fn checkbox(&self, item: &Item, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx).clone();
         let ring = t.priority_color(item.priority);
         let id = item.id;
@@ -740,37 +901,63 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn due_chip(&self, due: NaiveDate, cx: &mut Context<Self>) -> AnyElement {
+    pub fn due_chip(&self, item: &Item, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let due = item.due?;
         let t = theme(cx);
+        let clock = cx.global::<Settings>().clock_format;
         let today = today();
-        let color = if due < today {
+        let overdue = due < today
+            || (due == today
+                && item
+                    .due_datetime()
+                    .is_some_and(|dt| dt < crate::store::now()));
+        let color = if overdue {
             t.danger
         } else if due == today {
             filter_color("today")
         } else {
             t.text_muted
         };
-        div()
-            .flex()
-            .items_center()
-            .gap(px(4.))
-            .text_xs()
-            .text_color(color)
-            .child(icon("calendar", px(12.), color))
-            .child(friendly_date(due))
-            .into_any_element()
+        let text = match item.due_time {
+            Some(time) => format!("{} {}", friendly_date(due), format_time(time, clock)),
+            None => friendly_date(due),
+        };
+        let has_reminder = self.store.reminders_of(item.id).iter().any(|r| !r.fired);
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .text_xs()
+                .text_color(color)
+                .child(icon(
+                    if item.due_time.is_some() {
+                        "calendar-clock"
+                    } else {
+                        "calendar"
+                    },
+                    px(12.),
+                    color,
+                ))
+                .child(text)
+                .when(has_reminder, |d| {
+                    d.child(icon("alarm-clock", px(11.), color))
+                })
+                .into_any_element(),
+        )
     }
 
     fn render_item_row(&mut self, item: &Item, depth: usize, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx).clone();
         let settings = cx.global::<Settings>().clone();
         let id = item.id;
+        self.visible_order.push(id);
         let subtasks = self.store.children(id);
         let sub_total = subtasks.len();
         let sub_done = subtasks.iter().filter(|c| c.checked).count();
-        let selected = self.detail_item == Some(id);
+        let selected = self.detail_item == Some(id) || self.selection.contains(&id);
         let show_project =
-            !matches!(self.view, View::Project(_)) && !(self.view == View::Filter("inbox".into()));
+            !matches!(self.view, View::Project(_)) && self.view != View::Filter("inbox".into());
         let project_name = show_project
             .then(|| self.store.project(item.project_id).map(|p| p.name.clone()))
             .flatten();
@@ -784,6 +971,11 @@ impl Workspace {
             })
             .collect();
         let strike = item.checked && settings.underline_completed_tasks;
+        let payload = self.drag_payload(id);
+        let (project, section, is_root) =
+            (item.project_id, item.section_id, item.parent_id.is_none());
+        let accent = t.accent;
+        let due_chip = self.due_chip(item, cx);
 
         div()
             .id(SharedString::from(format!("item-{id}")))
@@ -795,9 +987,11 @@ impl Workspace {
             .pr(px(6.))
             .py(px(7.))
             .rounded(px(6.))
+            .border_t_2()
+            .border_color(gpui::transparent_black())
             .cursor_pointer()
             .when(selected, |d| d.bg(t.element_selected))
-            .hover(|s| s.bg(t.element_hover))
+            .when(!selected, |d| d.hover(|s| s.bg(t.element_hover)))
             .child(div().pt(px(1.)).child(self.checkbox(item, cx)))
             .child(
                 div()
@@ -827,7 +1021,7 @@ impl Workspace {
                             }),
                     )
                     .when(
-                        item.due.is_some()
+                        due_chip.is_some()
                             || !labels.is_empty()
                             || sub_total > 0
                             || project_name.is_some(),
@@ -837,7 +1031,7 @@ impl Workspace {
                                     .flex()
                                     .items_center()
                                     .gap(px(10.))
-                                    .when_some(item.due, |d, due| d.child(self.due_chip(due, cx)))
+                                    .children(due_chip)
                                     .when(sub_total > 0, |d| {
                                         d.child(
                                             div()
@@ -875,7 +1069,19 @@ impl Workspace {
                         },
                     ),
             )
-            .on_click(cx.listener(move |this, _, window, cx| this.toggle_expanded(id, window, cx)))
+            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
+                this.click_item(id, ev.modifiers(), window, cx)
+            }))
+            .on_drag(payload, |dragged: &DraggedTasks, _, _, cx| {
+                cx.new(|_| DragPreview(dragged.clone()))
+            })
+            // Dropping on a root task inserts before it, in its list.
+            .when(is_root, |d| {
+                d.drag_over::<DraggedTasks>(move |s, _, _, _| s.border_color(accent))
+                    .on_drop(cx.listener(move |this, dragged: &DraggedTasks, _, cx| {
+                        this.drop_move(dragged, project, section, Some(id), cx)
+                    }))
+            })
             .into_any_element()
     }
 
@@ -888,6 +1094,7 @@ impl Workspace {
     ) -> AnyElement {
         let t = theme(cx).clone();
         let id = item.id;
+        self.visible_order.push(id);
         div()
             .id(SharedString::from(format!("card-{id}")))
             .ml(px(depth as f32 * 28.))
@@ -900,7 +1107,7 @@ impl Workspace {
             .shadow_md()
             .flex()
             .flex_col()
-            .gap(px(8.))
+            .gap(px(6.))
             .child(
                 div()
                     .flex()
@@ -910,9 +1117,8 @@ impl Workspace {
                     .child(
                         div()
                             .flex_1()
-                            .text_sm()
                             .font_weight(FontWeight::BOLD)
-                            .child(self.title_input.clone()),
+                            .child(Input::new(&self.title_input).appearance(false).small()),
                     )
                     .child(
                         ui::icon_button(SharedString::from(format!("pin-{id}")), "pin", cx)
@@ -931,11 +1137,11 @@ impl Workspace {
                     ),
             )
             .child(
-                div()
-                    .pl(px(28.))
-                    .text_sm()
-                    .text_color(t.text_muted)
-                    .child(self.description_input.clone()),
+                div().pl(px(22.)).text_sm().text_color(t.text_muted).child(
+                    Input::new(&self.description_input)
+                        .appearance(false)
+                        .small(),
+                ),
             )
             .child(self.render_item_toolbar(item, cx))
             .child(
@@ -970,36 +1176,91 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// Date · labels · priority · move · delete.
+    /// Date (calendar picker) · time · reminders · labels · priority · move · more.
     pub fn render_item_toolbar(&mut self, item: &Item, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx).clone();
+        let clock = cx.global::<Settings>().clock_format;
         let id = item.id;
-        let date_label = item.due.map(friendly_date).unwrap_or_else(|| "Date".into());
         let prio_color = t.priority_color(item.priority);
+        let today = today();
+        let time_label = item
+            .due_time
+            .map(|tm| format_time(tm, clock))
+            .unwrap_or_else(|| "Time".into());
+        let reminders = self
+            .store
+            .reminders_of(id)
+            .iter()
+            .filter(|r| !r.fired)
+            .count();
+        let chip = |id: SharedString, icon_name: &'static str, label: String, active: bool| {
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .h(px(28.))
+                .px(px(8.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .text_xs()
+                .font_weight(FontWeight::BOLD)
+                .text_color(if active { t.text } else { t.text_muted })
+                .hover(|s| s.bg(t.element_hover))
+                .child(icon(icon_name, px(14.), t.text_muted))
+                .when(!label.is_empty(), |d| d.child(label))
+        };
         div()
             .flex()
             .items_center()
             .gap(px(4.))
-            .pl(px(24.))
+            .pl(px(18.))
             .child(
-                div()
-                    .id(SharedString::from(format!("date-{id}")))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .h(px(28.))
-                    .px(px(8.))
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .text_xs()
-                    .font_weight(FontWeight::BOLD)
-                    .hover(|s| s.bg(t.element_hover))
-                    .child(icon("calendar-days", px(14.), t.text_muted))
-                    .child(date_label)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        let pos = click_point(window);
-                        this.open_menu(pos, date_menu(id), cx)
-                    })),
+                div().w(px(170.)).child(
+                    DatePicker::new(&self.due_picker)
+                        .placeholder("Date")
+                        .cleanable(true)
+                        .appearance(false)
+                        .small()
+                        .presets(vec![
+                            DateRangePreset::single("Today", today),
+                            DateRangePreset::single("Tomorrow", today + Days::new(1)),
+                            DateRangePreset::single(
+                                "Weekend",
+                                next_weekday(today - Days::new(1), Weekday::Sat),
+                            ),
+                            DateRangePreset::single("Next week", next_weekday(today, Weekday::Mon)),
+                        ]),
+                ),
+            )
+            .child(
+                chip(
+                    format!("time-{id}").into(),
+                    "clock",
+                    time_label,
+                    item.due_time.is_some(),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let pos = click_point(window);
+                    this.open_menu(pos, time_menu(id, clock), cx)
+                })),
+            )
+            .child(
+                chip(
+                    format!("remind-{id}").into(),
+                    "alarm-clock",
+                    if reminders > 0 {
+                        reminders.to_string()
+                    } else {
+                        String::new()
+                    },
+                    reminders > 0,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let pos = click_point(window);
+                    let items = this.reminder_menu(id, clock);
+                    this.open_menu(pos, items, cx)
+                })),
             )
             .child(div().flex_1())
             .child(
@@ -1066,6 +1327,59 @@ impl Workspace {
             .into_any_element()
     }
 
+    fn reminder_menu(&self, id: Id, clock: ClockFormat) -> Vec<MenuItem> {
+        let now = crate::store::now();
+        let mut items = vec![MenuItem::Header("Reminders".into())];
+        for r in self.store.reminders_of(id) {
+            let rid = r.id;
+            let label = format!(
+                "{} {}{}",
+                friendly_date(r.remind_at.date()),
+                format_time(r.remind_at.time(), clock),
+                if r.fired { " (sent)" } else { "" }
+            );
+            items.push(
+                MenuItem::entry(label, move |this, _, cx| {
+                    if let Err(err) = this.store.delete_reminder(rid) {
+                        this.show_error(err, cx);
+                    }
+                })
+                .icon("x", None),
+            );
+        }
+        if self.store.reminders_of(id).is_empty() {
+            items.push(MenuItem::Header("No reminders — pick one below".into()));
+        }
+        items.push(MenuItem::Separator);
+        let add = |label: &str, at: chrono::NaiveDateTime| {
+            MenuItem::entry(label.to_string(), move |this, _, cx| {
+                match this.store.add_reminder(id, at) {
+                    Ok(_) => this.show_message("Reminder set", cx),
+                    Err(err) => this.show_error(err, cx),
+                }
+            })
+            .icon("alarm-clock", None)
+        };
+        if let Some(due) = self.store.item(id).and_then(|i| i.due_datetime())
+            && due > now
+        {
+            items.push(add("At due time", due));
+            items.push(add("30 minutes before", due - Duration::minutes(30)));
+        }
+        let round = |dt: chrono::NaiveDateTime| {
+            dt.with_second(0)
+                .and_then(|d| d.with_nanosecond(0))
+                .unwrap_or(dt)
+        };
+        items.push(add("In 30 minutes", round(now + Duration::minutes(30))));
+        items.push(add("In 1 hour", round(now + Duration::hours(1))));
+        items.push(add(
+            "Tomorrow 9:00",
+            (today() + Days::new(1)).and_hms_opt(9, 0, 0).unwrap_or(now),
+        ));
+        items
+    }
+
     fn label_menu(&self, id: Id) -> Vec<MenuItem> {
         let current = self
             .store
@@ -1103,10 +1417,69 @@ impl Workspace {
             let pid = p.id;
             items.push(
                 MenuItem::entry(p.name.clone(), move |this, _, cx| {
-                    this.edit_item(id, cx, |i| {
-                        i.project_id = pid;
-                        i.section_id = None;
+                    if let Err(err) = this.store.move_item(id, pid, None, None) {
+                        this.show_error(err, cx);
+                    }
+                    cx.notify();
+                })
+                .icon(
+                    if p.is_inbox { "inbox" } else { "folder" },
+                    Some(item_color(&p.color)),
+                ),
+            );
+            for s in self.store.sections_of(p.id) {
+                let sid = s.id;
+                items.push(
+                    MenuItem::entry(format!("    {}", s.name), move |this, _, cx| {
+                        if let Err(err) = this.store.move_item(id, pid, Some(sid), None) {
+                            this.show_error(err, cx);
+                        }
+                        cx.notify();
                     })
+                    .icon("list", None),
+                );
+            }
+        }
+        items
+    }
+
+    pub fn bulk_label_menu(&self) -> Vec<MenuItem> {
+        let mut items = vec![MenuItem::Header("Add or remove label".into())];
+        for label in &self.store.labels {
+            let lid = label.id;
+            let all = self.selection.iter().all(|id| {
+                self.store
+                    .item(*id)
+                    .is_some_and(|i| i.labels.contains(&lid))
+            });
+            items.push(
+                MenuItem::entry(label.name.clone(), move |this, _, cx| {
+                    this.bulk_edit(cx, |i| {
+                        if all {
+                            i.labels.retain(|l| *l != lid);
+                        } else if !i.labels.contains(&lid) {
+                            i.labels.push(lid);
+                        }
+                    })
+                })
+                .icon("tag", Some(item_color(&label.color)))
+                .checked(all),
+            );
+        }
+        items
+    }
+
+    pub fn bulk_move_menu(&self) -> Vec<MenuItem> {
+        let mut items = vec![MenuItem::Header("Move to".into())];
+        for p in self.store.projects.iter().filter(|p| !p.is_archived) {
+            let pid = p.id;
+            items.push(
+                MenuItem::entry(p.name.clone(), move |this, _, cx| {
+                    let dragged = DraggedTasks {
+                        ids: this.selection.clone(),
+                        title: SharedString::default(),
+                    };
+                    this.drop_move(&dragged, pid, None, None, cx);
                 })
                 .icon(
                     if p.is_inbox { "inbox" } else { "folder" },
@@ -1120,7 +1493,16 @@ impl Workspace {
     /// Right-hand details panel ("Open Tasks in Sidebar View").
     pub fn detail_panel_visible(&self, cx: &gpui::App) -> bool {
         let s = cx.global::<Settings>();
-        self.detail_item.is_some() && (s.open_task_sidebar || s.always_show_details_sidebar)
+        self.detail_item.is_some()
+            && (s.open_task_sidebar || s.always_show_details_sidebar || self.is_board())
+    }
+
+    /// Show `id` in the details panel (board cards always use the panel).
+    pub fn open_details(&mut self, id: Id, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_edit(window, cx);
+        self.detail_item = Some(id);
+        self.begin_edit(id, window, cx);
+        cx.notify();
     }
 
     pub fn render_detail_panel(
@@ -1134,11 +1516,7 @@ impl Workspace {
             return div().into_any_element();
         };
         if self.editing != Some(item.id) {
-            self.editing = Some(item.id);
-            self.title_input
-                .update(cx, |i, cx| i.set_text(item.content.clone(), cx));
-            self.description_input
-                .update(cx, |i, cx| i.set_text(item.description.clone(), cx));
+            self.begin_edit(item.id, window, cx);
         }
         let project = self
             .store
@@ -1146,9 +1524,12 @@ impl Workspace {
             .map(|p| p.name.clone())
             .unwrap_or_default();
         let added = chrono::NaiveDateTime::parse_from_str(&item.added_at, "%Y-%m-%dT%H:%M:%S")
-            .map(|dt| match settings.clock_format {
-                ClockFormat::H24 => dt.format("%b %-d, %H:%M").to_string(),
-                ClockFormat::H12 => dt.format("%b %-d, %-I:%M %p").to_string(),
+            .map(|dt| {
+                format!(
+                    "{} {}",
+                    dt.format("%b %-d,"),
+                    format_time(dt.time(), settings.clock_format)
+                )
             })
             .unwrap_or_default();
         let row = |label: &str, value: AnyElement| {
@@ -1156,7 +1537,7 @@ impl Workspace {
                 .flex()
                 .items_center()
                 .gap(px(10.))
-                .h(px(32.))
+                .min_h(px(32.))
                 .child(
                     div()
                         .w(px(80.))
@@ -1166,6 +1547,20 @@ impl Workspace {
                 )
                 .child(div().flex_1().text_sm().child(value))
         };
+        let reminders: Vec<String> = self
+            .store
+            .reminders_of(item.id)
+            .iter()
+            .map(|r| {
+                format!(
+                    "{} {}{}",
+                    friendly_date(r.remind_at.date()),
+                    format_time(r.remind_at.time(), settings.clock_format),
+                    if r.fired { " ✓" } else { "" }
+                )
+            })
+            .collect();
+        let due_chip = self.due_chip(&item, cx);
         div()
             .id("detail-panel")
             .flex()
@@ -1206,6 +1601,9 @@ impl Workspace {
             )
             .child(
                 div()
+                    .id("detail-scroll")
+                    .flex_1()
+                    .overflow_y_scroll()
                     .flex()
                     .flex_col()
                     .gap(px(10.))
@@ -1221,25 +1619,16 @@ impl Workspace {
                                 div()
                                     .flex_1()
                                     .font_weight(FontWeight::BOLD)
-                                    .child(self.title_input.clone()),
+                                    .child(Input::new(&self.title_input).appearance(false)),
                             ),
                     )
-                    .child(
-                        div()
-                            .p(px(8.))
-                            .rounded(px(6.))
-                            .border_1()
-                            .border_color(t.border_variant)
-                            .bg(t.background)
-                            .text_sm()
-                            .child(self.description_input.clone()),
-                    )
+                    .child(Input::new(&self.description_input))
                     .child(row("Project", div().child(project).into_any_element()))
                     .child(row(
                         "Date",
-                        div()
-                            .child(item.due.map(friendly_date).unwrap_or_else(|| "—".into()))
-                            .into_any_element(),
+                        due_chip.unwrap_or_else(|| {
+                            div().text_color(t.text_muted).child("—").into_any_element()
+                        }),
                     ))
                     .child(row(
                         "Priority",
@@ -1268,6 +1657,21 @@ impl Workspace {
                             .into_any_element(),
                     ))
                     .child(row(
+                        "Reminders",
+                        div()
+                            .text_color(if reminders.is_empty() {
+                                t.text_muted
+                            } else {
+                                t.text
+                            })
+                            .child(if reminders.is_empty() {
+                                "—".to_string()
+                            } else {
+                                reminders.join(" · ")
+                            })
+                            .into_any_element(),
+                    ))
+                    .child(row(
                         "Added",
                         div()
                             .text_color(t.text_muted)
@@ -1278,63 +1682,7 @@ impl Workspace {
             )
             .into_any_element()
     }
-}
 
-fn scheduled_heading(d: NaiveDate) -> String {
-    let rel = friendly_date(d);
-    let full = d.format("%a %b %-d").to_string();
-    if rel == full || rel.contains(',') {
-        full
-    } else {
-        format!("{full} · {rel}")
-    }
-}
-
-fn date_menu(id: Id) -> Vec<MenuItem> {
-    let today = today();
-    vec![
-        MenuItem::entry("Today", move |this, _, cx| {
-            this.set_due(id, Some(today), cx)
-        })
-        .icon("star", Some(filter_color("today"))),
-        MenuItem::entry("Tomorrow", move |this, _, cx| {
-            this.set_due(id, Some(today + Days::new(1)), cx)
-        })
-        .icon("sun", Some(filter_color("tomorrow"))),
-        MenuItem::entry("This Weekend", move |this, _, cx| {
-            this.set_due(
-                id,
-                Some(next_weekday(today - Days::new(1), Weekday::Sat)),
-                cx,
-            )
-        })
-        .icon("calendar", None),
-        MenuItem::entry("Next Week", move |this, _, cx| {
-            this.set_due(id, Some(next_weekday(today, Weekday::Mon)), cx)
-        })
-        .icon("calendar-days", Some(filter_color("scheduled"))),
-        MenuItem::Separator,
-        MenuItem::entry("No Date", move |this, _, cx| this.set_due(id, None, cx)).icon("x", None),
-    ]
-}
-
-fn priority_menu(id: Id, t: &crate::theme::Theme) -> Vec<MenuItem> {
-    (1..=4u8)
-        .map(|p| {
-            let label = if p == 4 {
-                "None".to_string()
-            } else {
-                format!("Priority {p}")
-            };
-            MenuItem::entry(label, move |this, _, cx| {
-                this.edit_item(id, cx, |i| i.priority = p)
-            })
-            .icon("flag", Some(t.priority_color(p)))
-        })
-        .collect()
-}
-
-impl Workspace {
     pub fn submit_quick_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Modal::QuickAdd {
             project,
@@ -1345,7 +1693,7 @@ impl Workspace {
             return;
         };
         let settings = cx.global::<Settings>().clone();
-        let text = self.quick_input.read(cx).text().to_string();
+        let text = self.quick_input.read(cx).value().to_string();
         let parsed = crate::quick_parse::parse(&text, today(), settings.smart_date_recognition);
         if parsed.content.trim().is_empty() {
             return;
@@ -1384,11 +1732,10 @@ impl Workspace {
         });
         let priority = parsed.priority.unwrap_or(settings.default_priority);
         let at_start = settings.new_tasks_position == NewTaskPosition::Start;
-        let mut labels_for_view = labels.clone();
         if let View::Label(l) = self.view
-            && !labels_for_view.contains(&l)
+            && !labels.contains(&l)
         {
-            labels_for_view.push(l);
+            labels.push(l);
         }
         match self.store.add_item(crate::store::NewItem {
             project_id: target_project,
@@ -1397,7 +1744,8 @@ impl Workspace {
             content: parsed.content.trim(),
             priority,
             due,
-            labels: &labels_for_view,
+            due_time: parsed.due_time,
+            labels: &labels,
             at_start,
         }) {
             Ok(_) => {
@@ -1419,11 +1767,15 @@ impl Workspace {
                         String::new()
                     };
                     self.quick_input.update(cx, |i, cx| {
-                        if keep.is_empty() {
-                            i.clear(cx)
-                        } else {
-                            i.set_text(format!(" {keep}"), cx)
-                        }
+                        i.set_value(
+                            if keep.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" {keep}")
+                            },
+                            window,
+                            cx,
+                        )
                     });
                 } else {
                     self.close_modal(window, cx);
@@ -1433,4 +1785,105 @@ impl Workspace {
         }
         cx.notify();
     }
+}
+
+fn scheduled_heading(d: NaiveDate) -> String {
+    let rel = friendly_date(d);
+    let full = d.format("%a %b %-d").to_string();
+    if rel == full || rel.contains(',') {
+        full
+    } else {
+        format!("{full} · {rel}")
+    }
+}
+
+fn time_menu(id: Id, clock: ClockFormat) -> Vec<MenuItem> {
+    let mut items = vec![MenuItem::Header("Time".into())];
+    for (h, m) in [
+        (8, 0),
+        (9, 0),
+        (10, 0),
+        (12, 0),
+        (14, 0),
+        (16, 0),
+        (18, 0),
+        (20, 0),
+        (21, 30),
+    ] {
+        let t = NaiveTime::from_hms_opt(h, m, 0).expect("valid time");
+        items.push(
+            MenuItem::entry(format_time(t, clock), move |this, _, cx| {
+                this.set_time(id, Some(t), cx)
+            })
+            .icon("clock", None),
+        );
+    }
+    items.push(MenuItem::Separator);
+    items.push(
+        MenuItem::entry("No Time", move |this, _, cx| this.set_time(id, None, cx)).icon("x", None),
+    );
+    items
+}
+
+fn priority_menu(id: Id, t: &crate::theme::Theme) -> Vec<MenuItem> {
+    (1..=4u8)
+        .map(|p| {
+            let label = if p == 4 {
+                "None".to_string()
+            } else {
+                format!("Priority {p}")
+            };
+            MenuItem::entry(label, move |this, _, cx| {
+                this.edit_item(id, cx, |i| i.priority = p)
+            })
+            .icon("flag", Some(t.priority_color(p)))
+        })
+        .collect()
+}
+
+pub fn bulk_priority_menu(t: &crate::theme::Theme) -> Vec<MenuItem> {
+    (1..=4u8)
+        .map(|p| {
+            let label = if p == 4 {
+                "None".to_string()
+            } else {
+                format!("Priority {p}")
+            };
+            MenuItem::entry(label, move |this, _, cx| {
+                this.bulk_edit(cx, |i| i.priority = p)
+            })
+            .icon("flag", Some(t.priority_color(p)))
+        })
+        .collect()
+}
+
+pub fn bulk_date_menu() -> Vec<MenuItem> {
+    let today = today();
+    let set = |label: &str, icon_name: &'static str, d: Option<NaiveDate>| {
+        MenuItem::entry(label.to_string(), move |this, _, cx| {
+            this.bulk_edit(cx, |i| {
+                i.due = d;
+                if d.is_none() {
+                    i.due_time = None;
+                }
+            })
+        })
+        .icon(icon_name, None)
+    };
+    vec![
+        set("Today", "star", Some(today)),
+        set("Tomorrow", "sun", Some(today + Days::new(1))),
+        set(
+            "This Weekend",
+            "calendar",
+            Some(next_weekday(today - Days::new(1), Weekday::Sat)),
+        ),
+        set(
+            "Next Week",
+            "calendar-days",
+            Some(next_weekday(today, Weekday::Mon)),
+        ),
+        MenuItem::Separator,
+        set("No Date", "x", None),
+    ]
 }

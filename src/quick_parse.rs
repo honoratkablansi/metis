@@ -3,12 +3,13 @@
 //! `Pay rent tomorrow p1 #Home @bills` →
 //! content "Pay rent", due tomorrow, priority 1, project "Home", label "bills".
 
-use chrono::{Datelike, Days, NaiveDate, Weekday};
+use chrono::{Datelike, Days, NaiveDate, NaiveTime, Weekday};
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Parsed {
     pub content: String,
     pub due: Option<NaiveDate>,
+    pub due_time: Option<NaiveTime>,
     pub priority: Option<u8>,
     pub project: Option<String>,
     pub labels: Vec<String>,
@@ -25,6 +26,35 @@ fn weekday(word: &str) -> Option<Weekday> {
         "sun" | "sunday" => Weekday::Sun,
         _ => return None,
     })
+}
+
+/// `9am`, `9:30pm`, `12pm`, `18:30`, `noon`, `midnight`.
+fn parse_time(word: &str) -> Option<NaiveTime> {
+    match word {
+        "noon" => return NaiveTime::from_hms_opt(12, 0, 0),
+        "midnight" => return NaiveTime::from_hms_opt(0, 0, 0),
+        _ => {}
+    }
+    let (body, meridiem) = if let Some(b) = word.strip_suffix("am") {
+        (b, Some(false))
+    } else if let Some(b) = word.strip_suffix("pm") {
+        (b, Some(true))
+    } else {
+        (word, None)
+    };
+    let (h, m) = match body.split_once(':') {
+        Some((h, m)) => (h.parse::<u32>().ok()?, m.parse::<u32>().ok()?),
+        // A bare number is only a time with am/pm ("9am"), never "9".
+        None if meridiem.is_some() => (body.parse::<u32>().ok()?, 0),
+        None => return None,
+    };
+    let h = match meridiem {
+        Some(_) if !(1..=12).contains(&h) => return None,
+        Some(true) if h != 12 => h + 12,
+        Some(false) if h == 12 => 0,
+        _ => h,
+    };
+    NaiveTime::from_hms_opt(h, m, 0)
 }
 
 /// Next occurrence of `day` strictly after `from`.
@@ -86,12 +116,21 @@ pub fn parse(input: &str, today: NaiveDate, smart_dates: bool) -> Parsed {
             };
             out.due = Some(today + Days::new(days));
             i += 2;
+        } else if smart_dates && lw == "at" && next.as_deref().and_then(parse_time).is_some() {
+            out.due_time = next.as_deref().and_then(parse_time);
+            i += 1;
+        } else if smart_dates && parse_time(&lw).is_some() {
+            out.due_time = parse_time(&lw);
         } else if smart_dates && weekday(&lw).is_some() {
             out.due = Some(next_weekday(today, weekday(&lw).unwrap()));
         } else {
             kept.push(w);
         }
         i += 1;
+    }
+    // A time without a date means today.
+    if out.due_time.is_some() && out.due.is_none() {
+        out.due = Some(today);
     }
     out.content = kept.join(" ");
     out
@@ -141,6 +180,32 @@ mod tests {
         assert_eq!(p.content, "call mom today");
         assert_eq!(p.due, None);
         assert_eq!(p.priority, Some(2));
+    }
+
+    #[test]
+    fn times() {
+        let t = |h, m| Some(NaiveTime::from_hms_opt(h, m, 0).unwrap());
+        let p = parse("standup tomorrow 9am", self::t(), true);
+        assert_eq!(
+            (p.content.as_str(), p.due, p.due_time),
+            ("standup", Some(d(2026, 11, 19)), t(9, 0))
+        );
+        assert_eq!(parse("x at 18:30", self::t(), true).due_time, t(18, 30));
+        assert_eq!(parse("x 12pm", self::t(), true).due_time, t(12, 0));
+        assert_eq!(parse("x 12am", self::t(), true).due_time, t(0, 0));
+        assert_eq!(parse("x 9:15pm fri", self::t(), true).due_time, t(21, 15));
+        assert_eq!(
+            parse("x noon", self::t(), true).due,
+            Some(self::t()),
+            "time alone means today"
+        );
+        let p = parse("read 3 chapters", self::t(), true);
+        assert_eq!(
+            (p.content.as_str(), p.due_time),
+            ("read 3 chapters", None),
+            "bare numbers stay text"
+        );
+        assert_eq!(parse("x 13pm", self::t(), true).due_time, None);
     }
 
     #[test]
