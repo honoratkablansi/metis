@@ -6,6 +6,7 @@
 mod board;
 mod cli;
 mod content;
+mod detail;
 mod import;
 mod platform;
 mod preferences;

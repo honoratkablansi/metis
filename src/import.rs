@@ -77,6 +77,8 @@ pub struct PItem {
     pub pinned: bool,
     /// Label references: ids (database) or names (backup).
     pub labels: Vec<String>,
+    /// Planify's `deadline_date` (may be empty).
+    pub deadline: String,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -360,6 +362,11 @@ pub fn read_planify_db(path: &Path) -> Result<PlanifyData> {
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
+    let deadline_col = if has_column(&conn, "Items", "deadline_date")? {
+        "deadline_date"
+    } else {
+        "''"
+    };
     let trash = if has_column(&conn, "Items", "is_trash")? {
         "AND COALESCE(is_trash,0)=0"
     } else {
@@ -367,7 +374,7 @@ pub fn read_planify_db(path: &Path) -> Result<PlanifyData> {
     };
     let items = conn
         .prepare(&format!(
-            "SELECT id,project_id,section_id,parent_id,content,description,priority,due,added_at,completed_at,child_order,checked,pinned,labels
+            "SELECT id,project_id,section_id,parent_id,content,description,priority,due,added_at,completed_at,child_order,checked,pinned,labels,{deadline_col}
              FROM Items WHERE COALESCE(is_deleted,0)=0 {trash}"
         ))?
         .query_map([], |r| {
@@ -386,6 +393,7 @@ pub fn read_planify_db(path: &Path) -> Result<PlanifyData> {
                 checked: int(r, 11)? != 0,
                 pinned: int(r, 12)? != 0,
                 labels: text(r, 13)?.split(';').filter(|s| !s.is_empty()).map(String::from).collect(),
+                deadline: text(r, 14)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -494,6 +502,7 @@ pub fn read_planify_backup(json: &serde_json::Value) -> Result<PlanifyData> {
                         .collect()
                 })
                 .unwrap_or_default(),
+            deadline: s(v, "deadline_date"),
         })
         .collect();
     Ok(PlanifyData {
@@ -615,6 +624,7 @@ fn find_matches(store: &Store, data: &PlanifyData) -> Result<Matches> {
 
 /// Backup values of a task, converted to Metis conventions.
 struct Converted {
+    deadline: Option<String>,
     priority: i64,
     due: Option<String>,
     completed_at: Option<String>,
@@ -623,6 +633,9 @@ struct Converted {
 
 fn convert_item(it: &PItem) -> Converted {
     Converted {
+        deadline: parse_due(&it.deadline)
+            .0
+            .map(|d| d.format("%Y-%m-%d").to_string()),
         priority: (5 - it.priority.clamp(1, 4)).clamp(1, 4),
         due: convert_due(&it.due),
         completed_at: if it.checked {
@@ -670,6 +683,7 @@ fn differs(store: &Store, data: &PlanifyData, it: &PItem, existing: &crate::stor
         || existing_due != c.due
         || existing.checked != it.checked
         || existing.pinned != it.pinned
+        || existing.deadline.map(|d| d.format("%Y-%m-%d").to_string()) != c.deadline
         || existing_labels != backup_label_names(data, it)
 }
 
@@ -872,8 +886,8 @@ pub fn apply(
                 OnExisting::Replace => {
                     tx.execute(
                         "UPDATE items SET content=?2, description=?3, priority=?4, due=?5, pinned=?6, checked=?7,
-                           completed_at=?8, project_id=?9, section_id=?10, source_ref=?11 WHERE id=?1",
-                        params![id, it.content, it.description, c.priority, c.due, it.pinned, it.checked, c.completed_at, project, section, planify_ref(&it.id)],
+                           completed_at=?8, project_id=?9, section_id=?10, source_ref=?11, deadline=?12 WHERE id=?1",
+                        params![id, it.content, it.description, c.priority, c.due, it.pinned, it.checked, c.completed_at, project, section, planify_ref(&it.id), c.deadline],
                     )?;
                     set_labels(&tx, id, it)?;
                     report.replaced += 1;
@@ -889,9 +903,9 @@ pub fn apply(
             continue;
         }
         tx.execute(
-            "INSERT INTO items (project_id,section_id,content,description,priority,due,pinned,checked,completed_at,added_at,child_order,source_ref)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
-            params![project, section, it.content, it.description, c.priority, c.due, it.pinned, it.checked, c.completed_at, c.added_at, it.child_order, planify_ref(&it.id)],
+            "INSERT INTO items (project_id,section_id,content,description,priority,due,pinned,checked,completed_at,added_at,child_order,source_ref,deadline)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+            params![project, section, it.content, it.description, c.priority, c.due, it.pinned, it.checked, c.completed_at, c.added_at, it.child_order, planify_ref(&it.id), c.deadline],
         )?;
         let id = tx.last_insert_rowid();
         item_map.insert(it.id.clone(), id);
@@ -1084,7 +1098,7 @@ mod tests {
             "sections": [],
             "items": [
                 {"id": "a", "content": "Report", "project_id": "p", "section_id": null, "parent_id": null,
-                 "priority": 3, "due": "{\"date\":\"2026-12-01T00:00:00\"}", "checked": false,
+                 "priority": 3, "due": "{\"date\":\"2026-12-01T00:00:00\"}", "checked": false, "deadline_date": "2026-12-05T00:00:00",
                  "is_deleted": false, "labels": ["work"], "added_at": "2026-11-18T08:00:00"},
                 {"id": "b", "content": "Orphan", "project_id": "p", "section_id": "", "parent_id": "gone",
                  "priority": 1, "due": "", "checked": false, "is_deleted": false, "labels": []}
@@ -1096,6 +1110,10 @@ mod tests {
         assert_eq!(report.tasks, 2);
         let item = s.items.iter().find(|i| i.content == "Report").unwrap();
         assert_eq!(item.priority, 2);
+        assert_eq!(
+            item.deadline.map(|d| d.to_string()).as_deref(),
+            Some("2026-12-05")
+        );
         assert_eq!(report.orphaned_subtasks, 1);
         let orphan = s.items.iter().find(|i| i.content == "Orphan").unwrap();
         assert_eq!(orphan.parent_id, None, "kept as a normal task");
