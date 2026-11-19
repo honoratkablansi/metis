@@ -887,6 +887,46 @@ impl Workspace {
                 .collect()
         };
         let planify_db = crate::import::find_planify_db();
+        let planify_rows: Vec<AnyElement> = self
+            .planify_backups
+            .iter()
+            .take(8)
+            .enumerate()
+            .map(|(ix, b)| {
+                let path = b.path.clone();
+                let empty = b.tasks == 0;
+                let title = if b.date.is_empty() {
+                    b.path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default()
+                } else {
+                    format!("Planify backup · {}", b.date)
+                };
+                let subtitle = if empty {
+                    "Empty backup".to_string()
+                } else {
+                    format!("{} tasks · {} projects", b.tasks, b.projects)
+                };
+                pref_row(
+                    ("planify-backup", ix),
+                    title,
+                    Some(subtitle.as_str()),
+                    Button::new(("planify-backup-import", ix))
+                        .label("Import")
+                        .small()
+                        .outline()
+                        .disabled(empty)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.modal = Some(Modal::ConfirmImport(path.clone()));
+                            cx.notify();
+                        })),
+                    cx,
+                )
+                .opacity(if empty { 0.6 } else { 1.0 })
+                .into_any_element()
+            })
+            .collect();
         vec![
             group(
                 None,
@@ -978,21 +1018,27 @@ impl Workspace {
                         cx,
                     )
                     .into_any_element(),
-                    pref_row(
-                        "planify-file",
-                        "Planify backup or database file",
-                        Some("A .json backup from Planify's Backups page, or a database.db"),
-                        Button::new("planify-import-file")
-                            .label("Choose File…")
-                            .small()
-                            .outline()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.pick_file("Import", Modal::ConfirmImport, cx)
-                            })),
-                        cx,
-                    )
-                    .into_any_element(),
-                ],
+                    // Planify's own backups, newest first.
+                ]
+                .into_iter()
+                .chain(planify_rows)
+                .chain([pref_row(
+                    "planify-file",
+                    "Other Planify backup or database file",
+                    Some(
+                        "Choose a .json backup or database.db — or drop the file onto this window",
+                    ),
+                    Button::new("planify-import-file")
+                        .label("Choose File…")
+                        .small()
+                        .outline()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.pick_file("Import", Modal::ConfirmImport, cx)
+                        })),
+                    cx,
+                )
+                .into_any_element()])
+                .collect(),
                 cx,
             )
             .into_any_element(),
@@ -1885,6 +1931,19 @@ impl Workspace {
                 true,
             ),
             Err(err) => (format!("{err:#}"), false),
+        };
+        let (summary, ok) = match &preview {
+            Ok(d)
+                if d.items.is_empty()
+                    && d.projects.iter().all(|p| p.inbox)
+                    && d.labels.is_empty() =>
+            {
+                (
+                    "This backup is empty — there is nothing to import.".to_string(),
+                    false,
+                )
+            }
+            _ => (summary, ok),
         };
         let target = path.clone();
         self.dialog_frame("confirm-import", 480., cx)

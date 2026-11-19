@@ -67,8 +67,9 @@ nix-shell --run 'cargo test'
   `Pay rent friday 9am p2 #Home @bills`.
 - **Summary & Productivity:** daily and weekly goals, a streak, a completion
   chart and a per-project breakdown.
-- **Restore** any backup, and **import from Planify** (its database or a
-  Planify backup file).
+- **Restore** any backup, and **import from Planify**: your Planify backup
+  files are listed automatically under Preferences → Backups. You can also
+  choose a file, or drop a Planify backup onto the window.
 - **Quick Find** (`Ctrl+F` / `Ctrl+K`) searches views, projects, labels and
   tasks.
 - Complete a task with an optional **Undo** toast. **JSON backups** can be
