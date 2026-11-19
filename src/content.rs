@@ -41,7 +41,7 @@ fn next_weekday(from: NaiveDate, day: Weekday) -> NaiveDate {
 }
 
 impl Workspace {
-    fn view_title_and_icon(&self) -> (String, &'static str, Hsla, String) {
+    pub(crate) fn view_title_and_icon(&self) -> (String, &'static str, Hsla, String) {
         match &self.view {
             View::Filter(v) => (
                 view_title(v).to_string(),
@@ -92,15 +92,12 @@ impl Workspace {
         let (title, icon_name, color, emoji) = self.view_title_and_icon();
         let board = self.is_board();
         let can_board = self.board_project().is_some();
-        // On macOS the traffic lights sit here when the sidebar is hidden.
-        let inset = crate::platform::NATIVE_CHROME && !self.sidebar_open;
 
         let header = div()
             .flex()
             .items_center()
             .h(px(46.))
             .px(px(8.))
-            .when(inset, |d| d.pl(crate::platform::TRAFFIC_LIGHT_INSET))
             .gap(px(2.))
             .flex_shrink_0()
             .child(
@@ -210,11 +207,6 @@ impl Workspace {
                         this.open_menu(pos, items, cx);
                     },
                 )),
-            )
-            .when(
-                !(self.detail_panel_visible(cx)
-                    && cx.global::<Settings>().always_show_details_sidebar),
-                |d| d.children(self.window_controls(window, cx)),
             );
 
         let description = match &self.view {

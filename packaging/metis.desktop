@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Metis
+Comment=Your light private project management system
+Exec=metis
+Icon=metis
+Terminal=false
+Categories=Office;ProjectManagement;
+Keywords=tasks;todo;projects;

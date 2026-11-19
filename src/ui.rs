@@ -39,23 +39,6 @@ pub fn icon_button(id: impl Into<ElementId>, name: &str, cx: &App) -> Stateful<D
         .child(icon(name, px(16.), t.text_muted))
 }
 
-/// Round grey window-control button (Planify/Adwaita style).
-pub fn window_button(id: impl Into<ElementId>, name: &str, cx: &App) -> Stateful<Div> {
-    let t = theme(cx);
-    div()
-        .id(id.into())
-        .flex()
-        .flex_shrink_0()
-        .items_center()
-        .justify_center()
-        .size(px(24.))
-        .rounded_full()
-        .bg(t.element_hover)
-        .cursor_pointer()
-        .hover(|s| s.bg(t.element_active))
-        .child(icon(name, px(14.), t.text))
-}
-
 /// gpui-component `Switch`. The surrounding row handles the click.
 pub fn switch(id: impl Into<ElementId>, on: bool, _cx: &App) -> gpui_component::switch::Switch {
     gpui_component::switch::Switch::new(id).checked(on)
