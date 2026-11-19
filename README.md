@@ -38,8 +38,9 @@ nix-shell --run 'cargo test'
 
 ```sh
 metis import-planify --dry-run "Planify backup ….json"   # preview
-metis import-planify "Planify backup ….json"             # import (adds to your data)
-metis restore metis-backup-….json                       # replace data (backs up first)
+metis import-planify "Planify backup ….json"             # import; asks if tasks already exist
+metis import-planify --skip-existing "…json"            # or --replace, for scripts
+metis restore metis-backup-….json                       # replace all data (asks; backs up first)
 metis backup
 ```
 
@@ -59,9 +60,15 @@ database. Use whichever is easiest:
 What comes across: projects (emoji, colour, Board/List, subprojects),
 sections, tasks with priority, dates and times, completion, pin and
 subtasks, plus labels (merged by name) and reminders. Planify's Inbox goes
-into your Inbox. Importing only adds data: nothing existing is changed and
-the Planify file is only read. Importing the same backup twice adds its tasks
-twice. Metis writes a backup just before every import, so to undo one,
+into your Inbox. The Planify file is only read.
+
+**Tasks that are already in Metis** (for example, when you import a newer
+backup of the same Planify data) are recognised. Metis asks before touching
+them: **Replace Existing** updates them to match the backup, **Skip Existing**
+keeps them and imports only the new tasks, or **Cancel**. Matching projects and
+sections are reused, not duplicated.
+
+Metis writes a backup just before every import and restore, so to undo one,
 restore that backup (Preferences → Backups, or `metis restore`).
 
 ## Layout

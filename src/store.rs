@@ -302,6 +302,22 @@ impl Store {
             )?;
         }
 
+        // Provenance of imported rows ("planify:<id>"), used to recognise
+        // tasks that already exist when the same backup is imported again.
+        for table in ["projects", "sections", "items"] {
+            let has: bool = conn
+                .prepare(&format!(
+                    "SELECT 1 FROM pragma_table_info('{table}') WHERE name='source_ref'"
+                ))?
+                .exists([])?;
+            if !has {
+                conn.execute(
+                    &format!("ALTER TABLE {table} ADD COLUMN source_ref TEXT"),
+                    [],
+                )?;
+            }
+        }
+
         let mut store = Store {
             conn,
             projects: vec![],
@@ -999,6 +1015,19 @@ impl Store {
 
     /// Serialise the whole database (backup format version 2).
     pub fn to_backup_json(&self) -> serde_json::Value {
+        let refs = |table: &str| -> std::collections::HashMap<Id, String> {
+            self.conn
+                .prepare(&format!(
+                    "SELECT id, source_ref FROM {table} WHERE source_ref IS NOT NULL"
+                ))
+                .and_then(|mut st| {
+                    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                        .collect::<rusqlite::Result<_>>()
+                })
+                .unwrap_or_default()
+        };
+        let (project_refs, section_refs, item_refs) =
+            (refs("projects"), refs("sections"), refs("items"));
         serde_json::json!({
             "app": "metis",
             "version": 2,
@@ -1008,10 +1037,12 @@ impl Store {
                 "emoji": p.emoji, "parent_id": p.parent_id, "child_order": p.child_order,
                 "is_inbox": p.is_inbox, "is_favorite": p.is_favorite, "is_archived": p.is_archived,
                 "collapsed": p.collapsed, "view_style": p.view_style,
+                "source_ref": project_refs.get(&p.id),
             })).collect::<Vec<_>>(),
             "sections": self.sections.iter().map(|s| serde_json::json!({
                 "id": s.id, "project_id": s.project_id, "name": s.name,
                 "section_order": s.section_order, "collapsed": s.collapsed,
+                "source_ref": section_refs.get(&s.id),
             })).collect::<Vec<_>>(),
             "items": self.items.iter().map(|i| serde_json::json!({
                 "id": i.id, "project_id": i.project_id, "section_id": i.section_id, "parent_id": i.parent_id,
@@ -1019,6 +1050,7 @@ impl Store {
                 "due": format_due(i.due, i.due_time), "pinned": i.pinned,
                 "checked": i.checked, "completed_at": i.completed_at, "added_at": i.added_at,
                 "child_order": i.child_order, "labels": i.labels,
+                "source_ref": item_refs.get(&i.id),
             })).collect::<Vec<_>>(),
             "labels": self.labels.iter().map(|l| serde_json::json!({
                 "id": l.id, "name": l.name, "color": l.color,
@@ -1033,12 +1065,32 @@ impl Store {
     /// Write a JSON backup of the whole database. Returns the file path.
     pub fn backup_to(&self, dir: &Path) -> Result<PathBuf> {
         std::fs::create_dir_all(dir)?;
-        let path = dir.join(format!(
-            "metis-backup-{}.json",
-            Local::now().format("%Y%m%d-%H%M%S")
-        ));
-        std::fs::write(&path, serde_json::to_vec_pretty(&self.to_backup_json())?)?;
-        Ok(path)
+        let stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
+        let bytes = serde_json::to_vec_pretty(&self.to_backup_json())?;
+        // Never overwrite an existing backup (two backups can share a second,
+        // e.g. the safety backup written right before restoring another one).
+        for n in 1.. {
+            let name = if n == 1 {
+                format!("metis-backup-{stamp}.json")
+            } else {
+                format!("metis-backup-{stamp}-{n}.json")
+            };
+            let path = dir.join(name);
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut file) => {
+                    use std::io::Write as _;
+                    file.write_all(&bytes)?;
+                    return Ok(path);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err.into()),
+            }
+        }
+        unreachable!("an unused backup name always exists")
     }
 
     /// Replace every row with the contents of a Metis backup (v1 or v2).
@@ -1072,20 +1124,24 @@ impl Store {
         )?;
         for p in &projects {
             tx.execute(
-                "INSERT INTO projects (id,name,description,color,emoji,parent_id,child_order,is_inbox,is_favorite,is_archived,collapsed,view_style)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                "INSERT INTO projects (id,name,description,color,emoji,parent_id,child_order,is_inbox,is_favorite,is_archived,collapsed,view_style,source_ref)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
                 params![
                     i(p, "id"), s(p, "name"), s(p, "description"), s(p, "color"), s(p, "emoji"),
                     i(p, "parent_id"), i(p, "child_order").unwrap_or(0), b(p, "is_inbox"), b(p, "is_favorite"),
                     b(p, "is_archived"), b(p, "collapsed"),
-                    p.get("view_style").and_then(|v| v.as_str()).unwrap_or("list")
+                    p.get("view_style").and_then(|v| v.as_str()).unwrap_or("list"),
+                    p.get("source_ref").and_then(|v| v.as_str())
                 ],
             )?;
         }
         for sec in arr("sections") {
             tx.execute(
-                "INSERT INTO sections (id,project_id,name,section_order,collapsed) VALUES (?1,?2,?3,?4,?5)",
-                params![i(&sec, "id"), i(&sec, "project_id"), s(&sec, "name"), i(&sec, "section_order").unwrap_or(0), b(&sec, "collapsed")],
+                "INSERT INTO sections (id,project_id,name,section_order,collapsed,source_ref) VALUES (?1,?2,?3,?4,?5,?6)",
+                params![
+                    i(&sec, "id"), i(&sec, "project_id"), s(&sec, "name"), i(&sec, "section_order").unwrap_or(0),
+                    b(&sec, "collapsed"), sec.get("source_ref").and_then(|v| v.as_str())
+                ],
             )?;
         }
         for l in arr("labels") {
@@ -1096,15 +1152,16 @@ impl Store {
         }
         for it in arr("items") {
             tx.execute(
-                "INSERT INTO items (id,project_id,section_id,parent_id,content,description,priority,due,pinned,checked,completed_at,added_at,child_order)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                "INSERT INTO items (id,project_id,section_id,parent_id,content,description,priority,due,pinned,checked,completed_at,added_at,child_order,source_ref)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
                 params![
                     i(&it, "id"), i(&it, "project_id"), i(&it, "section_id"), i(&it, "parent_id"),
                     s(&it, "content"), s(&it, "description"), i(&it, "priority").unwrap_or(4),
                     it.get("due").and_then(|v| v.as_str()), b(&it, "pinned"), b(&it, "checked"),
                     it.get("completed_at").and_then(|v| v.as_str()),
                     it.get("added_at").and_then(|v| v.as_str()).map(String::from).unwrap_or_else(now_string),
-                    i(&it, "child_order").unwrap_or(0)
+                    i(&it, "child_order").unwrap_or(0),
+                    it.get("source_ref").and_then(|v| v.as_str())
                 ],
             )?;
             for l in it
@@ -1396,6 +1453,20 @@ mod tests {
         assert_eq!(s.items.len(), count);
         assert_eq!(s.item(id).unwrap().labels, vec![l]);
         assert_eq!(s.reminders_of(id).len(), 1);
+    }
+
+    #[test]
+    fn backups_never_overwrite_each_other() {
+        let s = store();
+        let dir = std::env::temp_dir().join(format!("metis-backup-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths: Vec<PathBuf> = (0..3).map(|_| s.backup_to(&dir).unwrap()).collect();
+        assert_eq!(
+            paths.iter().collect::<std::collections::HashSet<_>>().len(),
+            3
+        );
+        assert!(paths.iter().all(|p| p.exists()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -2,14 +2,15 @@
 //! (and without a desktop file-picker portal).
 //!
 //! ```text
-//! metis import-planify [--dry-run] <file>...   Planify backup .json or database.db
-//! metis restore <file>                         Metis backup (current data is backed up first)
+//! metis import-planify [--dry-run] [--replace|--skip-existing] <file>...
+//! metis restore [--yes] <file>                 Metis backup (asks; current data backed up first)
 //! metis backup                                 write a backup now
 //! ```
 
+use std::io::{BufRead as _, IsTerminal as _, Write as _};
 use std::path::PathBuf;
 
-use crate::import::{FileKind, detect_file, read_planify_file};
+use crate::import::{FileKind, OnExisting, detect_file, read_planify_file};
 use crate::settings::Settings;
 use crate::store::Store;
 
@@ -18,9 +19,13 @@ Metis — your light private project management system
 
 Usage:
   metis                                       start the app
-  metis import-planify [--dry-run] <file>...  import Planify backup .json or database.db files
-  metis restore <file>                        replace all data with a Metis backup
-                                              (a backup of the current data is written first)
+  metis import-planify [options] <file>...    import Planify backup .json or database.db files
+        --dry-run         only show what would happen
+        --replace         update tasks that already exist to match the backup
+        --skip-existing   keep tasks that already exist, import only new ones
+        (without --replace/--skip-existing you are asked when tasks already exist)
+  metis restore [--yes] <file>                replace all data with a Metis backup
+                                              (asks first; current data is backed up first)
   metis backup                                write a Metis backup now
   metis --help | --version
 ";
@@ -46,6 +51,25 @@ pub fn run(args: &[String]) -> Option<i32> {
     Some(code)
 }
 
+/// Ask on the terminal; returns the lower-cased first letter of the answer.
+/// `None` when there is no terminal to ask on.
+fn ask(question: &str) -> Option<char> {
+    if !std::io::stdin().is_terminal() {
+        return None;
+    }
+    print!("{question} ");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line).ok()?;
+    Some(
+        line.trim()
+            .chars()
+            .next()
+            .unwrap_or('\0')
+            .to_ascii_lowercase(),
+    )
+}
+
 fn backup_dir() -> PathBuf {
     Settings::load()
         .backup_folder
@@ -62,6 +86,13 @@ fn open_store() -> Result<Store, i32> {
 
 fn import_planify(args: &[String]) -> i32 {
     let dry_run = args.iter().any(|a| a == "--dry-run" || a == "-n");
+    let flag_mode = if args.iter().any(|a| a == "--replace") {
+        Some(OnExisting::Replace)
+    } else if args.iter().any(|a| a == "--skip-existing") {
+        Some(OnExisting::Skip)
+    } else {
+        None
+    };
     let files: Vec<PathBuf> = args
         .iter()
         .filter(|a| !a.starts_with('-'))
@@ -104,15 +135,61 @@ fn import_planify(args: &[String]) -> i32 {
             println!("{name}: empty backup, nothing to import");
             continue;
         }
+        let plan = match crate::import::plan(&store, &data) {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("{name}: {err:#}");
+                failed += 1;
+                continue;
+            }
+        };
+        let existing = if plan.needs_choice() {
+            format!(
+                ", {} already in Metis ({} differ from the backup)",
+                plan.existing_tasks, plan.changed_tasks
+            )
+        } else {
+            String::new()
+        };
+        println!(
+            "{name}: {} new tasks, {} new projects, {} new sections{existing}",
+            plan.new_tasks, plan.new_projects, plan.new_sections
+        );
         if dry_run {
-            println!(
-                "{name}: would import {} projects, {} sections, {} tasks, {} labels, {} reminders",
-                data.projects.iter().filter(|p| !p.inbox).count(),
-                data.sections.len(),
-                data.items.len(),
-                data.labels.len(),
-                data.reminders.len()
-            );
+            continue;
+        }
+        // Existing tasks would be touched: the user decides.
+        let on_existing = if !plan.needs_choice() {
+            OnExisting::Skip
+        } else if let Some(mode) = flag_mode {
+            mode
+        } else {
+            match ask(&format!(
+                "{} task(s) already exist. [r]eplace them with the backup, [s]kip them, or [c]ancel?",
+                plan.existing_tasks
+            )) {
+                Some('r') => OnExisting::Replace,
+                Some('s') => OnExisting::Skip,
+                Some(_) => {
+                    println!("{name}: cancelled, nothing was changed");
+                    continue;
+                }
+                None => {
+                    eprintln!(
+                        "{name}: {} task(s) already exist; re-run with --replace or --skip-existing",
+                        plan.existing_tasks
+                    );
+                    failed += 1;
+                    continue;
+                }
+            }
+        };
+        if on_existing == OnExisting::Skip
+            && plan.new_tasks == 0
+            && plan.new_projects == 0
+            && plan.new_sections == 0
+        {
+            println!("{name}: nothing new to import");
             continue;
         }
         // Back up once, before the first real import, so it can be undone.
@@ -126,7 +203,7 @@ fn import_planify(args: &[String]) -> i32 {
             }
             backed_up = true;
         }
-        match crate::import::apply(&mut store, &data) {
+        match crate::import::apply(&mut store, &data, on_existing) {
             Ok(report) => println!("{name}: imported {report}"),
             Err(err) => {
                 eprintln!("{name}: import failed, nothing was changed: {err:#}");
@@ -138,8 +215,10 @@ fn import_planify(args: &[String]) -> i32 {
 }
 
 fn restore(args: &[String]) -> i32 {
-    let [file] = args else {
-        eprintln!("usage: metis restore <file>");
+    let yes = args.iter().any(|a| a == "--yes" || a == "-y");
+    let files: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
+    let [file] = files[..] else {
+        eprintln!("usage: metis restore [--yes] <file>");
         return 2;
     };
     let path = PathBuf::from(file);
@@ -151,6 +230,35 @@ fn restore(args: &[String]) -> i32 {
         Ok(s) => s,
         Err(code) => return code,
     };
+    // Restoring replaces every existing task: confirm first.
+    let incoming = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.get("items").and_then(|i| i.as_array()).map(|a| a.len()));
+    let Some(incoming) = incoming else {
+        eprintln!("{file}: not a Metis backup");
+        return 1;
+    };
+    if !yes && !store.items.is_empty() {
+        let question = format!(
+            "This replaces all {} existing tasks with the {incoming} tasks in {file}. Continue? [y/N]",
+            store.items.len()
+        );
+        match ask(&question) {
+            Some('y') => {}
+            Some(_) => {
+                println!("cancelled, nothing was changed");
+                return 0;
+            }
+            None => {
+                eprintln!(
+                    "restore replaces all {} existing tasks; re-run with --yes to confirm",
+                    store.items.len()
+                );
+                return 3;
+            }
+        }
+    }
     match store.backup_to(&backup_dir()) {
         Ok(safety) => println!("current data saved to {}", safety.display()),
         Err(err) => {

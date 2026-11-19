@@ -92,23 +92,41 @@ pub struct ImportReport {
     pub tasks: usize,
     pub labels: usize,
     pub reminders: usize,
+    /// Existing tasks updated to match the backup.
+    pub replaced: usize,
+    /// Existing tasks left unchanged.
+    pub skipped: usize,
     /// Subtasks whose parent is not in the file; imported as normal tasks.
     pub orphaned_subtasks: usize,
 }
 
 impl std::fmt::Display for ImportReport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{} projects, {} sections, {} tasks, {} labels, {} reminders",
-            self.projects, self.sections, self.tasks, self.labels, self.reminders
-        )?;
+        let plural =
+            |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+        let mut parts = Vec::new();
+        for (n, one, many) in [
+            (self.tasks, "new task", "new tasks"),
+            (self.replaced, "task replaced", "tasks replaced"),
+            (self.skipped, "existing task kept", "existing tasks kept"),
+            (self.projects, "new project", "new projects"),
+            (self.sections, "new section", "new sections"),
+            (self.labels, "new label", "new labels"),
+            (self.reminders, "reminder", "reminders"),
+        ] {
+            if n > 0 {
+                parts.push(plural(n, one, many));
+            }
+        }
+        if parts.is_empty() {
+            parts.push("nothing new".to_string());
+        }
+        write!(f, "{}", parts.join(", "))?;
         if self.orphaned_subtasks > 0 {
             write!(
                 f,
-                " ({} subtask{} whose parent is missing kept as normal task{})",
-                self.orphaned_subtasks,
-                if self.orphaned_subtasks == 1 { "" } else { "s" },
+                " ({} whose parent is missing kept as normal task{})",
+                plural(self.orphaned_subtasks, "subtask", "subtasks"),
                 if self.orphaned_subtasks == 1 { "" } else { "s" }
             )?;
         }
@@ -501,9 +519,235 @@ pub fn read_planify_file(path: &Path) -> Result<PlanifyData> {
 
 // ----- writer -------------------------------------------------------------------
 
-/// Insert `data` into the Metis store in one transaction.
-pub fn apply(store: &mut Store, data: &PlanifyData) -> Result<ImportReport> {
+/// What to do with tasks from the backup that already exist in Metis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnExisting {
+    /// Update existing tasks to match the backup.
+    Replace,
+    /// Leave existing tasks alone; import only new ones.
+    Skip,
+}
+
+fn planify_ref(id: &str) -> String {
+    format!("planify:{id}")
+}
+
+/// How backup objects map onto rows that already exist in Metis.
+#[derive(Debug, Default)]
+struct Matches {
+    projects: HashMap<String, Id>,
+    sections: HashMap<String, Id>,
+    items: HashMap<String, Id>,
+}
+
+/// Find existing Metis rows for backup objects: first by recorded provenance
+/// (`source_ref`), then by name (projects, sections) or by title within the
+/// same project (tasks) — the latter covers data imported before provenance
+/// was recorded.
+fn find_matches(store: &Store, data: &PlanifyData) -> Result<Matches> {
+    let refs = |table: &str| -> Result<HashMap<String, Id>> {
+        let mut stmt = store.conn.prepare(&format!(
+            "SELECT source_ref, id FROM {table} WHERE source_ref IS NOT NULL"
+        ))?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Id>(1)?)))?
+            .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+        Ok(rows)
+    };
+    let (project_refs, section_refs, item_refs) =
+        (refs("projects")?, refs("sections")?, refs("items")?);
     let inbox = store.inbox_id();
+    let mut m = Matches::default();
+
+    for p in &data.projects {
+        let found = if p.inbox {
+            Some(inbox)
+        } else {
+            project_refs.get(&planify_ref(&p.id)).copied().or_else(|| {
+                store
+                    .projects
+                    .iter()
+                    .find(|x| !x.is_inbox && x.name.trim().eq_ignore_ascii_case(p.name.trim()))
+                    .map(|x| x.id)
+            })
+        };
+        if let Some(id) = found {
+            m.projects.insert(p.id.clone(), id);
+        }
+    }
+    for s in &data.sections {
+        let found = section_refs.get(&planify_ref(&s.id)).copied().or_else(|| {
+            let project = m.projects.get(&s.project_id)?;
+            store
+                .sections
+                .iter()
+                .find(|x| {
+                    x.project_id == *project && x.name.trim().eq_ignore_ascii_case(s.name.trim())
+                })
+                .map(|x| x.id)
+        });
+        if let Some(id) = found {
+            m.sections.insert(s.id.clone(), id);
+        }
+    }
+    let mut taken: std::collections::HashSet<Id> = std::collections::HashSet::new();
+    for it in &data.items {
+        let found = item_refs.get(&planify_ref(&it.id)).copied().or_else(|| {
+            let project = m.projects.get(&it.project_id)?;
+            store
+                .items
+                .iter()
+                .find(|x| {
+                    x.project_id == *project
+                        && x.content.trim() == it.content.trim()
+                        && !taken.contains(&x.id)
+                })
+                .map(|x| x.id)
+        });
+        if let Some(id) = found
+            && taken.insert(id)
+        {
+            m.items.insert(it.id.clone(), id);
+        }
+    }
+    Ok(m)
+}
+
+/// Backup values of a task, converted to Metis conventions.
+struct Converted {
+    priority: i64,
+    due: Option<String>,
+    completed_at: Option<String>,
+    added_at: String,
+}
+
+fn convert_item(it: &PItem) -> Converted {
+    Converted {
+        priority: (5 - it.priority.clamp(1, 4)).clamp(1, 4),
+        due: convert_due(&it.due),
+        completed_at: if it.checked {
+            convert_datetime(&it.completed_at).or_else(|| Some(now_string()))
+        } else {
+            None
+        },
+        added_at: convert_datetime(&it.added_at).unwrap_or_else(now_string),
+    }
+}
+
+/// Labels of a backup task, as Metis label names (lower-cased for comparison).
+fn backup_label_names(data: &PlanifyData, it: &PItem) -> Vec<String> {
+    let mut names: Vec<String> = it
+        .labels
+        .iter()
+        .map(|r| {
+            data.labels
+                .iter()
+                .find(|l| &l.id == r)
+                .map(|l| l.name.clone())
+                .unwrap_or_else(|| r.clone())
+        })
+        .map(|n| n.trim().to_lowercase())
+        .filter(|n| !n.is_empty())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Does the existing task differ from the backup version?
+fn differs(store: &Store, data: &PlanifyData, it: &PItem, existing: &crate::store::Item) -> bool {
+    let c = convert_item(it);
+    let existing_due = crate::store::format_due(existing.due, existing.due_time);
+    let mut existing_labels: Vec<String> = existing
+        .labels
+        .iter()
+        .filter_map(|l| store.label(*l).map(|l| l.name.trim().to_lowercase()))
+        .collect();
+    existing_labels.sort();
+    existing.content.trim() != it.content.trim()
+        || existing.description != it.description
+        || existing.priority as i64 != c.priority
+        || existing_due != c.due
+        || existing.checked != it.checked
+        || existing.pinned != it.pinned
+        || existing_labels != backup_label_names(data, it)
+}
+
+/// Preview of an import, shown before anything is written.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ImportPlan {
+    pub new_projects: usize,
+    pub new_sections: usize,
+    pub new_tasks: usize,
+    /// Tasks in the backup that already exist in Metis…
+    pub existing_tasks: usize,
+    /// …of which this many differ from the backup (would change on Replace).
+    pub changed_tasks: usize,
+    pub labels: usize,
+    pub reminders: usize,
+}
+
+impl ImportPlan {
+    pub fn is_empty(&self) -> bool {
+        self.new_tasks == 0
+            && self.existing_tasks == 0
+            && self.new_projects == 0
+            && self.labels == 0
+    }
+
+    /// True when the user must choose between replacing and skipping.
+    pub fn needs_choice(&self) -> bool {
+        self.existing_tasks > 0
+    }
+}
+
+pub fn plan(store: &Store, data: &PlanifyData) -> Result<ImportPlan> {
+    let m = find_matches(store, data)?;
+    let mut plan = ImportPlan {
+        new_projects: data
+            .projects
+            .iter()
+            .filter(|p| !p.inbox && !m.projects.contains_key(&p.id))
+            .count(),
+        new_sections: data
+            .sections
+            .iter()
+            .filter(|s| {
+                !m.sections.contains_key(&s.id)
+                    && (data.projects.iter().any(|p| p.id == s.project_id))
+            })
+            .count(),
+        labels: data
+            .labels
+            .iter()
+            .filter(|l| !l.name.trim().is_empty())
+            .count(),
+        reminders: data.reminders.len(),
+        ..Default::default()
+    };
+    for it in &data.items {
+        match m.items.get(&it.id).and_then(|id| store.item(*id)) {
+            Some(existing) => {
+                plan.existing_tasks += 1;
+                if differs(store, data, it, existing) {
+                    plan.changed_tasks += 1;
+                }
+            }
+            None => plan.new_tasks += 1,
+        }
+    }
+    Ok(plan)
+}
+
+/// Insert `data` into the Metis store in one transaction. Tasks that already
+/// exist are replaced or skipped according to `on_existing`.
+pub fn apply(
+    store: &mut Store,
+    data: &PlanifyData,
+    on_existing: OnExisting,
+) -> Result<ImportReport> {
+    let inbox = store.inbox_id();
+    let matches = find_matches(store, data)?;
     let mut report = ImportReport::default();
     let tx = store.conn.transaction()?;
 
@@ -513,18 +757,15 @@ pub fn apply(store: &mut Store, data: &PlanifyData) -> Result<ImportReport> {
         if l.name.trim().is_empty() {
             continue;
         }
-        let inserted = tx.execute(
+        let color = if l.color.is_empty() {
+            "charcoal"
+        } else {
+            &l.color
+        };
+        report.labels += tx.execute(
             "INSERT OR IGNORE INTO labels (name,color) VALUES (?1,?2)",
-            params![
-                l.name.trim(),
-                if l.color.is_empty() {
-                    "charcoal"
-                } else {
-                    &l.color
-                }
-            ],
+            params![l.name.trim(), color],
         )?;
-        report.labels += inserted;
         let id: Id = tx.query_row(
             "SELECT id FROM labels WHERE name=?1",
             [l.name.trim()],
@@ -534,8 +775,8 @@ pub fn apply(store: &mut Store, data: &PlanifyData) -> Result<ImportReport> {
         label_by_ref.insert(l.name.trim().to_string(), id);
     }
 
-    // Projects: Planify's Inbox → Metis Inbox; others appended after existing ones.
-    let mut project_map: HashMap<String, Id> = HashMap::new();
+    // Projects: reuse matches (Planify Inbox → Metis Inbox); append the rest.
+    let mut project_map: HashMap<String, Id> = matches.projects.clone();
     let base_order: i64 = tx.query_row(
         "SELECT COALESCE(MAX(child_order),0) FROM projects",
         [],
@@ -544,13 +785,18 @@ pub fn apply(store: &mut Store, data: &PlanifyData) -> Result<ImportReport> {
     let mut projects = data.projects.clone();
     projects.sort_by_key(|p| p.child_order);
     for (ix, p) in projects.iter().enumerate() {
-        if p.inbox {
-            project_map.insert(p.id.clone(), inbox);
+        if let Some(id) = project_map.get(&p.id) {
+            if !p.inbox {
+                tx.execute(
+                    "UPDATE projects SET source_ref=?2 WHERE id=?1 AND source_ref IS NULL",
+                    params![id, planify_ref(&p.id)],
+                )?;
+            }
             continue;
         }
         tx.execute(
-            "INSERT INTO projects (name,description,color,emoji,child_order,is_favorite,is_archived,collapsed,view_style)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            "INSERT INTO projects (name,description,color,emoji,child_order,is_favorite,is_archived,collapsed,view_style,source_ref)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
             params![
                 if p.name.is_empty() { "Untitled" } else { &p.name },
                 p.description,
@@ -560,7 +806,8 @@ pub fn apply(store: &mut Store, data: &PlanifyData) -> Result<ImportReport> {
                 p.favorite,
                 p.archived,
                 p.collapsed,
-                if p.board { "board" } else { "list" }
+                if p.board { "board" } else { "list" },
+                planify_ref(&p.id)
             ],
         )?;
         project_map.insert(p.id.clone(), tx.last_insert_rowid());
@@ -568,7 +815,7 @@ pub fn apply(store: &mut Store, data: &PlanifyData) -> Result<ImportReport> {
     }
     for p in projects
         .iter()
-        .filter(|p| !p.inbox && !p.parent_id.is_empty())
+        .filter(|p| !p.inbox && !p.parent_id.is_empty() && !matches.projects.contains_key(&p.id))
     {
         if let (Some(id), Some(parent)) = (project_map.get(&p.id), project_map.get(&p.parent_id))
             && parent != &inbox
@@ -580,49 +827,28 @@ pub fn apply(store: &mut Store, data: &PlanifyData) -> Result<ImportReport> {
         }
     }
 
-    let mut section_map: HashMap<String, Id> = HashMap::new();
+    let mut section_map: HashMap<String, Id> = matches.sections.clone();
     for s in &data.sections {
+        if let Some(id) = section_map.get(&s.id) {
+            tx.execute(
+                "UPDATE sections SET source_ref=?2 WHERE id=?1 AND source_ref IS NULL",
+                params![id, planify_ref(&s.id)],
+            )?;
+            continue;
+        }
         let Some(project) = project_map.get(&s.project_id) else {
             continue;
         };
         tx.execute(
-            "INSERT INTO sections (project_id,name,section_order,collapsed) VALUES (?1,?2,?3,?4)",
-            params![project, s.name, s.order, s.collapsed],
+            "INSERT INTO sections (project_id,name,section_order,collapsed,source_ref) VALUES (?1,?2,?3,?4,?5)",
+            params![project, s.name, s.order, s.collapsed, planify_ref(&s.id)],
         )?;
         section_map.insert(s.id.clone(), tx.last_insert_rowid());
         report.sections += 1;
     }
 
-    let mut item_map: HashMap<String, Id> = HashMap::new();
-    for it in &data.items {
-        let project = project_map.get(&it.project_id).copied().unwrap_or(inbox);
-        let section = section_map.get(&it.section_id).copied();
-        let priority = (5 - it.priority.clamp(1, 4)).clamp(1, 4);
-        let completed_at = if it.checked {
-            convert_datetime(&it.completed_at).or_else(|| Some(now_string()))
-        } else {
-            None
-        };
-        tx.execute(
-            "INSERT INTO items (project_id,section_id,content,description,priority,due,pinned,checked,completed_at,added_at,child_order)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-            params![
-                project,
-                section,
-                it.content,
-                it.description,
-                priority,
-                convert_due(&it.due),
-                it.pinned,
-                it.checked,
-                completed_at,
-                convert_datetime(&it.added_at).unwrap_or_else(now_string),
-                it.child_order
-            ],
-        )?;
-        let id = tx.last_insert_rowid();
-        item_map.insert(it.id.clone(), id);
-        report.tasks += 1;
+    let set_labels = |tx: &rusqlite::Transaction, id: Id, it: &PItem| -> rusqlite::Result<()> {
+        tx.execute("DELETE FROM item_labels WHERE item_id=?1", [id])?;
         for l in &it.labels {
             if let Some(label) = label_by_ref.get(l) {
                 tx.execute(
@@ -631,34 +857,93 @@ pub fn apply(store: &mut Store, data: &PlanifyData) -> Result<ImportReport> {
                 )?;
             }
         }
+        Ok(())
+    };
+
+    let mut item_map: HashMap<String, Id> = HashMap::new();
+    let mut new_items: std::collections::HashSet<Id> = std::collections::HashSet::new();
+    for it in &data.items {
+        let project = project_map.get(&it.project_id).copied().unwrap_or(inbox);
+        let section = section_map.get(&it.section_id).copied();
+        let c = convert_item(it);
+        if let Some(&id) = matches.items.get(&it.id) {
+            item_map.insert(it.id.clone(), id);
+            match on_existing {
+                OnExisting::Replace => {
+                    tx.execute(
+                        "UPDATE items SET content=?2, description=?3, priority=?4, due=?5, pinned=?6, checked=?7,
+                           completed_at=?8, project_id=?9, section_id=?10, source_ref=?11 WHERE id=?1",
+                        params![id, it.content, it.description, c.priority, c.due, it.pinned, it.checked, c.completed_at, project, section, planify_ref(&it.id)],
+                    )?;
+                    set_labels(&tx, id, it)?;
+                    report.replaced += 1;
+                }
+                OnExisting::Skip => {
+                    tx.execute(
+                        "UPDATE items SET source_ref=?2 WHERE id=?1 AND source_ref IS NULL",
+                        params![id, planify_ref(&it.id)],
+                    )?;
+                    report.skipped += 1;
+                }
+            }
+            continue;
+        }
+        tx.execute(
+            "INSERT INTO items (project_id,section_id,content,description,priority,due,pinned,checked,completed_at,added_at,child_order,source_ref)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            params![project, section, it.content, it.description, c.priority, c.due, it.pinned, it.checked, c.completed_at, c.added_at, it.child_order, planify_ref(&it.id)],
+        )?;
+        let id = tx.last_insert_rowid();
+        item_map.insert(it.id.clone(), id);
+        new_items.insert(id);
+        report.tasks += 1;
+        set_labels(&tx, id, it)?;
     }
-    // Subtasks: link to parents and inherit the parent's project/section.
+    // Subtasks: link new (or replaced) tasks to their parents; they inherit
+    // the parent's project and section. Skipped tasks are left as they are.
     for it in data.items.iter().filter(|i| !i.parent_id.is_empty()) {
-        let Some(parent) = item_map.get(&it.parent_id) else {
+        let Some(&id) = item_map.get(&it.id) else {
+            continue;
+        };
+        let relink = new_items.contains(&id) || on_existing == OnExisting::Replace;
+        if !relink {
+            continue;
+        }
+        let Some(&parent) = item_map.get(&it.parent_id) else {
             report.orphaned_subtasks += 1;
             continue;
         };
-        if let Some(id) = item_map.get(&it.id) {
-            tx.execute(
-                "UPDATE items SET parent_id=?2,
-                   project_id=(SELECT project_id FROM items WHERE id=?2),
-                   section_id=(SELECT section_id FROM items WHERE id=?2)
-                 WHERE id=?1",
-                params![id, parent],
-            )?;
+        if parent == id {
+            continue;
         }
+        tx.execute(
+            "UPDATE items SET parent_id=?2,
+               project_id=(SELECT project_id FROM items WHERE id=?2),
+               section_id=(SELECT section_id FROM items WHERE id=?2)
+             WHERE id=?1",
+            params![id, parent],
+        )?;
     }
     for r in &data.reminders {
         let Some(item) = item_map.get(&r.item_id) else {
             continue;
         };
+        if !new_items.contains(item) && on_existing == OnExisting::Skip {
+            continue;
+        }
         let (date, time) = parse_due(&due_date_string(&r.due));
         if let (Some(d), Some(t)) = (date, time) {
-            tx.execute(
-                "INSERT INTO reminders (item_id,remind_at) VALUES (?1,?2)",
-                params![item, d.and_time(t).format("%Y-%m-%dT%H:%M:%S").to_string()],
-            )?;
-            report.reminders += 1;
+            let at = d.and_time(t).format("%Y-%m-%dT%H:%M:%S").to_string();
+            let exists: bool = tx
+                .prepare("SELECT 1 FROM reminders WHERE item_id=?1 AND remind_at=?2")?
+                .exists(params![item, at])?;
+            if !exists {
+                tx.execute(
+                    "INSERT INTO reminders (item_id,remind_at) VALUES (?1,?2)",
+                    params![item, at],
+                )?;
+                report.reminders += 1;
+            }
         }
     }
     tx.commit()?;
@@ -721,7 +1006,7 @@ mod tests {
         let mut s = store();
         let inbox_before = s.open_count(s.inbox_id());
         let data = read_planify_file(&path).unwrap();
-        let report = apply(&mut s, &data).unwrap();
+        let report = apply(&mut s, &data, OnExisting::Skip).unwrap();
         assert_eq!(
             report,
             ImportReport {
@@ -730,6 +1015,8 @@ mod tests {
                 tasks: 3,
                 labels: 1,
                 reminders: 1,
+                replaced: 0,
+                skipped: 0,
                 orphaned_subtasks: 0,
             }
         );
@@ -788,7 +1075,7 @@ mod tests {
         });
         let mut s = store();
         let data = read_planify_backup(&json).unwrap();
-        let report = apply(&mut s, &data).unwrap();
+        let report = apply(&mut s, &data, OnExisting::Skip).unwrap();
         assert_eq!(report.tasks, 2);
         let item = s.items.iter().find(|i| i.content == "Report").unwrap();
         assert_eq!(item.priority, 2);
@@ -801,6 +1088,145 @@ mod tests {
             s.label(item.labels[0]).unwrap().name,
             "work",
             "existing label reused by name"
+        );
+    }
+
+    fn backup(priority: i64, labels: serde_json::Value, extra: bool) -> serde_json::Value {
+        let mut items = vec![serde_json::json!({
+            "id": "a", "content": "Report", "description": "", "project_id": "p", "section_id": "s",
+            "parent_id": "", "priority": priority, "due": "{\"date\":\"2026-12-01T09:00:00\"}",
+            "checked": false, "pinned": false, "is_deleted": false, "labels": labels,
+        })];
+        items.push(serde_json::json!({
+            "id": "a1", "content": "Draft", "project_id": "p", "section_id": "s", "parent_id": "a",
+            "priority": 1, "due": "", "checked": false, "is_deleted": false, "labels": [],
+        }));
+        if extra {
+            items.push(serde_json::json!({
+                "id": "b", "content": "Brand new", "project_id": "p", "section_id": "", "parent_id": "",
+                "priority": 1, "due": "", "checked": false, "is_deleted": false, "labels": [],
+            }));
+        }
+        serde_json::json!({
+            "version": "2.0", "date": "x",
+            "labels": [{"id": "l1", "name": "focus", "color": "red", "is_deleted": false}],
+            "projects": [{"id": "in", "name": "Inbox", "inbox_project": true, "is_deleted": false},
+                         {"id": "p", "name": "Work", "color": "red", "is_deleted": false}],
+            "sections": [{"id": "s", "name": "Now", "project_id": "p", "section_order": 0, "is_deleted": false}],
+            "items": items,
+        })
+    }
+
+    #[test]
+    fn report_lists_only_what_happened() {
+        let r = ImportReport {
+            tasks: 1,
+            replaced: 5,
+            ..Default::default()
+        };
+        assert_eq!(r.to_string(), "1 new task, 5 tasks replaced");
+        assert_eq!(ImportReport::default().to_string(), "nothing new");
+    }
+
+    #[test]
+    fn reimport_detects_existing_and_skip_adds_nothing() {
+        let mut s = store();
+        let data = read_planify_backup(&backup(4, serde_json::json!(["focus"]), false)).unwrap();
+        assert_eq!(plan(&s, &data).unwrap().existing_tasks, 0);
+        apply(&mut s, &data, OnExisting::Skip).unwrap();
+        let (items, projects, sections) = (s.items.len(), s.projects.len(), s.sections.len());
+
+        let again = plan(&s, &data).unwrap();
+        assert_eq!(
+            (again.new_tasks, again.existing_tasks, again.changed_tasks),
+            (0, 2, 0)
+        );
+        assert_eq!((again.new_projects, again.new_sections), (0, 0));
+        assert!(again.needs_choice());
+
+        let report = apply(&mut s, &data, OnExisting::Skip).unwrap();
+        assert_eq!((report.tasks, report.skipped), (0, 2));
+
+        // Provenance survives a Metis backup → restore round trip.
+        let json = s.to_backup_json();
+        s.restore_from_json(&json).unwrap();
+        let after = plan(&s, &data).unwrap();
+        assert_eq!((after.new_tasks, after.existing_tasks), (0, 2));
+        assert_eq!(
+            (s.items.len(), s.projects.len(), s.sections.len()),
+            (items, projects, sections),
+            "no duplicates"
+        );
+    }
+
+    #[test]
+    fn replace_updates_changed_tasks_without_duplicating() {
+        let mut s = store();
+        let first = read_planify_backup(&backup(4, serde_json::json!(["focus"]), false)).unwrap();
+        apply(&mut s, &first, OnExisting::Skip).unwrap();
+        let count = s.items.len();
+
+        // Same task, now priority 2 (Planify 3) and no labels, plus one new task.
+        let second = read_planify_backup(&backup(3, serde_json::json!([]), true)).unwrap();
+        let p = plan(&s, &second).unwrap();
+        assert_eq!((p.new_tasks, p.existing_tasks, p.changed_tasks), (1, 2, 1));
+
+        // Skip leaves the existing task untouched but adds the new one.
+        let skipped = apply(&mut s, &second, OnExisting::Skip).unwrap();
+        assert_eq!((skipped.tasks, skipped.skipped), (1, 2));
+        let report = s.items.iter().find(|i| i.content == "Report").unwrap();
+        assert_eq!(report.priority, 1);
+        assert_eq!(report.labels.len(), 1);
+        assert_eq!(s.items.len(), count + 1);
+
+        // Replace updates it in place.
+        let replaced = apply(&mut s, &second, OnExisting::Replace).unwrap();
+        assert_eq!((replaced.tasks, replaced.replaced), (0, 3));
+        let report = s.items.iter().find(|i| i.content == "Report").unwrap();
+        assert_eq!(report.priority, 2);
+        assert!(report.labels.is_empty());
+        assert_eq!(s.items.len(), count + 1, "still no duplicates");
+        let draft = s.items.iter().find(|i| i.content == "Draft").unwrap();
+        assert_eq!(
+            draft.parent_id,
+            Some(report.id),
+            "subtask still under its parent"
+        );
+    }
+
+    #[test]
+    fn matches_existing_tasks_by_title_without_provenance() {
+        let mut s = store();
+        // Data that exists in Metis already (e.g. typed in, or imported before
+        // provenance was recorded): project "Work" with a task "Report".
+        let work = s.add_project("Work", "", "red").unwrap();
+        let id = s
+            .add_item(crate::store::NewItem {
+                priority: 3,
+                ..crate::store::NewItem::new(work, "Report")
+            })
+            .unwrap();
+        let data = read_planify_backup(&backup(4, serde_json::json!([]), false)).unwrap();
+        let p = plan(&s, &data).unwrap();
+        assert_eq!(
+            (
+                p.new_projects,
+                p.existing_tasks,
+                p.changed_tasks,
+                p.new_tasks
+            ),
+            (0, 1, 1, 1)
+        );
+        apply(&mut s, &data, OnExisting::Skip).unwrap();
+        assert_eq!(
+            s.item(id).unwrap().priority,
+            3,
+            "skip keeps the existing task as is"
+        );
+        assert_eq!(
+            s.projects.iter().filter(|p| p.name == "Work").count(),
+            1,
+            "project reused, not duplicated"
         );
     }
 
@@ -860,7 +1286,8 @@ mod real_files {
             let mut store = Store::open(Connection::open_in_memory().unwrap()).unwrap();
             let before = store.items.len();
             let max_seed_id = store.items.iter().map(|i| i.id).max().unwrap_or(0);
-            let result = read_planify_file(path).and_then(|d| apply(&mut store, &d));
+            let result =
+                read_planify_file(path).and_then(|d| apply(&mut store, &d, OnExisting::Skip));
             match result {
                 Ok(report) => {
                     let imported = store.items.len() - before;
