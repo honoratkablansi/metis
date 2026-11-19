@@ -122,7 +122,8 @@ mod win32 {
     pub const SC_DRAGMOVE: usize = 0xF012;
 
     fn hwnd(window: &gpui::Window) -> Option<HWND> {
-        match window.window_handle().ok()?.as_raw() {
+        // `Window::window_handle` (GPUI) shadows the raw-window-handle trait.
+        match HasWindowHandle::window_handle(window).ok()?.as_raw() {
             RawWindowHandle::Win32(h) => Some(h.hwnd.get() as HWND),
             _ => None,
         }
