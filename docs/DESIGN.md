@@ -33,7 +33,8 @@ Items marked ✅ are built and were checked by hand in a headless session. ⏳ m
 **Non-goals**
 - Cloud sync (Todoist / Nextcloud / CalDAV). The Accounts page is a placeholder.
 - Multiple "spaces" or databases (decided: no).
-- Collaboration, mobile, and Midnight / blockchain integration (deferred).
+- Collaboration and mobile (deferred).
+- Midnight integration beyond the opt-in **Notarize** feature, which is designed in [NOTARIZE.md](NOTARIZE.md) (in progress on `feat/midnight-notarize`).
 
 ---
 
