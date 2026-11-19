@@ -5,7 +5,8 @@ Metis is a local-first desktop task manager written in Rust with
 [GPUI](https://gpui.rs) and
 [gpui-component](https://github.com/longbridge/gpui-component). Everything is
 stored in one SQLite file on your machine. Metis has no account, does no sync
-and makes no network calls.
+and makes no network calls. The one exception is `metis verify-proof`, which
+reads from a public Midnight indexer when you check a notarization proof.
 
 ![Project in list view](docs/screenshots/project.png)
 
@@ -42,8 +43,25 @@ nix-shell --run 'cargo run --release'   # run
 nix-shell --run 'cargo test'            # test
 ```
 
-Without Nix you need a Rust toolchain plus the GPUI system libraries (Vulkan,
-Wayland and/or X11, fontconfig, freetype). `shell.nix` lists them.
+Without Nix you need Rust 1.95 or newer, cmake and a C compiler (for the
+Midnight crates' native code), plus the GPUI system libraries (Vulkan,
+Wayland and/or X11, fontconfig, freetype). `shell.nix` lists them and pins
+the Rust toolchain.
+
+## Command line
+
+```sh
+metis import-planify <file>...   # import Planify backups
+metis restore <file>             # replace all data with a backup
+metis backup                     # write a backup now
+metis verify-proof <file>        # check a .metis-proof.json notarization proof
+```
+
+`metis verify-proof` checks the proof file itself, then asks the public
+Midnight indexer whether the commitment is on-chain and when. `--offline`
+skips the indexer; `--indexer <url>` uses another one. It exits with 0 when
+the proof is valid, 1 when it isn't, and 3 when the indexer couldn't be
+asked. `metis --help` lists every command.
 
 Data lives in `$XDG_DATA_HOME/metis/` (override with `METIS_DATA_DIR`).
 
