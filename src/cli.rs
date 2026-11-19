@@ -53,7 +53,8 @@ Development (local Midnight devnet only, see docs/NOTARIZE.md):
                                               notarize through the sidecar and export the proof
         --dev-sidecar     the built sidecar (midnight/sidecar/dist/main.js), run with `node`
         --dev-config      JSON file with the sidecar's init parameters, seed included;
-                          networkId must be \"undeployed\"
+                          networkId must be \"undeployed\"; \"prover\": \"inProcess\" proves
+                          in the sidecar (no proof server), \"http\" (default) at proofServerUrl
         --out <file>      where to write the proof (default notarization-<id>.metis-proof.json)
 ";
 
@@ -586,6 +587,7 @@ fn dev_notarize(
         .trim_start_matches("0x")
         .to_ascii_lowercase();
     let network = network.to_string();
+    let proving = dev_prover(&config)?;
 
     let mut store =
         Store::open_default().with_context(|| format!("opening {}", Store::db_path().display()))?;
@@ -602,7 +604,7 @@ fn dev_notarize(
         .call("init", config)?
         .map_err(|e| anyhow!("the sidecar refused init: {e}"))?;
     println!(
-        "sidecar started; wallet {}",
+        "sidecar started; wallet {}, proving {proving}",
         init.get("address").and_then(Value::as_str).unwrap_or("?")
     );
     let answer = sidecar.call("notarize", json!({ "commitment": commitment }))?;
@@ -660,6 +662,21 @@ fn dev_notarize(
     std::fs::write(&path, proof).with_context(|| format!("writing {}", path.display()))?;
     println!("proof written to {}", path.display());
     Ok(code)
+}
+
+/// Where the dev config has the sidecar prove, for the log: the `prover`
+/// init parameter (`"http"`, the default, or `"inProcess"`). The sidecar
+/// validates it again; this catches a typo before anything is stored.
+fn dev_prover(config: &Value) -> anyhow::Result<String> {
+    let url = config.get("proofServerUrl").and_then(Value::as_str);
+    match config.get("prover") {
+        None | Some(Value::Null) => Ok(format!("at {}", url.unwrap_or("?"))),
+        Some(Value::String(m)) if m == "http" => Ok(format!("at {}", url.unwrap_or("?"))),
+        Some(Value::String(m)) if m == "inProcess" => Ok("in process".to_string()),
+        Some(other) => {
+            bail!("the dev config's prover must be \"http\" or \"inProcess\", not {other}")
+        }
+    }
 }
 
 #[cfg(test)]
@@ -828,5 +845,25 @@ mod tests {
         assert_eq!(run(&["x.json", "--indexer"]).0, 2);
         assert_eq!(run(&["--bogus", "x.json"]).0, 2);
         assert_eq!(run(&["/nonexistent/x.json"]).0, 1);
+    }
+
+    #[test]
+    fn dev_config_prover() {
+        let url = json!({"proofServerUrl": "http://127.0.0.1:16300"});
+        assert_eq!(dev_prover(&url).unwrap(), "at http://127.0.0.1:16300");
+        let http = json!({"prover": "http", "proofServerUrl": "http://127.0.0.1:16300"});
+        assert_eq!(dev_prover(&http).unwrap(), "at http://127.0.0.1:16300");
+        assert_eq!(
+            dev_prover(&json!({"prover": "inProcess"})).unwrap(),
+            "in process"
+        );
+        for bad in [json!({"prover": "wasm"}), json!({"prover": 1})] {
+            assert!(
+                dev_prover(&bad)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("inProcess")
+            );
+        }
     }
 }

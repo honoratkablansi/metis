@@ -116,6 +116,13 @@ describe('classify', () => {
     expect(classify(new Error('Insufficient DUST balance to pay fee'), where).kind).toBe('NO_DUST');
     expect(classify(Object.assign(new Error('tx failed'), { code: 'MIDNIGHT_JS_C_TX_FAILED' }), where).kind).toBe('TX_FAILED');
     expect(classify(new Error('weird'), where)).toMatchObject({ kind: 'INTERNAL', message: 'weird' });
+    // In-process proving: a parameter download that failed, however deep the libraries wrapped it.
+    const params = Object.assign(new Error("couldn't download https://srs.midnight.network/bls_midnight_2p8: fetch failed"), {
+      name: 'ProvingParamsError',
+    });
+    const wrapped = new Error('Failed to prove transaction', { cause: new Error('ClientError', { cause: params }) });
+    expect(classify(wrapped, where)).toMatchObject({ kind: 'PARAMS_UNAVAILABLE', message: expect.stringMatching(/MIDNIGHT_PP/) });
+    expect(ErrorCodes.PARAMS_UNAVAILABLE).toBe(-32019);
     const known = rpcError('NO_CONTRACT', 'x');
     expect(classify(known)).toBe(known);
   });

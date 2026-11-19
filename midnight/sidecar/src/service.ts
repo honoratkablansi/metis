@@ -5,6 +5,10 @@
 import { classify, rpcError, RpcError } from './errors.js';
 import type { Handler } from './rpc.js';
 
+/** Where proofs are made: at a proof server over HTTP, or in this process (option C). */
+export type ProverMode = 'inProcess' | 'http';
+export const PROVER_MODES: readonly ProverMode[] = ['inProcess', 'http'];
+
 export type Config = {
   networkId: string;
   /** Node WebSocket RPC URL (ws:// or wss://). */
@@ -13,8 +17,15 @@ export type Config = {
   indexerUrl: string;
   /** Indexer GraphQL WebSocket URL. Default: indexerUrl with ws(s):// and "/ws" appended. */
   indexerWsUrl: string;
-  /** Proof server base URL. */
-  proofServerUrl: string;
+  /** Where proofs are made: a proof server (`http`, the default) or this process (`inProcess`). */
+  prover: ProverMode;
+  /** Proof server base URL. Required for `http`; ignored by `inProcess`. */
+  proofServerUrl: string | null;
+  /**
+   * `inProcess`: where Midnight's proving parameters are cached. Default: as the
+   * ledger picks it ($MIDNIGHT_PP, $XDG_CACHE_HOME/midnight/zk-params, ~/.cache/midnight/zk-params).
+   */
+  paramsDir: string | null;
   /** Notary contract address (hex). Needed by `notarize`; `deploy` sets it. */
   contractAddress: string | null;
   /** Directory for the sidecar's own state (private-state store). Created if missing. */
@@ -137,6 +148,8 @@ const INIT_KEYS = [
   'indexerUrl',
   'indexerWsUrl',
   'proofServerUrl',
+  'prover',
+  'paramsDir',
   'contractAddress',
   'dataDir',
   'seed',
@@ -161,6 +174,10 @@ export function parseInit(params: unknown): { config: Config; seed: Uint8Array }
   const seed = hexBytes(p.seed, 'seed', 32);
   const allowDeploy = p.allowDeploy ?? networkId === 'undeployed';
   if (typeof allowDeploy !== 'boolean') throw rpcError('INVALID_PARAMS', 'allowDeploy must be a boolean');
+  const prover = p.prover ?? 'http';
+  if (typeof prover !== 'string' || !(PROVER_MODES as readonly string[]).includes(prover)) {
+    throw rpcError('INVALID_PARAMS', `prover must be one of ${PROVER_MODES.map((m) => `"${m}"`).join(', ')}`);
+  }
   const syncTimeoutMs = p.syncTimeoutMs ?? DEFAULT_SYNC_TIMEOUT_MS;
   if (typeof syncTimeoutMs !== 'number' || !Number.isInteger(syncTimeoutMs) || syncTimeoutMs < 0 || syncTimeoutMs > 3_600_000) {
     throw rpcError('INVALID_PARAMS', 'syncTimeoutMs must be a whole number of milliseconds, at most one hour');
@@ -170,7 +187,10 @@ export function parseInit(params: unknown): { config: Config; seed: Uint8Array }
     nodeUrl: url(p, 'nodeUrl', ['ws:', 'wss:'], true),
     indexerUrl,
     indexerWsUrl,
-    proofServerUrl: url(p, 'proofServerUrl', ['http:', 'https:'], true),
+    prover: prover as ProverMode,
+    proofServerUrl:
+      prover === 'http' ? url(p, 'proofServerUrl', ['http:', 'https:'], true) : (url(p, 'proofServerUrl', ['http:', 'https:'], false) ?? null),
+    paramsDir: str(p, 'paramsDir', false) ?? null,
     contractAddress: p.contractAddress === undefined || p.contractAddress === null ? null : contractAddress(p.contractAddress),
     dataDir: str(p, 'dataDir', true),
     allowDeploy,
@@ -212,7 +232,11 @@ export function createService(backend: Backend, log: (msg: string) => void = () 
     return run;
   };
 
-  const where = () => ({ proofServer: config?.proofServerUrl, node: config?.nodeUrl, indexer: config?.indexerUrl });
+  const where = () => ({
+    proofServer: config?.prover === 'http' ? (config.proofServerUrl ?? undefined) : undefined,
+    node: config?.nodeUrl,
+    indexer: config?.indexerUrl,
+  });
 
   const synced = async (c: Config): Promise<void> => {
     try {
@@ -223,6 +247,7 @@ export function createService(backend: Backend, log: (msg: string) => void = () 
   };
 
   const proofServer = async (c: Config): Promise<void> => {
+    if (c.prover !== 'http') return;
     if (!(await backend.proofServerUp())) {
       throw rpcError('PROOF_SERVER_DOWN', `no proof server at ${c.proofServerUrl}: start it (docker) and try again`);
     }
@@ -253,25 +278,33 @@ export function createService(backend: Backend, log: (msg: string) => void = () 
         await starting;
       } catch (err) {
         starting = null;
-        throw classify(err, { proofServer: parsed.config.proofServerUrl, node: parsed.config.nodeUrl, indexer: parsed.config.indexerUrl });
+        throw classify(err, {
+          proofServer: parsed.config.proofServerUrl ?? undefined,
+          node: parsed.config.nodeUrl,
+          indexer: parsed.config.indexerUrl,
+        });
       } finally {
         parsed.seed.fill(0);
       }
       config = parsed.config;
       address = started.address;
-      log(`started on ${config.networkId}, address ${address}`);
-      return { network: config.networkId, address, contractAddress: config.contractAddress };
+      log(`started on ${config.networkId}, address ${address}, proving ${config.prover === 'http' ? `at ${config.proofServerUrl}` : 'in process'}`);
+      return { network: config.networkId, address, contractAddress: config.contractAddress, prover: config.prover };
     },
 
     async status(params) {
       noOtherKeys(asObject(params), []);
       const c = ready();
-      const [s, proofServerUp] = await Promise.all([backend.status(), backend.proofServerUp()]);
+      const [s, proofServerUp] = await Promise.all([
+        backend.status(),
+        c.prover === 'http' ? backend.proofServerUp() : Promise.resolve(null),
+      ]);
       return {
         network: c.networkId,
         address,
         contractAddress: c.contractAddress,
         synced: s.synced,
+        prover: c.prover,
         proofServer: proofServerUp,
         balances: { night: s.night, dust: s.dust },
         unregisteredNightUtxos: s.unregisteredNightUtxos,

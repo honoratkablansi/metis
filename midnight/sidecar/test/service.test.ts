@@ -90,6 +90,10 @@ describe('init', () => {
       [{ contractAddress: 'xyz' }, /contractAddress/],
       [{ syncTimeoutMs: -1 }, /syncTimeoutMs/],
       [{ allowDeploy: 'yes' }, /allowDeploy/],
+      [{ prover: 'wasm' }, /prover must be one of "inProcess", "http"/],
+      [{ prover: 'http', proofServerUrl: undefined }, /proofServerUrl is required/],
+      [{ prover: 'inProcess', proofServerUrl: 'ftp://x' }, /proofServerUrl must start with http:/],
+      [{ prover: 'inProcess', paramsDir: '' }, /paramsDir must be a non-empty string/],
       [{ surprise: 1 }, /unknown parameter\(s\): surprise/],
     ];
     for (const [over, msg] of bad) {
@@ -114,10 +118,26 @@ describe('init', () => {
       network: 'undeployed',
       address: 'mn_addr_test1',
       contractAddress: CONTRACT,
+      prover: 'http',
     });
     expect(Buffer.from(m.seed()!).toString('hex')).toBe(SEED);
     expect((await rpc('init', initParams())).error.data.code).toBe('ALREADY_INITIALIZED');
     expect(logs.join('\n')).not.toContain(SEED);
+  });
+
+  it('prover: http by default, inProcess needs no proof server URL', () => {
+    expect(parseInit(initParams()).config).toMatchObject({ prover: 'http', proofServerUrl: 'http://127.0.0.1:16300', paramsDir: null });
+    expect(parseInit(initParams({ prover: 'inProcess', proofServerUrl: undefined })).config).toMatchObject({
+      prover: 'inProcess',
+      proofServerUrl: null,
+      paramsDir: null,
+    });
+    // A proof server URL may stay in the file; in-process proving ignores it.
+    expect(parseInit(initParams({ prover: 'inProcess', paramsDir: '/var/cache/zk' })).config).toMatchObject({
+      prover: 'inProcess',
+      proofServerUrl: 'http://127.0.0.1:16300',
+      paramsDir: '/var/cache/zk',
+    });
   });
 
   it('a failed start can be retried', async () => {
@@ -235,6 +255,7 @@ describe('other methods', () => {
       address: 'mn_addr_test1',
       contractAddress: CONTRACT,
       synced: true,
+      prover: 'http',
       proofServer: true,
       balances: { night: '10', dust: '5' },
       unregisteredNightUtxos: 0,
@@ -245,6 +266,21 @@ describe('other methods', () => {
       faucetUrl: 'https://faucet.preview.midnight.network/',
     });
     expect((await rpc('status', { x: 1 })).error.code).toBe(ErrorCodes.INVALID_PARAMS);
+  });
+
+  it('inProcess never asks about a proof server', async () => {
+    const m = mockBackend({ proofServerUp: vi.fn(async () => false) });
+    const { rpc } = await session(m.backend, initParams({ prover: 'inProcess', proofServerUrl: 'http://127.0.0.1:1' }));
+    expect((await rpc('status')).result).toMatchObject({ prover: 'inProcess', proofServer: null });
+    expect((await rpc('notarize', { commitment: C1 })).result).toMatchObject({ txHash: 'aa', blockHeight: 42 });
+    expect((await rpc('deploy')).result).toMatchObject({ contractAddress: '99'.repeat(32) });
+    m.backend.status = vi.fn(async () => ({ synced: true, night: 10n, dust: 0n, unregisteredNightUtxos: 2 }));
+    expect((await rpc('registerDust')).result).toEqual({ registered: 2, txId: 'dd' });
+    expect(m.backend.proofServerUp).not.toHaveBeenCalled();
+    // A connection failure while proving in process isn't blamed on the (unused) proof server URL.
+    m.backend.status = vi.fn(async () => ({ synced: true, night: 10n, dust: 5n, unregisteredNightUtxos: 0 }));
+    m.backend.notarize = vi.fn(async () => Promise.reject(new Error('connect ECONNREFUSED 127.0.0.1:1')));
+    expect((await rpc('notarize', { commitment: 'ef'.repeat(32) })).error.data.code).toBe('NETWORK');
   });
 
   it('registerDust', async () => {

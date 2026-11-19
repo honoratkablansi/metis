@@ -23,6 +23,7 @@ import {
   type UtxoWithMeta,
 } from '@midnightntwrk/wallet-sdk';
 import { ZswapSecretKeys, DustSecretKey, unshieldedToken } from '@midnightntwrk/ledger-v9';
+import type { KeyMaterialProvider } from './prover.js';
 
 // The wallet SDK's indexer client subscribes over WebSocket; Node 22 has no
 // global WebSocket that speaks the graphql-ws subprotocol the way `ws` does.
@@ -36,9 +37,15 @@ export type Endpoints = {
   indexerHttp: string;
   /** Indexer GraphQL over WebSocket, e.g. ws://127.0.0.1:18088/api/v4/graphql/ws */
   indexerWs: string;
-  /** Proof server, e.g. http://127.0.0.1:16300 */
-  proofServer: string;
+  /** Where proofs are made: a proof server, or this process (option C). */
+  proving: Proving;
 };
+
+export type Proving =
+  /** A proof server, e.g. http://127.0.0.1:16300 */
+  | { kind: 'http'; url: string }
+  /** The WASM prover in this process, reading Midnight's key material through `keyMaterial`. */
+  | { kind: 'inProcess'; keyMaterial: KeyMaterialProvider };
 
 export type Wallet = {
   facade: WalletFacade;
@@ -55,7 +62,10 @@ function configuration(ep: Endpoints, additionalFeeOverhead: bigint): DefaultCon
   return {
     networkId: ep.networkId as DefaultConfiguration['networkId'],
     relayURL: new URL(ep.nodeWs),
-    provingServerUrl: new URL(ep.proofServer),
+    // The wallet proves its own parts (the DUST fee spend) here.
+    ...(ep.proving.kind === 'http'
+      ? { provingServerUrl: new URL(ep.proving.url) }
+      : { provers: { v9: { kind: 'wasm' as const, keyMaterialProvider: ep.proving.keyMaterial } } }),
     indexerClientConnection: { indexerHttpUrl: ep.indexerHttp, indexerWsUrl: ep.indexerWs },
     txHistoryStorage: new InMemoryTransactionHistoryStorage(WalletEntrySchema, mergeWalletEntries),
     costParameters: { feeBlocksMargin: 5, additionalFeeOverhead },

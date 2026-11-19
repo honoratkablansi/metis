@@ -11,32 +11,66 @@
 //    row), then `metis verify-proof` against the devnet indexer: valid. A
 //    tampered proof and a never-submitted commitment must fail.
 //
+// Option C (in-process proving): `--in-process`, or PROVER=inProcess. The
+// sidecar proves everything itself (the contract call and the wallet's DUST
+// fee spend) and the proof server URL it is given points at a closed port, so
+// any request to a proof server would fail. The Metis leg also runs with the
+// parameter host pointed at a closed port: it must work from the cache the
+// sidecar leg filled. A last sidecar, with an empty cache and no host, must
+// answer PARAMS_UNAVAILABLE.
+//
+//   WALLET=C node midnight/devnet/e2e.mjs --in-process
+//
 // Environment (all optional):
 //   WALLETS           wallets file from fund-wallets.sh (default midnight/devnet/wallets.json)
 //   WALLET            which wallet to use (default A)
 //   METIS_BIN         a built metis binary; default: `cargo build`, then the binary it reports
 //   NODE_URL          default ws://127.0.0.1:19944
 //   INDEXER_URL       default http://127.0.0.1:18088/api/v4/graphql
-//   PROOF_SERVER_URL  default http://127.0.0.1:16300
+//   PROOF_SERVER_URL  default http://127.0.0.1:16300 (with --in-process: a closed port)
+//   PROVER            http (default) or inProcess
+//   MIDNIGHT_PP       --in-process: the parameter cache (default as the ledger picks it)
 //   KEEP_TMP=1        keep the temporary directory
+//   VERBOSE=1         echo the sidecar's log
 
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { copyFileSync, chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { createServer } from 'node:net';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, '..', '..');
 const sidecarDir = join(repo, 'midnight', 'sidecar');
+const prover = process.argv.includes('--in-process') ? 'inProcess' : (process.env.PROVER ?? 'http');
+if (prover !== 'http' && prover !== 'inProcess') {
+  console.error(`e2e: PROVER must be http or inProcess, not ${prover}`);
+  process.exit(2);
+}
+const inProcess = prover === 'inProcess';
+
+/** A localhost port nothing listens on (bound, then released). */
+function closedPort() {
+  return new Promise((resolve, reject) => {
+    const srv = createServer();
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const { port } = srv.address();
+      srv.close(() => resolve(port));
+    });
+  });
+}
+const deadUrl = inProcess ? `http://127.0.0.1:${await closedPort()}` : null;
+
 const env = {
   wallets: process.env.WALLETS ?? join(here, 'wallets.json'),
   wallet: process.env.WALLET ?? 'A',
   node: process.env.NODE_URL ?? 'ws://127.0.0.1:19944',
   indexer: process.env.INDEXER_URL ?? 'http://127.0.0.1:18088/api/v4/graphql',
-  proofServer: process.env.PROOF_SERVER_URL ?? 'http://127.0.0.1:16300',
+  proofServer: process.env.PROOF_SERVER_URL ?? deadUrl ?? 'http://127.0.0.1:16300',
 };
 
 const t0 = Date.now();
@@ -70,6 +104,11 @@ async function health() {
   }).then((r) => r.json(), () => null);
   if (!idx?.data?.block) die(`no indexer at ${env.indexer}`);
   const ps = await fetch(`${env.proofServer}/health`).then((r) => r.ok, () => false);
+  if (inProcess) {
+    check(!ps, 'in-process: no proof server answers at the URL the sidecar is given', env.proofServer);
+    say(`devnet up: node block ${parseInt(rpc.result.number, 16)}, indexer block ${idx.data.block.height}; proving in process`);
+    return;
+  }
   if (!ps) die(`no proof server at ${env.proofServer}/health`);
   say(`devnet up: node block ${parseInt(rpc.result.number, 16)}, indexer block ${idx.data.block.height}, proof server ok`);
 }
@@ -111,8 +150,11 @@ function walletSeed() {
 // ----- the sidecar, as Metis runs it -------------------------------------------
 
 class Sidecar {
-  constructor() {
-    this.child = spawn('node', [join(sidecarDir, 'dist', 'main.js')], { stdio: ['pipe', 'pipe', 'pipe'] });
+  constructor(extraEnv = {}) {
+    this.child = spawn('node', [join(sidecarDir, 'dist', 'main.js')], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: { ...process.env, ...extraEnv },
+    });
     this.nextId = 1;
     this.waiting = new Map();
     this.stderr = [];
@@ -121,8 +163,22 @@ class Sidecar {
       this.waiting.get(msg.id)?.(msg);
       this.waiting.delete(msg.id);
     });
-    createInterface({ input: this.child.stderr }).on('line', (line) => this.stderr.push(line));
+    createInterface({ input: this.child.stderr }).on('line', (line) => {
+      this.stderr.push(line);
+      if (process.env.VERBOSE) console.error(`      | ${line}`);
+    });
     this.exited = new Promise((r) => this.child.on('exit', (code) => r(code)));
+  }
+
+  /** Resident and peak resident memory (MB), from /proc (Linux), workers included. */
+  memory() {
+    try {
+      const status = readFileSync(`/proc/${this.child.pid}/status`, 'utf8');
+      const mb = (key) => Math.round(Number(status.match(new RegExp(`${key}:\\s+(\\d+) kB`))?.[1] ?? 0) / 1024);
+      return { rssMb: mb('VmRSS'), peakMb: mb('VmHWM') };
+    } catch {
+      return null;
+    }
   }
 
   call(method, params = {}) {
@@ -143,6 +199,7 @@ async function sidecarLeg(seed, tmp) {
     nodeUrl: env.node,
     indexerUrl: env.indexer,
     proofServerUrl: env.proofServer,
+    prover,
     dataDir: join(tmp, 'sidecar-data'),
     seed,
   });
@@ -154,6 +211,7 @@ async function sidecarLeg(seed, tmp) {
     await new Promise((r) => setTimeout(r, 500));
   }
   timings.syncMs = Date.now() - t;
+  timings.memAfterSync = s.memory();
   check(status.result?.synced === true, 'wallet synced', `${timings.syncMs} ms; NIGHT ${status.result?.balances.night}, DUST ${status.result?.balances.dust}`);
 
   const early = await s.call('notarize', { commitment: '00'.repeat(32) });
@@ -181,6 +239,7 @@ async function sidecarLeg(seed, tmp) {
     n1.error ? JSON.stringify(n1.error) : `tx ${n1.result.txHash}, block ${n1.result.blockHeight}, time ${new Date(n1.result.blockTimeMs).toISOString()}`,
   );
   timings.notarize = n1.result?.timingsMs;
+  timings.memAfterNotarize = s.memory();
 
   t = Date.now();
   const n2 = await s.call('notarize', { commitment });
@@ -192,13 +251,14 @@ async function sidecarLeg(seed, tmp) {
   check(shut.result?.ok === true && code === 0, 'shutdown', `exit ${code}`);
   const seedSeen = s.stderr.some((l) => l.includes(seed));
   check(!seedSeen, 'the seed never appears in the sidecar log');
+  timings.paramsLog = s.stderr.filter((l) => l.includes('params:'));
   return { contract, commitment, tx: n1.result, deployFee: dep.result.feePaid, timings };
 }
 
 // ----- Metis -------------------------------------------------------------------
 
-function metis(bin, dataDir, args) {
-  const r = spawnSync(bin, args, { env: { ...process.env, METIS_DATA_DIR: dataDir }, encoding: 'utf8' });
+function metis(bin, dataDir, args, extraEnv = {}) {
+  const r = spawnSync(bin, args, { env: { ...process.env, METIS_DATA_DIR: dataDir, ...extraEnv }, encoding: 'utf8' });
   return { code: r.status, out: r.stdout, err: r.stderr };
 }
 
@@ -240,6 +300,7 @@ async function metisLeg(bin, seed, contract, tmp) {
       nodeUrl: env.node,
       indexerUrl: env.indexer,
       proofServerUrl: env.proofServer,
+      prover,
       contractAddress: contract,
       dataDir: join(tmp, 'sidecar-data-metis'),
       seed,
@@ -249,11 +310,21 @@ async function metisLeg(bin, seed, contract, tmp) {
   const proof = join(tmp, 'task.metis-proof.json');
   say('metis notarize --dev-sidecar');
   const t = Date.now();
-  const n = metis(bin, dataDir, ['notarize', '--task', String(id), '--dev-sidecar', join(sidecarDir, 'dist', 'main.js'), '--dev-config', config, '--out', proof]);
+  // In process, this second sidecar must manage with the cache alone: no parameter host.
+  const offline = inProcess ? { MIDNIGHT_PARAM_SOURCE: `http://127.0.0.1:${await closedPort()}/` } : {};
+  const n = metis(
+    bin,
+    dataDir,
+    ['notarize', '--task', String(id), '--dev-sidecar', join(sidecarDir, 'dist', 'main.js'), '--dev-config', config, '--out', proof],
+    offline,
+  );
   const notarizeMs = Date.now() - t;
   console.log(n.out.trim().replace(/^/gm, '      '));
   check(n.code === 0 && existsSync(proof), 'metis notarize --dev-sidecar', `${notarizeMs} ms${n.code === 0 ? '' : `; ${n.err.trim().split('\n').filter((l) => !l.startsWith('[metis-sidecar]')).join(' / ')}`}`);
   check(!(n.out + n.err).includes(seed), 'the seed never appears in metis output');
+  if (inProcess) {
+    check(!/downloaded |not cached/.test(n.err), 'in-process: the Metis leg proved from the cache, with the parameter host unreachable');
+  }
 
   const p = JSON.parse(readFileSync(proof, 'utf8'));
   check(p.network === 'undeployed' && p.contract === contract && /^[0-9a-f]{64}$/.test(p.tx_hash), 'proof file carries network, contract and transaction');
@@ -298,6 +369,32 @@ async function metisLeg(bin, seed, contract, tmp) {
   return { notarizeMs, proof: p };
 }
 
+// ----- in process: no cache and no parameter host -------------------------------
+
+async function noParamsLeg(seed, contract, tmp) {
+  const s = new Sidecar({ MIDNIGHT_PARAM_SOURCE: `http://127.0.0.1:${await closedPort()}/` });
+  const init = await s.call('init', {
+    networkId: 'undeployed',
+    nodeUrl: env.node,
+    indexerUrl: env.indexer,
+    prover: 'inProcess',
+    paramsDir: join(tmp, 'empty-params'),
+    contractAddress: contract,
+    dataDir: join(tmp, 'sidecar-data-noparams'),
+    seed,
+  });
+  check(!init.error, 'in-process sidecar starts without parameters', JSON.stringify(init.error ?? ''));
+  const t = Date.now();
+  const n = await s.call('notarize', { commitment: randomBytes(32).toString('hex') });
+  check(
+    n.error?.data?.code === 'PARAMS_UNAVAILABLE',
+    'in-process: no cache and no parameter host is PARAMS_UNAVAILABLE',
+    `${Date.now() - t} ms; ${n.error ? n.error.message : JSON.stringify(n.result)}`,
+  );
+  await s.call('shutdown');
+  await s.exited;
+}
+
 // ----- main --------------------------------------------------------------------
 
 const tmp = mkdtempSync(join(tmpdir(), 'metis-e2e-'));
@@ -313,8 +410,10 @@ try {
 
   const a = await sidecarLeg(seed, tmp);
   const b = await metisLeg(bin, seed, a.contract, tmp);
+  if (inProcess) await noParamsLeg(seed, a.contract, tmp);
 
   console.log('\nSummary');
+  console.log(`  prover          ${prover}${inProcess ? ` (proof server URL ${env.proofServer}: closed)` : ` at ${env.proofServer}`}`);
   console.log(`  contract        ${a.contract}`);
   console.log(`  sidecar tx      ${a.tx?.txHash} (block ${a.tx?.blockHeight})`);
   console.log(`  metis tx        ${b.proof.tx_hash} (block ${b.proof.block_height}, ${new Date(b.proof.block_time_ms).toISOString()})`);
@@ -323,6 +422,8 @@ try {
   console.log(`  notarize        ${a.timings.notarizeMs} ms: ${JSON.stringify(a.timings.notarize)}`);
   console.log(`  repeat check    ${a.timings.repeatMs} ms`);
   console.log(`  metis notarize  ${b.notarizeMs} ms (process start, sync, prove, submit, inclusion)`);
+  console.log(`  sidecar memory  after sync ${JSON.stringify(a.timings.memAfterSync)}, after notarize ${JSON.stringify(a.timings.memAfterNotarize)}`);
+  for (const l of a.timings.paramsLog) console.log(`  ${l.replace('[metis-sidecar] ', '')}`);
   console.log(`  fees paid       deploy ${a.deployFee}, notarize ${a.tx?.feePaid} (SPECK, from the indexer)`);
   console.log(failures === 0 ? '\nALL PASSED' : `\n${failures} FAILED`);
 } finally {

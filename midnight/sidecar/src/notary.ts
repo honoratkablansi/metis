@@ -23,6 +23,7 @@ import { ContractState } from '@midnight-ntwrk/midnight-js-protocol/v9/compact-r
 import { ProtocolVersion, WalletTransaction, DefaultForkSchedule } from '@midnightntwrk/wallet-sdk';
 import * as WalletLedger9 from '@midnightntwrk/wallet-sdk/ledger/v9';
 import type { Endpoints, Wallet } from './wallet.js';
+import { inProcessProofProvider, withContractKeys } from './prover.js';
 
 const CIRCUIT = 'notarize';
 const TTL_SECONDS = 3600;
@@ -105,7 +106,7 @@ function walletProviders(w: Wallet) {
 
 /**
  * Where a transaction's time goes, measured around the providers midnight-js
- * calls: proving the contract call (proof server), balancing (the wallet adds
+ * calls: proving the contract call (proof server or in-process), balancing (the wallet adds
  * DUST for the fee, which needs another proof), then submission until the
  * transaction is in a block.
  */
@@ -147,6 +148,10 @@ export function makeProviders(
   const timings = newTimings();
   const { walletProvider, midnightProvider } = walletProviders(w);
   const nothing = () => {};
+  const proofProvider =
+    ep.proving.kind === 'http'
+      ? httpClientProofProvider({ url: ep.proving.url, zkConfigProvider })
+      : inProcessProofProvider(withContractKeys(ep.proving.keyMaterial, zkConfigProvider as never));
   const providers = createMidnightProviders({
     privateStateProvider: levelPrivateStateProvider({
       midnightDbName: join(dataDir, 'midnight-level-db'),
@@ -159,7 +164,7 @@ export function makeProviders(
       webSocket: WebSocket as never,
     }),
     zkConfigProvider,
-    proofProvider: timed(httpClientProofProvider({ url: ep.proofServer, zkConfigProvider }), 'proveTx', nothing, (ms) => {
+    proofProvider: timed(proofProvider, 'proveTx', nothing, (ms) => {
       timings.proveMs += ms;
     }),
     walletProvider: timed(walletProvider, 'balanceTx', nothing, (ms) => {

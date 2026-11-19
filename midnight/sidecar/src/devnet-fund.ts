@@ -65,7 +65,7 @@ function args(argv: string[]) {
     nodeWs: get('--node', 'ws://127.0.0.1:19944')!,
     indexerHttp: indexer,
     indexerWs: `${indexer.replace(/^http/, 'ws').replace(/\/+$/, '')}/ws`,
-    proofServer: get('--proof-server', 'http://127.0.0.1:16300')!,
+    proving: { kind: 'http', url: get('--proof-server', 'http://127.0.0.1:16300')! },
   };
   return { out, names, amount, ep, genesisSeed: get('--genesis-seed', DEV_GENESIS_SEED)! };
 }

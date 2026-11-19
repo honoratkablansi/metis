@@ -39,7 +39,7 @@ function artifactsDir(argv: string[]): string {
   return join(dirname(fileURLToPath(import.meta.url)), 'notary');
 }
 
-const service = createService(new MidnightBackend(artifactsDir(process.argv.slice(2))), log);
+const service = createService(new MidnightBackend(artifactsDir(process.argv.slice(2)), log), log);
 
 let pending = 0;
 let inputClosed = false;

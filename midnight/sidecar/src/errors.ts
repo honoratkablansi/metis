@@ -21,6 +21,7 @@ export const ErrorCodes = {
   TX_FAILED: -32016,
   NOT_ALLOWED: -32017,
   SHUTTING_DOWN: -32018,
+  PARAMS_UNAVAILABLE: -32019,
 } as const;
 
 export type ErrorName = keyof typeof ErrorCodes;
@@ -71,6 +72,13 @@ export function classify(err: unknown, where: { proofServer?: string; node?: str
   const low = text.toLowerCase();
   if (low.includes('already notarized')) {
     return rpcError('TX_FAILED', 'the contract rejected the commitment: already notarized', { alreadyNotarized: true });
+  }
+  // In-process proving: Midnight's parameters were neither cached nor downloadable.
+  if (low.includes('provingparamserror')) {
+    return rpcError(
+      'PARAMS_UNAVAILABLE',
+      `the proving parameters aren't cached and couldn't be downloaded: ${text}. Connect to the internet once (they are cached), or fill the cache (MIDNIGHT_PP)`,
+    );
   }
   const mentions = (url?: string) => {
     if (!url) return false;
