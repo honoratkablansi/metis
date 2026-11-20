@@ -185,6 +185,8 @@ pub enum Modal {
     RecoveryPhrase,
     /// Replace the Notarize wallet from a recovery phrase.
     RestorePhrase,
+    /// The details panel's description, in a large editor ("expand").
+    Description(Id),
 }
 
 /// Reminder chosen in the add dialog, applied once the task exists.
@@ -304,6 +306,12 @@ pub struct Workspace {
     pub store: Store,
     pub view: View,
     pub sidebar_open: bool,
+    /// Narrow window: the sidebar floats over the content when shown.
+    pub sidebar_overlay: bool,
+    /// Board view horizontal scroll (for the scrollbar under the columns).
+    pub board_scroll: gpui::ScrollHandle,
+    /// Dragging the board scrollbar thumb: (mouse x, scroll offset x) at start.
+    pub board_thumb_drag: Option<(Pixels, Pixels)>,
     /// Tasks expanded inline (Planify's in-list editor).
     pub expanded: HashSet<Id>,
     /// Task shown in the details sidebar.
@@ -329,7 +337,6 @@ pub struct Workspace {
         std::cell::RefCell<std::collections::HashMap<SharedString, gpui::Bounds<Pixels>>>,
     >,
     /// Description box in the details panel shown tall.
-    pub description_expanded: bool,
     /// Notarize on Midnight (`notarize_ui.rs`).
     pub notarize: crate::notarize_ui::NotarizeUi,
     toast_counter: u64,
@@ -468,6 +475,9 @@ impl Workspace {
             store,
             view: View::Filter("inbox".into()),
             sidebar_open: true,
+            sidebar_overlay: false,
+            board_scroll: gpui::ScrollHandle::new(),
+            board_thumb_drag: None,
             expanded: HashSet::new(),
             detail_item: None,
             show_completed: false,
@@ -483,7 +493,6 @@ impl Workspace {
             visible_order: vec![],
             productivity_range: 7,
             anchors: Default::default(),
-            description_expanded: false,
             notarize,
             toast_counter: 0,
             title_input,
@@ -538,7 +547,34 @@ impl Workspace {
 
     // ----- navigation -------------------------------------------------------
 
+    /// Below this width the sidebar stops sharing the row with the content.
+    pub const COMPACT_WIDTH: f32 = 720.;
+
+    pub fn is_compact(window: &Window) -> bool {
+        window.viewport_size().width < px(Self::COMPACT_WIDTH)
+    }
+
+    /// Whether the sidebar is currently on screen (docked or floating).
+    pub fn sidebar_visible(&self, window: &Window) -> bool {
+        if Self::is_compact(window) {
+            self.sidebar_overlay
+        } else {
+            self.sidebar_open
+        }
+    }
+
+    pub fn toggle_sidebar(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if Self::is_compact(window) {
+            self.sidebar_overlay = !self.sidebar_overlay;
+        } else {
+            self.sidebar_open = !self.sidebar_open;
+        }
+        cx.notify();
+    }
+
     pub fn navigate(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_overlay = false;
+        self.board_scroll.set_offset(point(px(0.), px(0.)));
         self.commit_edit(window, cx);
         self.view = view;
         self.expanded.clear();
@@ -1106,6 +1142,7 @@ impl Workspace {
             Modal::QuickAdd { .. } => Some(self.quick_input.clone()),
             Modal::QuickFind => Some(self.find_input.clone()),
             Modal::NewProject { .. } | Modal::NewSection { .. } => Some(self.name_input.clone()),
+            Modal::Description(_) => Some(self.description_input.clone()),
             _ => None,
         };
         if matches!(modal, Modal::QuickAdd { .. })
@@ -1134,10 +1171,14 @@ impl Workspace {
             (&self.modal, &modal),
             (Some(Modal::NewProject { .. }), Modal::NewProject { .. })
         );
+        // The description editor keeps its text; the other inputs start empty.
+        let keep_text = matches!(modal, Modal::Description(_));
         self.modal = Some(modal);
         match focus {
             Some(input) if refocus => input.update(cx, |i, cx| {
-                i.set_value("", window, cx);
+                if !keep_text {
+                    i.set_value("", window, cx);
+                }
                 i.focus(window, cx);
             }),
             Some(_) => {}
@@ -1147,6 +1188,9 @@ impl Workspace {
     }
 
     pub fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.modal, Some(Modal::Description(_))) {
+            self.commit_edit(window, cx);
+        }
         self.modal = None;
         self.import_preview = None;
         self.notarize.phrase = None;
@@ -1775,11 +1819,12 @@ impl Render for Workspace {
         self.selection.retain(|id| self.store.item(*id).is_some());
         self.visible_order.clear();
 
+        let compact = Self::is_compact(window);
         let main = div()
             .flex()
             .flex_1()
             .min_h_0()
-            .when(self.sidebar_open, |d| {
+            .when(self.sidebar_open && !compact, |d| {
                 d.child(self.render_sidebar(window, cx)).child(
                     // Drag handle to resize the sidebar (Zed dock resize).
                     div()
@@ -1810,7 +1855,11 @@ impl Render for Workspace {
                 let panel = self.render_detail_panel(window, cx);
                 div()
                     .absolute()
-                    .top(crate::title_bar::TITLE_BAR_HEIGHT)
+                    .top(if crate::title_bar::visible(&settings) {
+                        crate::title_bar::TITLE_BAR_HEIGHT
+                    } else {
+                        px(0.)
+                    })
                     .left_0()
                     .right_0()
                     .bottom(px(if settings.show_status_bar { 26. } else { 0. }))
@@ -1834,6 +1883,47 @@ impl Render for Workspace {
                     .child(div().absolute().top_0().right_0().bottom_0().child(panel))
             });
 
+        // Narrow window: the sidebar slides over the dimmed content.
+        let sidebar_overlay = (compact && self.sidebar_overlay).then(|| {
+            let sidebar = self.render_sidebar(window, cx).into_any_element();
+            div()
+                .absolute()
+                .top(if crate::title_bar::visible(&settings) {
+                    crate::title_bar::TITLE_BAR_HEIGHT
+                } else {
+                    px(0.)
+                })
+                .left_0()
+                .right_0()
+                .bottom(px(if settings.show_status_bar { 26. } else { 0. }))
+                .child(
+                    div()
+                        .id("sidebar-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .bg(t.overlay.opacity(0.5))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.sidebar_overlay = false;
+                                cx.notify();
+                            }),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("sidebar-floating")
+                        // Keep clicks on the sidebar from reaching the backdrop.
+                        .occlude()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .bottom_0()
+                        .shadow_lg()
+                        .child(sidebar),
+                )
+        });
+
         let menu = self.render_menu(cx);
         let toast = self.render_toast(cx);
         let selection_bar = self.render_selection_bar(cx);
@@ -1842,7 +1932,6 @@ impl Render for Workspace {
         div()
             .id("workspace")
             .key_context("Workspace")
-            .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &NewTask, window, cx| {
                 let (project, section) = this.current_target();
                 this.open_modal(
@@ -1877,10 +1966,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &OpenProductivity, window, cx| {
                 this.open_modal(Modal::Productivity, window, cx)
             }))
-            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
-                this.sidebar_open = !this.sidebar_open;
-                cx.notify();
-            }))
+            .on_action(
+                cx.listener(|this, _: &ToggleSidebar, window, cx| this.toggle_sidebar(window, cx)),
+            )
             .on_action(cx.listener(|this, _: &ToggleBoard, _, cx| this.toggle_board(cx)))
             .on_action(cx.listener(|this, _: &ShowShortcuts, window, cx| {
                 this.open_modal(Modal::Shortcuts, window, cx)
@@ -1927,7 +2015,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &OpenProject8, w, cx| this.open_nth_project(7, w, cx)))
             .on_action(cx.listener(|this, _: &OpenProject9, w, cx| this.open_nth_project(8, w, cx)))
             .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, window, cx| {
-                if this.resizing_sidebar {
+                if let Some((start_x, start_offset)) = this.board_thumb_drag {
+                    this.drag_board_thumb(start_x, start_offset, ev.position.x, cx);
+                } else if this.resizing_sidebar {
                     let width = f32::from(ev.position.x).clamp(200., 480.);
                     let mut settings = cx.global::<Settings>().clone();
                     settings.pane_position = width;
@@ -1940,6 +2030,7 @@ impl Render for Workspace {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    this.board_thumb_drag = None;
                     if this.resizing_sidebar {
                         this.resizing_sidebar = false;
                         cx.global::<Settings>().save();
@@ -1974,11 +2065,23 @@ impl Render for Workspace {
                     },
                 )
             })
-            .child(self.render_title_bar(window, cx))
-            .child(main)
-            .when(settings.show_status_bar, |d| {
-                d.child(self.render_status_bar(window, cx))
+            .when(crate::title_bar::visible(&settings), |d| {
+                d.child(self.render_title_bar(window, cx))
             })
+            .child(
+                div()
+                    .id("workspace-body")
+                    .track_focus(&self.focus_handle)
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .child(main)
+                    .when(settings.show_status_bar, |d| {
+                        d.child(self.render_status_bar(window, cx))
+                    }),
+            )
+            .children(sidebar_overlay)
             .children(details_overlay)
             .children(selection_bar)
             .children(toast)
@@ -2000,21 +2103,17 @@ impl Workspace {
         }
     }
 
-    /// Empty header area: drag to move, double-click to maximise.
+    /// Empty header area: drag to move, double-click to maximise or restore.
     pub fn drag_region(id: &'static str) -> gpui::Stateful<gpui::Div> {
         div()
             .id(id)
             .flex_1()
             .h_full()
-            // Windows hit-tests this as the caption (move, snap, double-click).
-            .window_control_area(gpui::WindowControlArea::Drag)
             .on_mouse_down(MouseButton::Left, |ev, window, cx| {
-                if cfg!(not(windows)) {
-                    if ev.click_count == 2 {
-                        window.zoom_window();
-                    } else {
-                        window.start_window_move();
-                    }
+                if ev.click_count == 2 {
+                    crate::platform::toggle_maximize(window);
+                } else {
+                    crate::platform::start_window_move(window);
                 }
                 cx.stop_propagation();
             })

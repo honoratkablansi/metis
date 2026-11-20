@@ -92,6 +92,13 @@ impl Workspace {
         let (title, icon_name, color, emoji) = self.view_title_and_icon();
         let board = self.is_board();
         let can_board = self.board_project().is_some();
+        let compact = Workspace::is_compact(window);
+        // Title bar hidden: the ☰ menu and window buttons live here instead
+        // (the window buttons go to the details column when that is pinned).
+        let settings = cx.global::<Settings>().clone();
+        let chrome_here = !crate::title_bar::visible(&settings);
+        let controls_here =
+            chrome_here && !(self.detail_panel_visible(cx) && settings.always_show_details_sidebar);
 
         let header = div()
             .flex()
@@ -100,13 +107,11 @@ impl Workspace {
             .px(px(8.))
             .gap(px(2.))
             .flex_shrink_0()
+            .when(chrome_here, |d| d.child(self.app_menu_button(cx)))
             .child(
                 ui::icon_button("toggle-sidebar", "panel-left", cx)
                     .tooltip(|w, cx| crate::sidebar::tooltip("Toggle Sidebar  M", w, cx))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.sidebar_open = !this.sidebar_open;
-                        cx.notify();
-                    })),
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx))),
             )
             .child(Workspace::drag_region("content-drag"))
             .when(can_board, |d| {
@@ -212,7 +217,10 @@ impl Workspace {
                         this.open_menu(pos, items, cx);
                     },
                 )),
-            );
+            )
+            .when(controls_here, |d| {
+                d.children(self.window_controls(window, cx))
+            });
 
         let description = match &self.view {
             View::Project(id) => self
@@ -252,7 +260,7 @@ impl Workspace {
                 .flex_col()
                 .flex_1()
                 .min_h_0()
-                .px(px(24.))
+                .px(px(if compact { 12. } else { 24. }))
                 .child(title_row)
                 .when(!description.is_empty(), |d| {
                     d.child(
@@ -290,7 +298,7 @@ impl Workspace {
                         .mx_auto()
                         .w_full()
                         .max_w(px(840.))
-                        .px(px(36.))
+                        .px(px(if compact { 12. } else { 36. }))
                         .pb(px(96.))
                         .child(title_row)
                         .when(!description.is_empty(), |d| {
@@ -813,7 +821,7 @@ impl Workspace {
             .flex()
             .items_center()
             .gap(px(10.))
-            .h(px(32.))
+            .h(px(28.))
             .px(px(4.))
             .rounded(px(6.))
             .cursor_pointer()
@@ -984,7 +992,8 @@ impl Workspace {
             .gap(px(10.))
             .pl(px(4. + depth as f32 * 28.))
             .pr(px(6.))
-            .py(px(8.))
+            // Compact list rows, about 30px apart.
+            .py(px(3.))
             .rounded(px(6.))
             .border_t_2()
             .border_color(gpui::transparent_black())
@@ -993,12 +1002,14 @@ impl Workspace {
             .when(!selected, |d| d.hover(|s| s.bg(t.element_hover)))
             .child(self.checkbox(item, cx))
             // One line: title, then its chips right next to it (Planify).
+            // In a narrow window the title truncates and the chips clip.
             .child(
                 div()
                     .flex()
                     .items_center()
                     .flex_1()
                     .min_w_0()
+                    .overflow_hidden()
                     .gap(px(8.))
                     .child(
                         div()

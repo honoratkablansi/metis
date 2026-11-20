@@ -6,7 +6,7 @@ use crate::settings::{
     ALL_VIEWS, AUTO_REMINDER_CHOICES, ClockFormat, CompleteTask, NewTaskPosition, ProjectsSortBy,
     Settings, SortDirection, StartOfWeek, view_icon, view_title,
 };
-use crate::store::Store;
+use crate::store::{Id, Store};
 use crate::theme::{ACCENTS, Appearance, accent_hex, filter_color, item_color};
 use crate::ui::{self, MenuItem, combo_value, group, icon, pref_row, stepper, switch, theme};
 use crate::workspace::{Modal, PrefPage, Workspace, click_point};
@@ -628,7 +628,20 @@ impl Workspace {
                         |s, v| s.show_status_bar = v,
                         cx,
                     ),
-                ],
+                ]
+                .into_iter()
+                // macOS keeps the title bar: it holds the traffic lights.
+                .chain((!crate::platform::NATIVE_CHROME).then(|| {
+                    switch_row(
+                        "title-bar",
+                        "Show Title Bar",
+                        Some("Bar at the top with the menu and window buttons. When hidden, they move into the header"),
+                        |s| s.show_title_bar,
+                        |s, v| s.show_title_bar = v,
+                        cx,
+                    )
+                }))
+                .collect(),
                 cx,
             )
             .into_any_element(),
@@ -1116,6 +1129,7 @@ impl Workspace {
             Modal::Notarize(target) => (self.render_notarize_dialog(target, cx), false),
             Modal::RecoveryPhrase => (self.render_recovery_phrase(cx), false),
             Modal::RestorePhrase => (self.render_restore_phrase(cx), false),
+            Modal::Description(id) => (self.render_description_dialog(id, cx), false),
         };
         Some(
             div()
@@ -1831,28 +1845,88 @@ impl Workspace {
             .into_any_element()
     }
 
+    /// Large description editor opened from the details panel's expand button.
+    fn render_description_dialog(&mut self, id: Id, cx: &mut Context<Self>) -> AnyElement {
+        let t = theme(cx).clone();
+        let title = self
+            .store
+            .item(id)
+            .map(|i| i.content.clone())
+            .unwrap_or_default();
+        self.dialog_frame("description-dialog", 700., cx)
+            .h(px(500.))
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .h(px(46.))
+                    .px(px(48.))
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .truncate()
+                            .text_sm()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(t.text)
+                            .child(title),
+                    )
+                    .child(
+                        div().absolute().right(px(10.)).top(px(9.)).child(
+                            ui::icon_button("description-close", "x", cx)
+                                .tooltip(|w, cx| crate::sidebar::tooltip("Close  Esc", w, cx))
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.close_modal(window, cx)),
+                                ),
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .px(px(8.))
+                    .pb(px(12.))
+                    .text_base()
+                    .child(
+                        Input::new(&self.description_input)
+                            .appearance(false)
+                            .h_full(),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn render_about(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx).clone();
         self.dialog_frame("about", 360., cx)
             .items_center()
             .gap(px(8.))
             .p(px(24.))
+            // The app icon: black tile in light themes, white in dark ones.
             .child(
                 div()
-                    .size(px(64.))
+                    .size(px(72.))
                     .rounded(px(16.))
-                    .bg(t.accent)
+                    .bg(t.text)
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(icon("circle-check-big", px(36.), t.on_accent)),
+                    .child(
+                        gpui::svg()
+                            .path("icons/metis-mark.svg")
+                            .w(px(38.))
+                            .h(px(42.))
+                            .text_color(t.background),
+                    ),
             )
             .child(div().text_lg().font_weight(FontWeight::BOLD).child("Metis"))
             .child(
                 div()
                     .text_sm()
                     .text_color(t.text_muted)
-                    .child(format!("Version {}", env!("CARGO_PKG_VERSION"))),
+                    .child(format!("Version {}", env!("METIS_VERSION"))),
             )
             .child(
                 div()

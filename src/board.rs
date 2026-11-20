@@ -6,7 +6,10 @@
 //! Cards can be dragged within and across columns.
 
 use chrono::Days;
-use gpui::{AnyElement, Context, FontWeight, Hsla, SharedString, Window, div, prelude::*, px};
+use gpui::{
+    AnyElement, Context, FontWeight, Hsla, MouseButton, Pixels, SharedString, Window, div, point,
+    prelude::*, px,
+};
 
 use crate::content::format_time;
 use crate::settings::Settings;
@@ -16,6 +19,8 @@ use crate::ui::{self, MenuItem, icon, theme};
 use crate::workspace::{DragPreview, DraggedTasks, Modal, Workspace, click_point};
 
 const COLUMN_WIDTH: f32 = 340.;
+/// Shortest scrollbar thumb, so it stays easy to grab on wide boards.
+const MIN_THUMB: f32 = 32.;
 
 /// A small rounded pill (date, label, "+N").
 fn pill(text: impl Into<SharedString>, fg: Hsla, bg: Hsla) -> gpui::Div {
@@ -63,14 +68,19 @@ impl Workspace {
             .map(|(section, name)| self.render_board_column(project, section, &name, cx))
             .collect();
         let t = theme(cx).clone();
-        div()
+        let scrollbar = self.render_board_scrollbar(cx);
+        let board = div()
             .id("board-scroll")
-            .flex_1()
-            .min_h_0()
+            .size_full()
+            // A flex row, so the columns' row keeps its natural width and the
+            // scroll area knows how far it can go.
+            .flex()
             .overflow_x_scroll()
+            .track_scroll(&self.board_scroll)
             .child(
                 div()
                     .flex()
+                    .flex_shrink_0()
                     .items_start()
                     .gap(px(14.))
                     .h_full()
@@ -101,8 +111,90 @@ impl Workspace {
                                 this.open_modal(Modal::NewSection { project }, window, cx)
                             })),
                     ),
-            )
+            );
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .child(board)
+            .children(scrollbar)
             .into_any_element()
+    }
+
+    /// Viewport width, scrollable distance and thumb width of the board's
+    /// horizontal scroll, from the last layout. `None` when it all fits.
+    fn board_thumb_metrics(&self) -> Option<(Pixels, Pixels, Pixels)> {
+        let viewport = self.board_scroll.bounds().size.width;
+        let max = self.board_scroll.max_offset().width;
+        if viewport <= px(0.) || max <= px(0.) {
+            return None;
+        }
+        let thumb = (viewport * (viewport / (viewport + max))).max(px(MIN_THUMB));
+        Some((viewport, max, thumb))
+    }
+
+    /// Discreet horizontal scrollbar under the columns: a thin thumb that
+    /// thickens on hover and can be dragged.
+    fn render_board_scrollbar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (viewport, max, thumb) = self.board_thumb_metrics()?;
+        let t = theme(cx).clone();
+        let offset = -self.board_scroll.offset().x;
+        let x = (viewport - thumb) * (offset / max).clamp(0., 1.);
+        let dragging = self.board_thumb_drag.is_some();
+        Some(
+            div()
+                .id("board-scrollbar")
+                .group("board-scrollbar")
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom(px(2.))
+                .h(px(12.))
+                .child(
+                    div()
+                        .id("board-scrollbar-thumb")
+                        .absolute()
+                        .left(x)
+                        .w(thumb)
+                        .top(px(5.))
+                        .h(px(3.))
+                        .rounded_full()
+                        .bg(t.text_muted.opacity(if dragging { 0.6 } else { 0.25 }))
+                        .group_hover("board-scrollbar", |s| {
+                            s.top(px(3.)).h(px(6.)).bg(t.text_muted.opacity(0.5))
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                this.board_thumb_drag = Some((ev.position.x, offset));
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Mouse moved while dragging the board scrollbar thumb.
+    pub fn drag_board_thumb(
+        &mut self,
+        start_x: Pixels,
+        start_offset: Pixels,
+        x: Pixels,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((viewport, max, thumb)) = self.board_thumb_metrics() else {
+            return;
+        };
+        let travel = viewport - thumb;
+        if travel <= px(0.) {
+            return;
+        }
+        let offset = (start_offset + (x - start_x) * (max / travel)).clamp(px(0.), max);
+        let y = self.board_scroll.offset().y;
+        self.board_scroll.set_offset(point(-offset, y));
+        cx.notify();
     }
 
     fn render_board_column(

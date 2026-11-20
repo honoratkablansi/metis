@@ -11,7 +11,7 @@ use crate::workspace::{Modal, PrefPage, View, Workspace};
 impl Workspace {
     pub fn render_status_bar(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let t = theme(cx).clone();
@@ -60,16 +60,15 @@ impl Workspace {
                             .child(icon(
                                 "panel-left",
                                 px(14.),
-                                if self.sidebar_open {
+                                if self.sidebar_visible(window) {
                                     t.accent
                                 } else {
                                     t.text_muted
                                 },
                             ))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.sidebar_open = !this.sidebar_open;
-                                cx.notify();
-                            })),
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx)),
+                            ),
                     )
                     .child(
                         item("sb-today")

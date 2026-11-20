@@ -1,4 +1,10 @@
-# metis
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/metis-logo-white-transparent.svg">
+    <img src="assets/brand/metis-logo-black.svg" alt="metis" height="96">
+  </picture>
+</h1>
+
 Your light private project management system
 
 Metis is a local-first desktop task manager written in Rust with
@@ -30,8 +36,12 @@ when you check a notarization proof.
 
 ## Download
 
-Each [release](https://github.com/honoratkablansi/metis/releases) has a Linux
-`.AppImage` and a Windows `.exe`.
+Each [release](https://github.com/honoratkablansi/metis/releases) has:
+
+- `metis-<version>-setup-x86_64.exe`: Windows installer (Start menu and
+  desktop shortcuts, uninstall from Settings > Apps)
+- `metis-<version>-x86_64.exe`: Windows portable executable
+- `metis-<version>-x86_64.AppImage`: Linux
 
 ```sh
 chmod +x metis-*-x86_64.AppImage && ./metis-*-x86_64.AppImage

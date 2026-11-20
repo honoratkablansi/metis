@@ -90,13 +90,13 @@ impl Workspace {
                     })),
             );
 
-        let _ = window;
         div()
             .id("sidebar")
             .flex()
             .flex_col()
             .flex_shrink_0()
-            .w(px(settings.pane_position))
+            // Floating over a narrow window: leave a strip of content visible.
+            .w(px(settings.pane_position).min(window.viewport_size().width - px(56.)))
             .h_full()
             .bg(t.panel)
             .border_r_1()
