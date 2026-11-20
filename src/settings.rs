@@ -221,6 +221,34 @@ impl MidnightNetwork {
     }
 }
 
+/// Which code sends notarizations (`docs/NOTARIZE.md` §4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NotaryBackend {
+    /// In-process Rust (`src/native`): no Node, no proof server. The default
+    /// in builds with the `native` feature.
+    Native,
+    /// The Node sidecar and a proof server (option A). A developer option:
+    /// it's also the tool that deploys notary contracts.
+    Sidecar,
+}
+
+impl NotaryBackend {
+    /// The backend when neither the setting nor the variable chooses one.
+    pub const BUILT_IN: NotaryBackend = if cfg!(feature = "native") {
+        NotaryBackend::Native
+    } else {
+        NotaryBackend::Sidecar
+    };
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Sidecar => "sidecar",
+        }
+    }
+}
+
 /// Per-network choices. Empty strings and `None` mean "the built-in default".
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -245,6 +273,13 @@ pub struct NotarizeSettings {
     pub networks: BTreeMap<String, NetworkSettings>,
     /// Blockfrost project token, needed for `preprod`.
     pub blockfrost_token: Option<String>,
+    /// `None`: [`NotaryBackend::BUILT_IN`], unless `METIS_NOTARIZE_BACKEND`
+    /// says otherwise. Not shown in the UI: a developer option.
+    #[serde(
+        deserialize_with = "lenient_backend",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub backend: Option<NotaryBackend>,
     /// The `node` binary (default: `node` on `PATH`).
     pub node_path: Option<String>,
     /// The sidecar's `main.js` (default: next to the Metis binary, or the
@@ -259,6 +294,7 @@ impl Default for NotarizeSettings {
             network: MidnightNetwork::Preview,
             networks: BTreeMap::new(),
             blockfrost_token: None,
+            backend: None,
             node_path: None,
             sidecar_path: None,
         }
@@ -290,6 +326,18 @@ fn lenient_network<'de, D: serde::Deserializer<'de>>(d: D) -> Result<MidnightNet
         .into_iter()
         .find(|n| n.id() == name)
         .unwrap_or_default())
+}
+
+/// An unknown backend name reads as "not chosen".
+fn lenient_backend<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<NotaryBackend>, D::Error> {
+    let name = Option::<String>::deserialize(d)?;
+    Ok(name.and_then(|n| match n.as_str() {
+        "native" => Some(NotaryBackend::Native),
+        "sidecar" => Some(NotaryBackend::Sidecar),
+        _ => None,
+    }))
 }
 
 /// `Some(trimmed)` for a non-empty value.
@@ -475,5 +523,11 @@ mod tests {
         assert_eq!(non_empty(Some("  ")), None);
         assert_eq!(non_empty(Some(" x ")), Some("x"));
         assert_eq!(non_empty(None), None);
+
+        let s: Settings = serde_json::from_str(r#"{"notarize":{"backend":"sidecar"}}"#).unwrap();
+        assert_eq!(s.notarize.backend, Some(NotaryBackend::Sidecar));
+        let s: Settings = serde_json::from_str(r#"{"notarize":{"backend":"warp"}}"#).unwrap();
+        assert_eq!(s.notarize.backend, None);
+        assert!(!serde_json::to_string(&s).unwrap().contains("backend"));
     }
 }

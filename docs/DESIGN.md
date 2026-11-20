@@ -27,7 +27,7 @@ Items marked ✅ are built and were checked by hand in a headless session. ⏳ m
 - A fast, keyboard-first desktop task manager that **looks and is arranged like Planify**, drawn with Zed's flat, dense chrome.
 - Feature parity with Planify's core (§4).
 - **The same Preferences dialog as Planify**: the same pages, options, wording and defaults (§5).
-- Local-first and private: one SQLite file on disk, no account, no telemetry, no network calls unless you enable Notarize (it then talks to a Midnight node and indexer and a local proof server). The other exception is `metis verify-proof`, which reads from a public Midnight indexer (Notarize, N1).
+- Local-first and private: one SQLite file on disk, no account, no telemetry, no network calls unless you enable Notarize (it then talks to a Midnight node and indexer, and once to `srs.midnight.network` for the proving parameters; it proves in-process, with no Node, proof server or Docker). The other exception is `metis verify-proof`, which reads from a public Midnight indexer (Notarize, N1).
 - Light: starts quickly and stays idle at near-zero CPU.
 
 **Non-goals**
@@ -52,7 +52,7 @@ Items marked ✅ are built and were checked by hand in a headless session. ⏳ m
 | Icons | Lucide (ISC), embedded with `rust-embed` | `assets/icons/`, including the names gpui-component asks for. |
 | UI font | IBM Plex Sans (OFL), bundled | Zed's UI typeface. GPUI doesn't render bold for variable system fonts such as Adwaita Sans. |
 | HTTP | `ureq` 3 (blocking, rustls with ring, platform certificate verifier) | Only `metis verify-proof` uses it, for one GraphQL query to a Midnight indexer. |
-| Midnight | `midnight-onchain-state` 4, `midnight-base-crypto` 1, `midnight-serialize` 1, `midnight-storage` 3 | The official crates, to decode a contract's state and look up a notarized commitment. They need Rust ≥ 1.95 and build native code (aws-lc-sys, blst): cmake and a C compiler, NASM or its prebuilt objects on Windows. |
+| Midnight | `midnight-onchain-state` 4, `midnight-base-crypto` 1, `midnight-serialize` 1, `midnight-storage` 3; with the default feature `native`: `midnight-ledger-v9` 1 (`proving`), `midnight-zkir` 2 and 3, `midnight-zswap` 9, `midnight-transient-crypto` 3, `midnight-onchain-runtime` 4, `midnight-coin-structure` 3, `bip32`, `bech32`, `tungstenite` (rustls), `tokio` | The official crates, to decode a contract's state and look up a notarized commitment, and (feature `native`) to build, prove and submit the notarize transaction in-process (docs/NOTARIZE.md §12). They need Rust ≥ 1.95 and build native code (aws-lc-sys, blst): cmake and a C compiler, NASM or its prebuilt objects on Windows. `--no-default-features` leaves out the in-process prover (about 32 MB of the release binary). |
 | Dev env | `shell.nix` (Rust toolchain from a pinned nixpkgs, pkg-config, cmake, Vulkan, Wayland/X11, fontconfig) | `rust-version = "1.95"` in `Cargo.toml`. |
 
 **Build note.** `gpui 0.2.2` → `zed-async-tar` → `xattr 0.2.3` uses `libc::ENOATTR`, which recent `libc` no longer exports on Linux. `vendor/xattr` patches it to `ENODATA` via `[patch.crates-io]`.
@@ -66,7 +66,10 @@ src/
   notary.rs        Notarize: canonical snapshots, commitments, proof files, offline checks
   indexer.rs       Notarize: indexer GraphQL lookup, contract state decoding, on-chain checks
   sidecar.rs       Notarize: JSON-RPC client for the Node sidecar (overlapping calls, notifications)
-  notarize.rs      Notarize: sidecar process management, settings → config, errors, records, resume
+  notarize.rs      Notarize: the backend boundary (Notary), settings → config, errors, records,
+                   resume; the sidecar backend's process management (developer option)
+  notarize_native.rs  Notarize: the default backend, in-process (feature `native`)
+  native/          Notarize engine in Rust: keys, DUST sync, the notarize call, proving, submission
   notarize_ui.rs   Notarize UI: Preferences → Midnight, dialog, details tile, status bar item
   seed.rs          Notarize: wallet seed in the OS keyring, recovery phrase
   platform.rs      macOS native menu bar + inset traffic lights vs. drawn chrome elsewhere

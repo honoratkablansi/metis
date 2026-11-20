@@ -2,9 +2,12 @@
 //! Accounts → Midnight, the Notarize dialog, the details panel tile, the
 //! status bar indicator, and the background work behind them.
 //!
-//! Everything that blocks (keyring, the sidecar, the indexer) runs on GPUI's
+//! Everything that blocks (keyring, the backend, the indexer) runs on GPUI's
 //! background executor; results come back to the UI thread, which owns the
 //! database. While Notarize is off, nothing here starts or polls anything.
+//! The backend (native by default, the sidecar as a developer option) is
+//! behind [`Notary`]; only a few rows differ (no proof server row, no NIGHT
+//! balance and no DUST registration with the native one yet).
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -20,13 +23,12 @@ use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputState};
 
 use crate::notarize::{
-    self, Notary, NotaryConfig, NotaryError, Phase, Recorded, ResumeStep, Submitted, WalletStatus,
-    format_amount,
+    self, Event, Notary, NotaryConfig, NotaryError, Phase, Recorded, ResumeStep, Step,
+    WalletStatus, format_amount,
 };
 use crate::notary::{self, Target};
 use crate::seed::{self, Seed};
-use crate::settings::{MidnightNetwork, Settings};
-use crate::sidecar::Notification;
+use crate::settings::{MidnightNetwork, NotaryBackend, Settings};
 use crate::store::{Id, Notarization, NotarizationStatus, Store};
 use crate::ui::{self, MenuItem, combo_value, group, icon, pref_row, switch, theme};
 use crate::workspace::{Modal, PrefPage, Workspace, click_point};
@@ -61,8 +63,10 @@ pub struct NotarizeUi {
     pub busy: Vec<Id>,
     /// A wallet action in progress ("Registering for DUST…").
     pub action: Option<&'static str>,
-    /// Notifications from the sidecar, drained on the UI thread.
-    events: Arc<Mutex<Vec<Notification>>>,
+    /// Events from the backend, drained on the UI thread.
+    events: Arc<Mutex<Vec<Event>>>,
+    /// The step each notarization being sent has reached, by commitment.
+    progress: Vec<([u8; 32], Step)>,
     /// The recovery phrase while the dialog shows it.
     pub phrase: Option<String>,
     /// Bumped whenever the notary is replaced, so late results are ignored.
@@ -101,6 +105,7 @@ impl NotarizeUi {
             busy: vec![],
             action: None,
             events: Arc::default(),
+            progress: vec![],
             phrase: None,
             generation: 0,
             ticking: false,
@@ -132,9 +137,10 @@ fn short_address(a: &str) -> String {
     format!("{head}…{tail}")
 }
 
-fn status_text(n: &Notarization, busy: bool) -> String {
+/// `busy`: being sent now, at this step if the backend said.
+fn status_text(n: &Notarization, busy: Option<Option<Step>>) -> String {
     match n.status {
-        _ if busy => "Sending…".into(),
+        _ if busy.is_some() => busy.flatten().map_or("Sending…", Step::label).to_string(),
         NotarizationStatus::Confirmed => match (n.block_time_ms, n.block_height) {
             (Some(ms), Some(h)) => format!("{} · block {h}", local_block_time(ms)),
             (None, Some(h)) => format!("block {h}"),
@@ -205,12 +211,12 @@ impl Workspace {
         }
         self.notarize_stop(cx);
         let events = self.notarize.events.clone();
-        let on_note = Arc::new(move |n: Notification| {
+        let on_event = Arc::new(move |e: Event| {
             if let Ok(mut q) = events.lock() {
-                q.push(n);
+                q.push(e);
             }
         });
-        match Notary::for_config(config, on_note) {
+        match Notary::for_config(config, on_event) {
             Ok(n) => {
                 self.notarize.notary = Some(Arc::new(n));
                 self.notarize.status_at = None;
@@ -229,6 +235,7 @@ impl Workspace {
         self.notarize.status_error = None;
         self.notarize.status_busy = false;
         self.notarize.action = None;
+        self.notarize.progress.clear();
         if let Some(old) = self.notarize.notary.take() {
             cx.background_executor()
                 .spawn(async move { old.shutdown(Duration::from_secs(10)) })
@@ -284,18 +291,40 @@ impl Workspace {
     }
 
     fn notarize_drain_events(&mut self, cx: &mut Context<Self>) {
-        let events: Vec<Notification> = match self.notarize.events.lock() {
+        let events: Vec<Event> = match self.notarize.events.lock() {
             Ok(mut q) => std::mem::take(&mut *q),
             Err(_) => return,
         };
-        for n in events {
-            if let Some(s) = Submitted::from_notification(&n) {
-                match notarize::record_submitted(&mut self.store, &s) {
+        for event in events {
+            match event {
+                Event::Submitted(s) => match notarize::record_submitted(&mut self.store, &s) {
                     Ok(_) => cx.notify(),
                     Err(e) => log::error!("notarize: recording a submitted transaction: {e:#}"),
+                },
+                Event::Progress { commitment, step } => {
+                    let progress = &mut self.notarize.progress;
+                    progress.retain(|(c, _)| *c != commitment);
+                    progress.push((commitment, step));
+                    cx.notify();
                 }
             }
         }
+    }
+
+    /// `Some(step)` while row `id` is being sent (`Some(None)`: no step yet).
+    fn notarize_busy_step(&self, n: &Notarization) -> Option<Option<Step>> {
+        self.notarize.busy.contains(&n.id).then(|| {
+            self.notarize
+                .progress
+                .iter()
+                .find(|(c, _)| *c == n.commitment)
+                .map(|(_, step)| *step)
+        })
+    }
+
+    /// The running backend, if Notarize is on.
+    fn notarize_backend(&self) -> Option<NotaryBackend> {
+        self.notarize.notary.as_ref().map(|n| n.kind())
     }
 
     /// Run `work` on the background executor, then `done` on the UI thread
@@ -474,8 +503,9 @@ impl Workspace {
             move || notary.notarize(&commitment),
             move |this, outcome, cx| {
                 this.notarize.busy.retain(|b| *b != id);
-                // The submitted notification arrives before the answer.
+                // The submitted event arrives before the answer.
                 this.notarize_drain_events(cx);
+                this.notarize.progress.retain(|(c, _)| *c != commitment);
                 match notarize::record_outcome(&mut this.store, id, &outcome) {
                     Ok(Recorded::Confirmed { .. }) => this.notarize_done_toast(id, cx),
                     Ok(Recorded::AwaitingLookup) => this.show_message(
@@ -810,11 +840,14 @@ impl Workspace {
             return group(Some("Status"), rows, cx).into_any_element();
         }
         let phase = self.notarize.notary.as_ref().map(|n| n.phase());
+        let backend = self.notarize_backend();
+        let native = backend == Some(NotaryBackend::Native);
         let (phase_text, phase_color, retry) = match &phase {
             None | Some(Phase::Stopped) => ("Stopped".to_string(), t.text_muted, false),
             Some(Phase::Idle) | Some(Phase::Starting) => {
                 ("Starting…".to_string(), t.text_muted, false)
             }
+            Some(Phase::Ready(_)) if native => ("Ready".to_string(), t.text, false),
             Some(Phase::Ready(_)) => ("Running".to_string(), t.text, false),
             Some(Phase::Waiting { retry_in, .. }) => (
                 format!("Restarting in {} s", retry_in.as_secs().max(1)),
@@ -849,37 +882,46 @@ impl Workspace {
                     })),
             );
         }
+        let (engine_title, engine_note) = if native {
+            (
+                "Notarize engine",
+                "Built in: proves on this computer, no proof server needed",
+            )
+        } else {
+            (
+                "Sidecar",
+                "Developer option: Node sidecar and a proof server",
+            )
+        };
         rows.push(
             pref_row(
                 "mn-sidecar",
-                "Sidecar",
-                error.as_deref(),
+                engine_title,
+                Some(error.as_deref().unwrap_or(engine_note)),
                 sidecar_suffix,
                 cx,
             )
             .into_any_element(),
         );
         if let Some(s) = self.notarize.status.clone() {
-            rows.push(
-                pref_row(
-                    "mn-proof",
-                    "Proof server",
-                    (!s.proof_server).then_some(
-                        "Not running. Start it with Docker; see \"Notarize\" in the README.",
-                    ),
-                    value(
-                        if s.proof_server {
-                            "Running"
-                        } else {
-                            "Not running"
-                        }
-                        .into(),
-                        if s.proof_server { t.text } else { t.danger },
-                    ),
-                    cx,
-                )
-                .into_any_element(),
-            );
+            // The native backend has no proof server: no row for it.
+            if let Some(running) = s.proof_server {
+                rows.push(
+                    pref_row(
+                        "mn-proof",
+                        "Proof server",
+                        (!running).then_some(
+                            "Not running. Start it with Docker; see \"Notarize\" in the README.",
+                        ),
+                        value(
+                            if running { "Running" } else { "Not running" }.into(),
+                            if running { t.text } else { t.danger },
+                        ),
+                        cx,
+                    )
+                    .into_any_element(),
+                );
+            }
             rows.push(
                 pref_row(
                     "mn-sync",
@@ -909,19 +951,26 @@ impl Workspace {
                 )
                 .into_any_element(),
             );
+            let (balance, balance_note) = match s.night {
+                Some(night) => (
+                    format!(
+                        "{} tNIGHT · {} DUST",
+                        format_amount(night, 6),
+                        format_amount(s.dust, 15)
+                    ),
+                    None,
+                ),
+                None => (
+                    format!("{} DUST", format_amount(s.dust, 15)),
+                    Some("DUST pays the fees. NIGHT isn't shown by the built-in wallet yet."),
+                ),
+            };
             rows.push(
                 pref_row(
                     "mn-balance",
                     "Balance",
-                    None,
-                    value(
-                        format!(
-                            "{} tNIGHT · {} DUST",
-                            format_amount(s.night, 6),
-                            format_amount(s.dust, 15)
-                        ),
-                        t.text,
-                    ),
+                    balance_note,
+                    value(balance, t.text),
                     cx,
                 )
                 .into_any_element(),
@@ -960,12 +1009,16 @@ impl Workspace {
             cx,
         )
         .into_any_element();
+        let native = self.notarize_backend() == Some(NotaryBackend::Native);
         let dust_subtitle = match &status {
+            _ if native => notarize::REGISTER_NOT_YET.to_string(),
             Some(s) if s.unregistered_night_utxos > 0 => format!(
                 "{} NIGHT output(s) don't generate DUST yet. DUST pays the fees.",
                 s.unregistered_night_utxos
             ),
-            Some(s) if s.night > 0 => "All NIGHT generates DUST, which pays the fees.".into(),
+            Some(s) if s.night.is_some_and(|n| n > 0) => {
+                "All NIGHT generates DUST, which pays the fees.".into()
+            }
             _ => "DUST pays the fees; it's generated by registered NIGHT.".into(),
         };
         let dust = pref_row(
@@ -973,10 +1026,14 @@ impl Workspace {
             "Register for DUST",
             Some(dust_subtitle.as_str()),
             Button::new("mn-dust-button")
-                .label(self.notarize.action.unwrap_or("Register"))
+                .label(if native {
+                    "Not Yet"
+                } else {
+                    self.notarize.action.unwrap_or("Register")
+                })
                 .small()
                 .outline()
-                .disabled(busy || unregistered == 0)
+                .disabled(native || busy || unregistered == 0)
                 .on_click(cx.listener(|this, _, _, cx| this.notarize_register_dust(cx))),
             cx,
         )
@@ -1025,7 +1082,8 @@ impl Workspace {
                 .take(50)
                 .map(|n| {
                     let id = n.id;
-                    let busy = self.notarize.busy.contains(&id);
+                    let step = self.notarize_busy_step(n);
+                    let busy = step.is_some();
                     let title =
                         notary::snapshot_title(&n.snapshot).unwrap_or_else(|| "Untitled".into());
                     let kind = if n.project_id.is_some()
@@ -1035,7 +1093,7 @@ impl Workspace {
                     } else {
                         "Task"
                     };
-                    let subtitle = format!("{kind} · {} · {}", n.network, status_text(n, busy));
+                    let subtitle = format!("{kind} · {} · {}", n.network, status_text(n, step));
                     let mut actions = div().flex().items_center().gap(px(4.));
                     if n.status == NotarizationStatus::Confirmed {
                         actions = actions.child(
@@ -1082,6 +1140,7 @@ impl Workspace {
     fn midnight_advanced_group(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx).clone();
         let preprod = cx.global::<Settings>().notarize.network == MidnightNetwork::Preprod;
+        let native = self.notarize_backend() == Some(NotaryBackend::Native);
         let field = |label: &'static str, input: &Entity<InputState>| {
             div()
                 .flex()
@@ -1098,8 +1157,11 @@ impl Workspace {
             field("Notary contract address", &inputs.contract),
             field("Node (WebSocket RPC)", &inputs.node),
             field("Indexer (GraphQL)", &inputs.indexer),
-            field("Proof server", &inputs.proof_server),
         ];
+        // Kept in the settings either way; only the sidecar uses it.
+        if !native {
+            rows.push(field("Proof server", &inputs.proof_server));
+        }
         if preprod {
             rows.push(field("Blockfrost project token", &inputs.blockfrost));
         }
@@ -1216,7 +1278,12 @@ impl Workspace {
                 "clock",
                 "Usually under a minute",
                 format!(
-                    "Proving, then one block on Midnight {}. A small fee in DUST is paid from your Metis wallet.",
+                    "{}, then one block on Midnight {}. A small fee in DUST is paid from your Metis wallet.",
+                    if self.notarize_backend() == Some(NotaryBackend::Native) {
+                        "Proving on this computer"
+                    } else {
+                        "Proving"
+                    },
                     match network {
                         MidnightNetwork::Preview => "Preview",
                         MidnightNetwork::Preprod => "Preprod",
@@ -1227,7 +1294,7 @@ impl Workspace {
         if let Some(prev) = &previous {
             content = content.child(div().text_xs().text_color(t.text_muted).child(format!(
                 "Already notarized before ({}). This makes a new, separate notarization.",
-                status_text(prev, false)
+                status_text(prev, None)
             )));
         }
         if let Some(reason) = &blocker {
@@ -1483,7 +1550,7 @@ impl Workspace {
         let value = if busy {
             "Pending…".to_string()
         } else if let Some(last) = confirmed.last() {
-            let v = status_text(last, false);
+            let v = status_text(last, None);
             // Said first: the tile is narrow and truncates the end.
             if notary::changed_since(&self.store, last) == Some(true) {
                 format!("Changed since {v}")
@@ -1494,14 +1561,14 @@ impl Workspace {
             .last()
             .filter(|n| n.status == NotarizationStatus::Failed)
         {
-            status_text(failed, false)
+            status_text(failed, None)
         } else {
             "Not notarized".to_string()
         };
         let exports: Vec<(Id, String)> = confirmed
             .iter()
             .rev()
-            .map(|n| (n.id, status_text(n, false)))
+            .map(|n| (n.id, status_text(n, None)))
             .collect();
         let tile = self
             .tile("tile-notarized", "stamp", "Notarized", value, cx)
@@ -1536,7 +1603,7 @@ impl Workspace {
     /// Status bar item while something is being notarized.
     pub fn notarize_status_item(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let t = theme(cx).clone();
-        let pending = self
+        let pending: Vec<&Notarization> = self
             .store
             .notarizations
             .iter()
@@ -1547,10 +1614,17 @@ impl Workspace {
                         NotarizationStatus::Pending | NotarizationStatus::Submitted
                     )
             })
-            .count();
-        if pending == 0 {
+            .collect();
+        if pending.is_empty() {
             return None;
         }
+        // The step of the one being sent, if the backend reports steps.
+        let tip: SharedString = pending
+            .iter()
+            .find_map(|n| self.notarize_busy_step(n).flatten())
+            .map_or("Waiting for Midnight to record it", Step::label)
+            .into();
+        let pending = pending.len();
         Some(
             div()
                 .id("sb-notarize")
@@ -1569,9 +1643,7 @@ impl Workspace {
                 } else {
                     format!("Notarizing {pending}…")
                 })
-                .tooltip(|w, cx| {
-                    crate::sidebar::tooltip("Waiting for Midnight to record it", w, cx)
-                })
+                .tooltip(move |w, cx| crate::sidebar::tooltip(&tip, w, cx))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.open_modal(Modal::Preferences(PrefPage::Midnight), window, cx)
                 }))
