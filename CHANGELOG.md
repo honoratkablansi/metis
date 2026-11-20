@@ -7,10 +7,15 @@ here fails the release. See "Releases" in the README.
 
 ## Unreleased
 
+## v0.1.6
+
 ### Updates
 
 - **Check for Updates** in About asks GitHub for the latest release. It only
   runs when you press it.
+  While the GitHub repository is private, GitHub doesn't show its releases
+  to the app, so the check says no published release was found. Update by
+  running the new setup by hand.
 - **Update from the Windows setup.** On copies installed with the setup,
   **Update and Restart** downloads the new setup, checks its SHA-256 against
   the release, installs it over the current copy and restarts Metis. Tasks
