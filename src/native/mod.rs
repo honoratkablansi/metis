@@ -10,12 +10,18 @@
 //!    state, pay its fee with DUST, prove everything locally, seal;
 //! 4. submit to the node and wait for the indexer to show it in a block.
 //!
+//! Since B2 it also follows the wallet's NIGHT ([`night`], from the indexer's
+//! `unshieldedTransactions` subscription), registers that NIGHT for DUST
+//! ([`register_synced`]) and sends NIGHT ([`transfer_synced`]). Those are
+//! signed with the wallet's NIGHT key, after their fee is paid.
+//!
 //! The app's backend (`src/notarize_native.rs`) and the development command
 //! `metis notarize --native` both use it. Errors that a user can act on carry
 //! a [`Failure`] (see [`failure`]).
 
 pub mod chain;
 pub mod keys;
+pub mod night;
 pub mod prover;
 pub mod tx;
 
@@ -52,6 +58,21 @@ pub enum Failure {
     Rejected(String),
     /// The transaction is in a block but didn't succeed.
     TxFailed(String),
+    /// No NIGHT to register for DUST.
+    NoNight,
+    /// Every NIGHT output generates DUST already.
+    AlreadyRegistered { utxos: usize },
+    /// A first registration pays its fee from the DUST its NIGHT would have
+    /// generated so far, and that isn't enough yet.
+    DustNotYet {
+        need: u128,
+        available: u128,
+        wait_secs: u64,
+    },
+    /// The NIGHT output can never generate enough DUST for the fee.
+    NightTooSmall { need: u128, cap: u128 },
+    /// Not enough NIGHT for a transfer.
+    NotEnoughNight { need: u128, balance: u128 },
 }
 
 impl std::fmt::Display for Failure {
@@ -72,6 +93,30 @@ impl std::fmt::Display for Failure {
             Failure::Network(why) | Failure::Params(why) => f.write_str(why),
             Failure::Rejected(why) => write!(f, "the node rejected the transaction: {why}"),
             Failure::TxFailed(why) => f.write_str(why),
+            Failure::NoNight => f.write_str("the wallet has no NIGHT to register for DUST"),
+            Failure::AlreadyRegistered { utxos } => write!(
+                f,
+                "already registered: all {utxos} NIGHT output(s) of the wallet generate DUST"
+            ),
+            Failure::DustNotYet {
+                need,
+                available,
+                wait_secs,
+            } => write!(
+                f,
+                "the NIGHT has generated {available} SPECK of DUST so far, and its registration \
+                 fee needs about {need}: try again in about {} minute(s)",
+                wait_secs.div_ceil(60).max(1)
+            ),
+            Failure::NightTooSmall { need, cap } => write!(
+                f,
+                "the NIGHT output can back at most {cap} SPECK of DUST, less than the \
+                 registration fee of about {need}"
+            ),
+            Failure::NotEnoughNight { need, balance } => write!(
+                f,
+                "not enough NIGHT: need {need} STAR, the wallet has {balance}"
+            ),
         }
     }
 }
@@ -160,6 +205,15 @@ impl Config {
     }
 }
 
+/// What `--native --transfer` sends.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransferRequest {
+    /// The recipient's `mn_addr_<network>1…` address.
+    pub to: String,
+    /// STAR (10⁻⁶ NIGHT).
+    pub amount: u128,
+}
+
 /// Wall-clock milliseconds per phase.
 #[derive(Clone, Debug, Default)]
 pub struct Timings {
@@ -168,6 +222,30 @@ pub struct Timings {
     pub prove_ms: u128,
     pub submit_ms: u128,
     pub inclusion_ms: u128,
+}
+
+/// A transaction that made it into a block.
+#[derive(Clone, Debug)]
+pub struct Landed {
+    pub tx_hash: String,
+    pub block_height: i64,
+    pub block_time_ms: i64,
+    /// Fee paid for, in SPECK (with margin).
+    pub fee: u128,
+    pub fee_reported: Option<String>,
+    pub timings: Timings,
+}
+
+/// A DUST registration that landed.
+#[derive(Clone, Debug)]
+pub struct Registered {
+    /// NIGHT outputs registered.
+    pub utxos: usize,
+    /// DUST claimed from the paying output for the fee.
+    pub allow_fee_payment: u128,
+    /// Whether DUST the wallet had paid part of the fee.
+    pub paid_with_dust: bool,
+    pub landed: Landed,
 }
 
 #[derive(Clone, Debug)]
@@ -207,6 +285,11 @@ pub struct WalletView {
     pub dust_balance: u128,
     pub dust_utxos: usize,
     pub dust_events: usize,
+    /// STAR in unspent NIGHT outputs.
+    pub night_balance: u128,
+    pub night_utxos: usize,
+    /// NIGHT outputs that don't generate DUST yet.
+    pub night_unregistered: usize,
     pub tip_height: u64,
 }
 
@@ -219,6 +302,7 @@ pub struct Wallet {
     /// Id of the last DUST event applied.
     last_event: Option<u64>,
     events: usize,
+    night: night::NightUtxos,
 }
 
 impl std::fmt::Debug for Wallet {
@@ -226,6 +310,7 @@ impl std::fmt::Debug for Wallet {
         f.debug_struct("Wallet")
             .field("network_id", &self.network_id)
             .field("last_event", &self.last_event)
+            .field("last_unshielded_tx", &self.night.last_tx)
             .finish_non_exhaustive()
     }
 }
@@ -234,6 +319,13 @@ impl std::fmt::Debug for Wallet {
 pub struct Snapshot {
     pub address: String,
     pub dust: tx::Dust,
+    /// Unspent NIGHT.
+    pub night: night::NightUtxos,
+    /// Signs NIGHT spends and DUST registrations. Not shown by `Debug`
+    /// (there is none).
+    night_key: midnight_ledger_v9::structure::SigningKey,
+    night_verifying: midnight_ledger_v9::structure::SignatureVerifyingKey,
+    dust_public: midnight_ledger_v9::dust::DustPublicKey,
     pub params: LedgerParameters,
     pub now: Timestamp,
     pub tip_height: u64,
@@ -256,6 +348,7 @@ impl Wallet {
             dust: None,
             last_event: None,
             events: 0,
+            night: night::NightUtxos::default(),
         })
     }
 
@@ -264,9 +357,18 @@ impl Wallet {
         self.keys.night_address(&self.network_id)
     }
 
-    /// Catch up with the chain: the tip, its ledger parameters, and the DUST
-    /// events since the last sync.
+    /// Catch up with the chain: the tip, its ledger parameters, the NIGHT
+    /// transactions and the DUST events since the last sync.
     pub fn sync(&mut self, indexer: &chain::Indexer) -> Result<Snapshot> {
+        let address = self.address()?;
+        let mut night = self.night.clone();
+        for event in indexer.unshielded_transactions(
+            &address,
+            night.resume_from(),
+            Duration::from_secs(5),
+        )? {
+            night.apply(&event, &address)?;
+        }
         let tip = indexer.tip()?;
         let params: LedgerParameters =
             tagged_deserialize(&tip.ledger_parameters[..]).map_err(|e| {
@@ -288,9 +390,14 @@ impl Wallet {
         }
         self.events += events.len();
         self.dust = Some(dust.clone());
+        self.night = night.clone();
         Ok(Snapshot {
-            address: self.address()?,
+            address,
             dust,
+            night,
+            night_key: self.keys.ledger_signing(),
+            night_verifying: self.keys.night_verifying(),
+            dust_public: self.keys.dust_public(),
             params,
             now,
             tip_height: tip.height,
@@ -312,7 +419,267 @@ pub fn wallet(config: &Config) -> Result<WalletView> {
         dust_balance: s.dust_balance(),
         dust_utxos: s.dust.state.utxos().count(),
         dust_events: s.events,
+        night_balance: s.night.balance(),
+        night_utxos: s.night.len(),
+        night_unregistered: s.night.unregistered().count(),
         tip_height: s.tip_height,
+    })
+}
+
+/// Register the wallet's NIGHT for DUST, for `--native --register-dust`.
+pub fn register(config: &Config, mut say: impl FnMut(&str)) -> Result<Registered> {
+    let indexer = config.endpoints.indexer()?;
+    let mut wallet = Wallet::new(&config.seed, &config.endpoints.network_id)?;
+    let s = wallet.sync(&indexer)?;
+    register_synced(&s, &config.endpoints, |p| say(p.line))
+}
+
+/// Send NIGHT, for `--native --transfer`.
+pub fn transfer(
+    config: &Config,
+    request: &TransferRequest,
+    mut say: impl FnMut(&str),
+) -> Result<Landed> {
+    let indexer = config.endpoints.indexer()?;
+    let mut wallet = Wallet::new(&config.seed, &config.endpoints.network_id)?;
+    let s = wallet.sync(&indexer)?;
+    transfer_synced(&s, &config.endpoints, request, |p| say(p.line))
+}
+
+/// Register every unregistered NIGHT output of the wallet for DUST, to the
+/// wallet's own DUST key. The fee comes from the DUST the paying output
+/// would have generated so far (`allow_fee_payment`), topped up from the
+/// wallet's DUST if it has some. Too little of either: [`Failure::DustNotYet`]
+/// with the wait. Nothing to register: [`Failure::NoNight`] or
+/// [`Failure::AlreadyRegistered`]. Signed after the fee is paid (and again
+/// after each fee retry), then proven, submitted and waited for.
+pub fn register_synced(
+    s: &Snapshot,
+    endpoints: &Endpoints,
+    mut report: impl FnMut(Progress<'_>),
+) -> Result<Registered> {
+    let t = Instant::now();
+    let dust_params = &s.params.dust;
+    let plan = night::plan_registration(&s.night, s.now, dust_params)?;
+    let utxos = 1 + plan.fallible.len();
+    let mut rng = StdRng::from_entropy();
+    let ttl = s.now + s.params.global_ttl;
+    let stx = tx::registration(
+        &mut rng,
+        &endpoints.network_id,
+        s.night_verifying.clone(),
+        s.dust_public,
+        &plan,
+        s.now,
+        ttl,
+    );
+    let mut sign_rng = StdRng::from_entropy();
+    let key = s.night_key.clone();
+    let mut sign = |t: tx::Unproven| tx::sign(t, &key, &mut sign_rng);
+    let short = tx::fee_shortfall(&stx, &s.params, s.now, &mut sign)?;
+    let wallet_dust = s.dust_balance();
+    if short > wallet_dust {
+        let need = plan.allow_fee_payment + short;
+        return Err(
+            match night::wait_for_dust(&plan.guaranteed, need, s.now, dust_params) {
+                Some(wait_secs) => anyhow!(Failure::DustNotYet {
+                    need,
+                    available: plan.allow_fee_payment,
+                    wait_secs,
+                }),
+                None => anyhow!(Failure::NightTooSmall {
+                    need,
+                    cap: plan.guaranteed.dust_cap(dust_params),
+                }),
+            },
+        );
+    }
+    report(Progress {
+        step: None,
+        line: &format!(
+            "registering {utxos} NIGHT output(s) ({} STAR) for DUST; the fee may use {} SPECK of \
+             the DUST they generated so far{}",
+            plan.guaranteed.value + plan.fallible.iter().map(|u| u.value).sum::<u128>(),
+            plan.allow_fee_payment,
+            if short > 0 {
+                format!(", plus {short} SPECK of the wallet's DUST")
+            } else {
+                String::new()
+            }
+        ),
+    });
+    let timings = Timings {
+        build_ms: t.elapsed().as_millis(),
+        ..Timings::default()
+    };
+    let landed = send(&stx, s, endpoints, &mut sign, timings, &mut report)?;
+    Ok(Registered {
+        utxos,
+        allow_fee_payment: plan.allow_fee_payment,
+        paid_with_dust: short > 0,
+        landed,
+    })
+}
+
+/// Send `request.amount` STAR to `request.to`, the change back to the
+/// wallet, the fee paid with DUST. Signed after the fee is paid.
+pub fn transfer_synced(
+    s: &Snapshot,
+    endpoints: &Endpoints,
+    request: &TransferRequest,
+    mut report: impl FnMut(Progress<'_>),
+) -> Result<Landed> {
+    let t = Instant::now();
+    let to = keys::parse_address(&request.to, &endpoints.network_id)?;
+    let inputs = night::select(&s.night, request.amount)?;
+    let mut rng = StdRng::from_entropy();
+    let ttl = s.now + s.params.global_ttl;
+    let stx = tx::transfer(
+        &mut rng,
+        &endpoints.network_id,
+        s.night_verifying.clone(),
+        &inputs,
+        to,
+        request.amount,
+        ttl,
+    )?;
+    let key = s.night_key.clone();
+    let mut sign = |t: tx::Unproven| tx::sign(t, &key, &mut rng);
+    report(Progress {
+        step: None,
+        line: &format!(
+            "sending {} STAR to {} from {} NIGHT output(s)",
+            request.amount,
+            request.to,
+            inputs.len()
+        ),
+    });
+    let timings = Timings {
+        build_ms: t.elapsed().as_millis(),
+        ..Timings::default()
+    };
+    send(&stx, s, endpoints, &mut sign, timings, &mut report)
+}
+
+/// Pay `stx`'s fee with DUST, sign it (`sign`, on every candidate), prove,
+/// seal, submit, and wait for its block. `timings` has the time spent so far.
+fn send(
+    stx: &tx::Stx,
+    s: &Snapshot,
+    endpoints: &Endpoints,
+    sign: tx::Signer<'_>,
+    mut timings: Timings,
+    report: &mut dyn FnMut(Progress<'_>),
+) -> Result<Landed> {
+    let mut say = |step: Option<Step>, line: &str| report(Progress { step, line });
+    let indexer = endpoints.indexer()?;
+    let mut rng = StdRng::from_entropy();
+
+    let t = Instant::now();
+    let mut paid = tx::pay_fees(stx, &s.dust, &s.params, s.now, 0, sign)?;
+    timings.build_ms += t.elapsed().as_millis();
+    say(
+        Some(Step::Proving),
+        &format!(
+            "built the transaction and its fee payment in {} ms (fee estimate {} SPECK, {} DUST \
+             spend(s)); proving",
+            timings.build_ms, paid.fee, paid.dust_spends
+        ),
+    );
+
+    let t = Instant::now();
+    let keys = prover::Keys::new()?;
+    if paid.dust_spends > 0 {
+        if keys.missing() {
+            say(
+                None,
+                &format!(
+                    "first run: downloading the proving keys and parameters into {}",
+                    prover::cache_dir().map_or_else(|| "?".into(), |d| d.display().to_string())
+                ),
+            );
+        }
+        keys.prefetch()?;
+    }
+    let mut sealed = tx::prove(&paid.tx, &keys, &s.params, &mut rng)?;
+    let mut fee = paid.fee;
+    // The estimate is made before proving; check the real thing, and pay
+    // more if it falls short (rare: the ledger's size estimate is generous).
+    // The new candidate is signed again by `pay_fees`.
+    for attempt in 0.. {
+        let (real_fee, missing) = tx::check_sealed(&sealed, &s.params)?;
+        fee = real_fee;
+        if missing == 0 {
+            break;
+        }
+        if attempt == 3 {
+            bail!("the proven transaction still owes {missing} SPECK of fees after 3 retries");
+        }
+        say(
+            None,
+            &format!("proven fee is {missing} SPECK short; paying more and proving again"),
+        );
+        paid = tx::pay_fees(stx, &s.dust, &s.params, s.now, missing + fee, sign)?;
+        if paid.dust_spends > 0 {
+            keys.prefetch()?;
+        }
+        sealed = tx::prove(&paid.tx, &keys, &s.params, &mut rng)?;
+    }
+    timings.prove_ms = t.elapsed().as_millis();
+    let bytes = tx::serialize_tx(&sealed)?;
+    let hash = sealed.transaction_hash().0.0;
+    let tx_hash = to_hex(&hash);
+    say(
+        None,
+        &format!(
+            "proven and sealed in {} ms: {} bytes, transaction {tx_hash}",
+            timings.prove_ms,
+            bytes.len(),
+        ),
+    );
+
+    let t = Instant::now();
+    let extrinsic = chain::submit(&endpoints.node_url, &bytes)?;
+    timings.submit_ms = t.elapsed().as_millis();
+    say(
+        Some(Step::Submitted {
+            tx_hash: tx_hash.clone(),
+        }),
+        &format!("submitted to the node (extrinsic {extrinsic})"),
+    );
+
+    let t = Instant::now();
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let included = loop {
+        if let Some(found) = indexer.transaction(&hash)? {
+            break found;
+        }
+        if Instant::now() > deadline {
+            bail!("transaction {tx_hash} not in a block after 3 minutes");
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    timings.inclusion_ms = t.elapsed().as_millis();
+    if included.status != "SUCCESS" {
+        bail!(Failure::TxFailed(format!(
+            "transaction {tx_hash} is in block {} but its result is {}",
+            included.block_height, included.status
+        )));
+    }
+    say(
+        Some(Step::Included),
+        &format!(
+            "in block {} after {} ms",
+            included.block_height, timings.inclusion_ms
+        ),
+    );
+    Ok(Landed {
+        tx_hash,
+        block_height: included.block_height,
+        block_time_ms: included.block_time_ms,
+        fee,
+        fee_reported: included.fee,
+        timings,
     })
 }
 
@@ -395,102 +762,16 @@ pub fn notarize_synced(
         commitment,
         ttl,
     )?;
-    let (mut unproven, mut fee) = tx::pay_fees(&call, &s.dust, &s.params, s.now, 0)?;
     timings.build_ms = t.elapsed().as_millis();
-    say(
-        Some(Step::Proving),
-        &format!(
-            "built the call and its DUST payment in {} ms (fee estimate {fee} SPECK); proving",
-            timings.build_ms
-        ),
-    );
-
-    let t = Instant::now();
-    let keys = prover::Keys::new()?;
-    if keys.missing() {
-        say(
-            None,
-            &format!(
-                "first run: downloading the proving keys and parameters into {}",
-                prover::cache_dir().map_or_else(|| "?".into(), |d| d.display().to_string())
-            ),
-        );
-    }
-    keys.prefetch()?;
-    let mut sealed = tx::prove(&unproven, &keys, &s.params, &mut rng)?;
-    // The estimate is made before proving; check the real thing, and pay
-    // more if it falls short (rare: the ledger's size estimate is generous).
-    for attempt in 0.. {
-        let (real_fee, missing) = tx::check_sealed(&sealed, &s.params)?;
-        fee = real_fee;
-        if missing == 0 {
-            break;
-        }
-        if attempt == 3 {
-            bail!("the proven transaction still owes {missing} SPECK of fees after 3 retries");
-        }
-        say(
-            None,
-            &format!("proven fee is {missing} SPECK short; paying more and proving again"),
-        );
-        (unproven, _) = tx::pay_fees(&call, &s.dust, &s.params, s.now, missing + fee)?;
-        sealed = tx::prove(&unproven, &keys, &s.params, &mut rng)?;
-    }
-    timings.prove_ms = t.elapsed().as_millis();
-    let bytes = tx::serialize_tx(&sealed)?;
-    let hash = sealed.transaction_hash().0.0;
-    let tx_hash = to_hex(&hash);
-    say(
-        None,
-        &format!(
-            "proven and sealed in {} ms: {} bytes, transaction {tx_hash}",
-            timings.prove_ms,
-            bytes.len(),
-        ),
-    );
-
-    let t = Instant::now();
-    let extrinsic = chain::submit(&endpoints.node_url, &bytes)?;
-    timings.submit_ms = t.elapsed().as_millis();
-    say(
-        Some(Step::Submitted {
-            tx_hash: tx_hash.clone(),
-        }),
-        &format!("submitted to the node (extrinsic {extrinsic})"),
-    );
-
-    let t = Instant::now();
-    let deadline = Instant::now() + Duration::from_secs(180);
-    let included = loop {
-        if let Some(found) = indexer.transaction(&hash)? {
-            break found;
-        }
-        if Instant::now() > deadline {
-            bail!("transaction {tx_hash} not in a block after 3 minutes");
-        }
-        std::thread::sleep(Duration::from_millis(500));
-    };
-    timings.inclusion_ms = t.elapsed().as_millis();
-    if included.status != "SUCCESS" {
-        bail!(Failure::TxFailed(format!(
-            "transaction {tx_hash} is in block {} but its result is {}",
-            included.block_height, included.status
-        )));
-    }
-    say(
-        Some(Step::Included),
-        &format!(
-            "in block {} after {} ms",
-            included.block_height, timings.inclusion_ms
-        ),
-    );
+    // No NIGHT is spent and nothing is registered: nothing to sign.
+    let landed = send(&call, s, endpoints, &mut tx::unsigned, timings, &mut report)?;
     Ok(Outcome::Included {
-        tx_hash,
-        block_height: included.block_height,
-        block_time_ms: included.block_time_ms,
-        fee,
-        fee_reported: included.fee,
-        timings,
+        tx_hash: landed.tx_hash,
+        block_height: landed.block_height,
+        block_time_ms: landed.block_time_ms,
+        fee: landed.fee,
+        fee_reported: landed.fee_reported,
+        timings: landed.timings,
     })
 }
 
