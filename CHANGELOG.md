@@ -7,6 +7,19 @@ here fails the release. See "Releases" in the README.
 
 ## Unreleased
 
+### Updates
+
+- **Check for Updates** in About asks GitHub for the latest release. It only
+  runs when you press it.
+- **Update from the Windows setup.** On copies installed with the setup,
+  **Update and Restart** downloads the new setup, checks its SHA-256 against
+  the release, installs it over the current copy and restarts Metis. Tasks
+  and settings are kept. The portable `.exe` and the AppImage link to the
+  release page instead.
+- **The setup knows it's updating.** Run over an installed Metis, it keeps
+  the folder, shortcuts and install mode, and says "Setup will update Metis
+  0.1.5 to 0.1.6".
+
 ### Notarize on Midnight (optional, off by default)
 
 - **Notarize a task or project.** Metis records a salted 32-byte fingerprint

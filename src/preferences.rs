@@ -1941,6 +1941,7 @@ impl Workspace {
                     .text_color(t.text_placeholder)
                     .child("Layout after Planify · chrome after Zed · built with GPUI"),
             )
+            .child(self.render_update_section(cx))
             .child(
                 div()
                     .id("about-close")

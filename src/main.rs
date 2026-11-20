@@ -33,6 +33,7 @@ mod store;
 mod theme;
 mod title_bar;
 mod ui;
+mod update;
 mod workspace;
 
 use std::borrow::Cow;

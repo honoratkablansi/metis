@@ -339,6 +339,8 @@ pub struct Workspace {
     /// Description box in the details panel shown tall.
     /// Notarize on Midnight (`notarize_ui.rs`).
     pub notarize: crate::notarize_ui::NotarizeUi,
+    /// About's Check for Updates (`update.rs`).
+    pub update: crate::update::UpdateUi,
     toast_counter: u64,
 
     pub title_input: Entity<InputState>,
@@ -494,6 +496,7 @@ impl Workspace {
             productivity_range: 7,
             anchors: Default::default(),
             notarize,
+            update: Default::default(),
             toast_counter: 0,
             title_input,
             description_input,

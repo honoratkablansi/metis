@@ -12,8 +12,9 @@ Metis is a local-first desktop task manager written in Rust with
 [gpui-component](https://github.com/longbridge/gpui-component). Everything is
 stored in one SQLite file on your machine. Metis has no account, does no sync
 and makes no network calls, unless you enable Notarize (below). The other
-exception is `metis verify-proof`, which reads from a public Midnight indexer
-when you check a notarization proof.
+exceptions are `metis verify-proof`, which reads from a public Midnight
+indexer when you check a notarization proof, and **Check for Updates** in
+About, which asks GitHub for the latest release when you press it.
 
 ![Project in list view](docs/screenshots/project.png)
 
@@ -46,6 +47,16 @@ Each [release](https://github.com/honoratkablansi/metis/releases) has:
 ```sh
 chmod +x metis-*-x86_64.AppImage && ./metis-*-x86_64.AppImage
 ```
+
+**Updating.** In Metis, open **About Metis** (application menu) and press
+**Check for Updates**. If you installed with the Windows setup, **Update and
+Restart** downloads the new setup, checks it against the SHA-256 checksum
+GitHub publishes for it, closes Metis, installs over your copy (same folder,
+shortcuts and install mode) and starts Metis again. Your tasks stay in
+`%APPDATA%\metis`. Running a newer setup by hand does the same; its wizard
+says it will update and names both versions. The portable `.exe` and the
+AppImage get a link to the release page instead. Metis never checks on its
+own.
 
 Each release's description lists what it adds. The same notes are in
 [CHANGELOG.md](CHANGELOG.md).
