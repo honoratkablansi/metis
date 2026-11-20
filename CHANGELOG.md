@@ -1,0 +1,93 @@
+# Changelog
+
+What each Metis release adds, newest first. The release workflow
+(`.github/workflows/release.yml`) copies the section for a tag into that
+tag's GitHub release description. Pushing a `v*` tag without a section
+here fails the release. See "Releases" in the README.
+
+## Unreleased
+
+### Notarize on Midnight (optional, off by default)
+
+- **Notarize a task or project.** Metis records a salted 32-byte fingerprint
+  of a snapshot of the task or project on [Midnight](https://midnight.network).
+  The task itself is not published. Use **Notarize…** in a task's or
+  project's menu. The details panel then shows a **Notarized** tile with the
+  date and block.
+- **Proof files anyone can check.** **Export proof…** writes a
+  `.metis-proof.json` file. `metis verify-proof <file>` checks the file and
+  asks a public Midnight indexer whether the fingerprint is on-chain and
+  when. `--offline` skips the indexer.
+- **Built-in wallet, all in Rust.** Metis builds, proves and submits the
+  transaction itself. It needs no Node.js, no proof server and no Docker.
+  The seed is kept in the OS keyring. **Preferences → Accounts → Midnight**
+  shows the address, the tNIGHT and DUST balances and the recovery phrase,
+  and can restore a wallet from a phrase.
+- **Ready for the Preview test network.** A shared notary contract is built
+  in. **Get test funds** opens the faucet, and **Register for DUST** sets up
+  fee payment. After the first sync, later syncs take seconds, because the
+  wallet's chain state is kept in the data dir.
+- **Command line:** `metis notarize --task|--project <id>`,
+  `--register-dust` and `--deploy`. The notary contract is immutable once
+  deployed.
+- The zero-knowledge parameters (about 33 MB) are downloaded the first time
+  you notarize, checked against pinned hashes, and cached.
+
+Design and verification: [docs/NOTARIZE.md](docs/NOTARIZE.md).
+
+## v0.1.5
+
+- **The app shows its release version.** About and `metis --version` show
+  the release tag the build came from, instead of the crate version.
+
+## v0.1.4
+
+- **Narrow-window layout.** Below 720 px wide, the sidebar floats over the
+  dimmed content instead of squeezing it.
+- **Board scrollbar.** Boards wider than the window get a horizontal
+  scrollbar.
+
+## v0.1.3
+
+- **Easier-to-read long descriptions.** In the details panel, a long
+  description grows to about five lines and is then cropped. The new expand
+  button opens it in a large editor dialog.
+
+## v0.1.2
+
+- **New look:** the Metis icon, mark and logo.
+- **Windows installer** (`metis-<version>-setup-x86_64.exe`) with Start
+  menu and desktop shortcuts. Uninstall it from Settings > Apps.
+- **Option to hide the title bar** (Preferences). When the bar is hidden,
+  the menu and window buttons move into the header.
+- **Windows fixes:** the title bar's minimize, maximize and close buttons
+  work, and moving and maximizing go through the native Win32 calls.
+- **Compact task rows.**
+
+## v0.1.1
+
+- **Zed-style title bar** with the app menu and window controls.
+- **New download formats:** a Linux AppImage and a portable Windows `.exe`
+  replace the tar.gz and zip archives.
+- **No console window on Windows.**
+
+## v0.1.0
+
+The first release of Metis, a local-first desktop task manager in Rust and
+GPUI. Everything is stored in one SQLite file. There are no accounts, no
+sync and no network calls.
+
+- **Views:** Inbox, Today, Scheduled, Labels and more, plus projects with
+  sections and subprojects.
+- **Tasks:** subtasks, descriptions, priorities, due dates and times,
+  labels, reminders, deadlines and attachments.
+- **List and board views**, drag and drop, multi-select and bulk edits.
+- **Quick Add with natural language**, for example
+  `Pay rent friday 9am p2 #Home @bills`.
+- **Quick Find** (`Ctrl+K`), keyboard shortcuts (`F1`), and light and dark
+  themes.
+- **Productivity summary**, automatic JSON backups, and restore.
+- **Planify import:** `metis import-planify <file>...` imports Planify
+  backups, and also works from the app. Metis backs up before every import
+  and asks before replacing tasks.
+- **Downloads:** builds for Linux (x86_64) and Windows (x86_64).

@@ -99,16 +99,50 @@ jobs:
           name: metis-${{ matrix.os }}
           path: dist/*
 
+  # The release description is the tag's section of CHANGELOG.md ("## v0.1.6"
+  # up to the next "## "). A tag without one fails here, before the builds
+  # are published.
+  notes:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Extract release notes from CHANGELOG.md
+        run: |
+          awk -v tag="## ${GITHUB_REF_NAME}" '
+            $0 == tag { found = 1; next }
+            found && /^## / { exit }
+            found { print }
+          ' CHANGELOG.md > release-notes.md
+          if ! grep -q '[^[:space:]]' release-notes.md; then
+            echo "::error file=CHANGELOG.md::No '## ${GITHUB_REF_NAME}' section. Add one describing this release's features."
+            exit 1
+          fi
+          cat release-notes.md
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: release-notes.md
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [build, notes]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: metis-*
           path: dist
           merge-multiple: true
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-notes
+
+      # The CHANGELOG section comes first; GitHub appends the generated
+      # "Full Changelog" link.
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -116,4 +150,5 @@ jobs:
           gh release create "${{ github.ref_name }}" dist/* \
             --repo "${{ github.repository }}" \
             --title "Metis ${{ github.ref_name }}" \
+            --notes-file release-notes.md \
             --generate-notes

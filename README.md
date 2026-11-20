@@ -47,6 +47,9 @@ Each [release](https://github.com/honoratkablansi/metis/releases) has:
 chmod +x metis-*-x86_64.AppImage && ./metis-*-x86_64.AppImage
 ```
 
+Each release's description lists what it adds. The same notes are in
+[CHANGELOG.md](CHANGELOG.md).
+
 ## Build from source
 
 ```sh
@@ -154,6 +157,21 @@ NOTARIZE.md §9 ("What N2 does" … "What B4 does") explains how to run the
 tests. In development Metis finds the sidecar
 at `midnight/sidecar/dist/main.js` (`npm ci && npm run build` there);
 `METIS_SIDECAR` and `METIS_NODE` override it and the `node` binary.
+
+## Releases
+
+Pushing a `v*` tag builds Linux and Windows assets and publishes a GitHub
+release (`.github/workflows/release.yml`). The release description is the
+tag's section of [CHANGELOG.md](CHANGELOG.md), followed by GitHub's
+generated changelog link. To cut a release:
+
+1. Rename `## Unreleased` in CHANGELOG.md to the new tag (for example
+   `## v0.1.6`). List the features users will notice, and start a new empty
+   `## Unreleased` above it.
+2. Commit, then tag and push: `git tag -s v0.1.6 && git push origin main v0.1.6`.
+
+A tag with no matching CHANGELOG section fails the workflow before anything
+is published. Manual runs (`workflow_dispatch`) only build.
 
 ## Third-party assets and code
 
