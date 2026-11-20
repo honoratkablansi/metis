@@ -16,7 +16,7 @@ exceptions are `metis verify-proof`, which reads from a public Midnight
 indexer when you check a notarization proof, and **Check for Updates** in
 About, which asks GitHub for the latest release when you press it.
 
-![Project in list view](docs/screenshots/project.png)
+![Project in list view, in the default Midnight Mono set](docs/screenshots/project.png)
 
 ## Features
 
@@ -27,6 +27,7 @@ About, which asks GitHub for the latest release when you press it.
 - List and board views, drag and drop, multi-select and bulk edits
 - Quick Add with natural language: `Pay rent friday 9am p2 #Home @bills`
 - Quick Find (`Ctrl+K`), keyboard shortcuts (`F1`), and light and dark themes
+- Four icon and colour sets, three of them with isometric icons (see below)
 - Productivity summary, and automatic JSON backups with restore
 
 | Board | Task details |
@@ -34,6 +35,23 @@ About, which asks GitHub for the latest release when you press it.
 | ![Board view](docs/screenshots/board.png) | ![Task details](docs/screenshots/details.png) |
 | **Quick Add** | **Scheduled** |
 | ![Quick Add](docs/screenshots/quick-add.png) | ![Scheduled view](docs/screenshots/scheduled.png) |
+
+### Icon & Color Sets
+
+Pick a set in **Preferences → Appearance** (`Ctrl+,`). Each set comes in
+light and dark. The three Midnight sets take their colours from the
+[Midnight brand](https://midnight.network/brand-hub): Midnight Black
+`#0A0A0A`, White `#FFFFFF` and Blue `#0000FE`. Their isometric icons are
+drawn in the same style as the Metis logo.
+
+| Set | Colours | Icons |
+|---|---|---|
+| **Midnight Mono** (default) | Black, greys and white | Isometric, solid |
+| **Midnight Electric** | Black and white with Midnight blue | Isometric, line |
+| **Midnight Dusk** | Blue-tinted night and day | Isometric, two-tone |
+| **Classic** | Zed-style palettes and a choice of accent colour | Lucide |
+
+![Icon & Color Set picker in Preferences → Appearance](docs/screenshots/appearance.png)
 
 ## Download
 
@@ -188,7 +206,9 @@ is published. Manual runs (`workflow_dispatch`) only build.
 
 ## Third-party assets and code
 
-- Icons: [Lucide](https://lucide.dev) (ISC), see `assets/icons/LICENSE`
+- Icons: [Lucide](https://lucide.dev) (ISC), see `assets/icons/LICENSE`.
+  The isometric icons in `assets/icons/iso/` are made for Metis by
+  `tools/iso_icons.py`.
 - UI font: IBM Plex Sans (SIL OFL 1.1), see `assets/fonts/LICENSE-IBM-Plex.txt`
 - UI widgets: gpui-component 0.5.1 (Apache-2.0)
 - `vendor/xattr` is `xattr 0.2.3` (MIT/Apache-2.0) with a one-line patch so

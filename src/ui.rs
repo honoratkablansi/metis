@@ -14,9 +14,25 @@ pub fn theme(cx: &App) -> &Theme {
     cx.global::<Theme>()
 }
 
+/// Smallest size at which isometric icons are drawn.
+const ISO_MIN_SIZE: Pixels = px(14.);
+
+/// Icon `name` in the active style set (isometric where the set has one,
+/// Lucide otherwise).
 pub fn icon(name: &str, size: Pixels, color: Hsla) -> Svg {
+    icon_in(crate::theme::active_set(), name, size, color)
+}
+
+/// Icon `name` as drawn in `set` (for previews of other sets). Below
+/// `ISO_MIN_SIZE` an isometric icon turns to mush, so the Lucide glyph is used.
+pub fn icon_in(set: crate::theme::StyleSet, name: &str, size: Pixels, color: Hsla) -> Svg {
+    let set = if size < ISO_MIN_SIZE {
+        crate::theme::StyleSet::Classic
+    } else {
+        set
+    };
     svg()
-        .path(SharedString::from(format!("icons/{name}.svg")))
+        .path(SharedString::from(crate::theme::icon_path(set, name)))
         .size(size)
         .flex_shrink_0()
         .text_color(color)

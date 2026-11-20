@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use gpui::Global;
 use serde::{Deserialize, Serialize};
 
-use crate::theme::Appearance;
+use crate::theme::{Appearance, StyleSet};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProjectsSortBy {
@@ -155,6 +155,8 @@ pub struct Settings {
     pub views_order_visible: Vec<String>,
 
     // Appearance
+    /// Palette + icon family (Midnight Mono by default).
+    pub style_set: StyleSet,
     pub system_appearance: bool,
     pub appearance: Appearance,
     pub use_system_accent: bool,
@@ -378,6 +380,7 @@ impl Default for Settings {
                 .into_iter()
                 .map(String::from)
                 .collect(),
+            style_set: StyleSet::Mono,
             system_appearance: true,
             appearance: Appearance::Dark,
             use_system_accent: false,

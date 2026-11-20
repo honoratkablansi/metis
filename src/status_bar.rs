@@ -4,7 +4,7 @@ use gpui::{Context, FontWeight, Window, div, prelude::*, px};
 
 use crate::settings::Settings;
 use crate::store::Store;
-use crate::theme::{Appearance, filter_color};
+use crate::theme::{Appearance, StyleSet, filter_color};
 use crate::ui::{self, icon, theme};
 use crate::workspace::{Modal, PrefPage, View, Workspace};
 
@@ -134,12 +134,16 @@ impl Workspace {
                             })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 // Cycle Light → Dark → Dark Blue (turns off "Use System Settings").
+                                // Dark Blue only differs from Dark in the Classic set.
                                 this.update_settings(window, cx, |s| {
                                     s.system_appearance = false;
+                                    let classic = s.style_set == StyleSet::Classic;
                                     s.appearance = match s.appearance {
                                         Appearance::Light => Appearance::Dark,
-                                        Appearance::Dark => Appearance::DarkBlue,
-                                        Appearance::DarkBlue => Appearance::Light,
+                                        Appearance::Dark if classic => Appearance::DarkBlue,
+                                        Appearance::Dark | Appearance::DarkBlue => {
+                                            Appearance::Light
+                                        }
                                     };
                                 })
                             })),

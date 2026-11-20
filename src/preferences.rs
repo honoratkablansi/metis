@@ -1,13 +1,15 @@
 //! Preferences dialog.
 
-use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div, prelude::*, px};
+use gpui::{AnyElement, Context, FontWeight, Hsla, SharedString, Window, div, prelude::*, px};
 
 use crate::settings::{
     ALL_VIEWS, AUTO_REMINDER_CHOICES, ClockFormat, CompleteTask, NewTaskPosition, ProjectsSortBy,
     Settings, SortDirection, StartOfWeek, view_icon, view_title,
 };
 use crate::store::{Id, Store};
-use crate::theme::{ACCENTS, Appearance, accent_hex, filter_color, item_color};
+use crate::theme::{
+    ACCENTS, Appearance, StyleSet, accent_hex, filter_color, filter_color_for, item_color,
+};
 use crate::ui::{self, MenuItem, combo_value, group, icon, pref_row, stepper, switch, theme};
 use crate::workspace::{Anchors, Modal, PrefPage, Workspace, track_anchor_in};
 use gpui_component::Disableable as _;
@@ -216,11 +218,15 @@ impl Workspace {
 
     fn prefs_main(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let s = cx.global::<Settings>().clone();
-        let appearance = if s.system_appearance {
-            "System".to_string()
-        } else {
-            s.appearance.short().to_string()
-        };
+        let appearance = format!(
+            "{} · {}",
+            s.style_set.label(),
+            if s.system_appearance {
+                "System"
+            } else {
+                s.appearance.short()
+            }
+        );
         vec![
             group(
                 None,
@@ -682,12 +688,91 @@ impl Workspace {
     fn prefs_appearance(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let s = cx.global::<Settings>().clone();
         let t = theme(cx).clone();
+        let sets: Vec<AnyElement> = StyleSet::ALL
+            .iter()
+            .map(|set| {
+                let set = *set;
+                let selected = s.style_set == set;
+                let preview = crate::theme::Theme::new(
+                    set,
+                    if t.is_dark {
+                        Appearance::Dark
+                    } else {
+                        Appearance::Light
+                    },
+                    accent_hex(&s.accent),
+                );
+                let swatch = |hex: Hsla| div().size(px(10.)).rounded_full().bg(hex);
+                div()
+                    .id(SharedString::from(format!("style-set-{:?}", set)))
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .min_h(px(60.))
+                    .px(px(12.))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(104.))
+                            .h(px(40.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(preview.border)
+                            .bg(preview.background)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px(px(8.))
+                            .child(div().flex().gap(px(5.)).children(
+                                ["inbox", "star", "calendar-days"].map(|name| {
+                                    let view = match name {
+                                        "star" => "today",
+                                        "calendar-days" => "scheduled",
+                                        _ => "inbox",
+                                    };
+                                    ui::icon_in(
+                                        set,
+                                        name,
+                                        px(18.),
+                                        filter_color_for(set, preview.is_dark, view),
+                                    )
+                                }),
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.))
+                                    .child(swatch(preview.text))
+                                    .child(swatch(preview.accent)),
+                            ),
+                    )
+                    .child(ui::row_text(
+                        set.label(),
+                        Some(set.description().into()),
+                        cx,
+                    ))
+                    .child(ui::radio(selected, cx))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.update_settings(window, cx, move |s| {
+                            s.style_set = set;
+                            if set != StyleSet::Classic && s.appearance == Appearance::DarkBlue {
+                                s.appearance = Appearance::Dark;
+                            }
+                        })
+                    }))
+                    .into_any_element()
+            })
+            .collect();
+        let classic = s.style_set == StyleSet::Classic;
         let themes: Vec<AnyElement> = Appearance::ALL
             .iter()
+            .filter(|a| classic || **a != Appearance::DarkBlue)
             .map(|a| {
                 let a = *a;
                 let selected = s.appearance == a;
-                let preview = crate::theme::Theme::new(a, accent_hex(&s.accent));
+                let preview = crate::theme::Theme::new(s.style_set, a, accent_hex(&s.accent));
                 div()
                     .id(SharedString::from(format!("theme-{:?}", a)))
                     .flex()
@@ -726,7 +811,8 @@ impl Workspace {
                 .children(ACCENTS.iter().map(|(name, hex)| {
                     let name_owned = name.to_string();
                     let selected = s.accent == *name;
-                    let color = crate::theme::Theme::new(Appearance::Light, *hex).accent;
+                    let color =
+                        crate::theme::Theme::new(StyleSet::Classic, Appearance::Light, *hex).accent;
                     div()
                         .id(SharedString::from(format!("accent-{name}")))
                         .size(px(30.))
@@ -773,23 +859,44 @@ impl Workspace {
                 cx,
             )
             .into_any_element(),
+            group(Some("Icon & Color Set"), sets, cx).into_any_element(),
             group(Some("Select theme"), themes, cx).into_any_element(),
-            group(
-                Some("Accent Color"),
-                vec![
-                    swatches.into_any_element(),
-                    switch_row(
-                        "system-accent",
-                        "Use System Accent Color",
-                        Some("Not detected on this desktop yet; the colour above is used"),
-                        |s| s.use_system_accent,
-                        |s, v| s.use_system_accent = v,
-                        cx,
-                    ),
-                ],
-                cx,
-            )
-            .into_any_element(),
+            if s.style_set.uses_accent() {
+                group(
+                    Some("Accent Color"),
+                    vec![
+                        swatches.into_any_element(),
+                        switch_row(
+                            "system-accent",
+                            "Use System Accent Color",
+                            Some("Not detected on this desktop yet; the colour above is used"),
+                            |s| s.use_system_accent,
+                            |s, v| s.use_system_accent = v,
+                            cx,
+                        ),
+                    ],
+                    cx,
+                )
+                .into_any_element()
+            } else {
+                group(
+                    Some("Accent Color"),
+                    vec![
+                        div()
+                            .px(px(12.))
+                            .py(px(10.))
+                            .text_sm()
+                            .text_color(t.text_muted)
+                            .child(format!(
+                                "{} brings its own accent. Pick Classic to choose one.",
+                                s.style_set.label()
+                            ))
+                            .into_any_element(),
+                    ],
+                    cx,
+                )
+                .into_any_element()
+            },
             group(
                 Some("Font Size"),
                 vec![pref_row("font-scale-row", "Text Scale", None, font, cx).into_any_element()],

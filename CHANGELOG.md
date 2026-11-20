@@ -7,6 +7,20 @@ here fails the release. See "Releases" in the README.
 
 ## Unreleased
 
+- **Icon & Color Sets.** Preferences → Appearance has a new choice of
+  three Midnight sets, inspired by the Midnight brand colours (black, white
+  and blue). Each comes with its own isometric icons, drawn in the same
+  style as the Metis logo:
+  - **Midnight Mono**, the new default: black, greys and white, with solid
+    shaded icons.
+  - **Midnight Electric**: black and white with Midnight blue, and line
+    icons.
+  - **Midnight Dusk**: blue-tinted night and day colours, and two-tone
+    icons.
+
+  Each set has a light and a dark variant. The previous look (Zed
+  palettes, accent colours, Lucide icons) is still there as **Classic**.
+
 ## v0.1.7
 
 - **Dropdowns in Preferences open in a fixed place.** The Network menu on
