@@ -2,8 +2,9 @@
 //!
 //! The seed is 32 random bytes, made on first enable and kept in the OS
 //! keyring (Secret Service on Linux, Keychain on macOS, Credential Manager on
-//! Windows). It goes to the sidecar over its stdin only: never to disk in
-//! plain text, an environment variable, argv or a log line.
+//! Windows). The native backend derives the wallet keys from it in-process;
+//! the sidecar gets it over its stdin only. It never goes to disk in plain
+//! text, an environment variable, argv or a log line.
 //!
 //! When no keyring is available (a headless session without a Secret Service)
 //! Notarize refuses to start, with a message saying so. The only fallback is
@@ -58,6 +59,13 @@ impl Seed {
     /// For the sidecar's `init` only.
     pub fn to_hex(&self) -> String {
         to_hex(&self.0)
+    }
+
+    /// The bytes, to derive the wallet keys in-process (native backend).
+    /// Don't copy, store or show them.
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
+    pub fn expose_bytes(&self) -> &[u8; 32] {
+        &self.0
     }
 
     /// The 24-word BIP-39 (English) encoding of the seed bytes. It restores

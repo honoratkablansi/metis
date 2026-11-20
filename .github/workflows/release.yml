@@ -44,6 +44,9 @@ jobs:
           # x86_64. Without it, use the prebuilt NASM objects the crate ships
           # (checked against source builds in aws-lc-rs CI). Ignored elsewhere.
           AWS_LC_SYS_PREBUILT_NASM: "1"
+        # Default features include `native`: Notarize proves in-process
+        # (docs/NOTARIZE.md §12). The notary's circuit keys are compiled in;
+        # the ZK parameters are downloaded on first use, not bundled.
         run: cargo build --release --locked
 
       # Tag name for releases; branch names (manual runs) may contain "/".

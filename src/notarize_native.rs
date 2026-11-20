@@ -1,0 +1,383 @@
+//! The native Notarize backend (phase B1, `docs/NOTARIZE.md` §4, §12): the
+//! [`Notary`](crate::notarize::Notary) interface over `src/native`. No Node,
+//! no proof server: keys, DUST, proving and submission run in this process.
+//!
+//! - The seed comes from the seed store (the OS keyring; the development
+//!   seed file on `undeployed` only), as for the sidecar. The wallet keys are
+//!   derived from it once and kept; the seed itself is not.
+//! - The wallet's DUST is synced from the indexer on each status check and
+//!   before each notarization; after the first sync only new DUST events are
+//!   read.
+//! - One notarization at a time: each spends DUST the next must not reuse.
+//! - Progress goes out as [`Event`]s; the transaction hash as soon as the
+//!   node took it, so a crash while waiting for the block can be resumed.
+//! - NIGHT balances and registering NIGHT for DUST are not here yet (B2).
+
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use crate::native::{self, Failure};
+use crate::notarize::{
+    Event, FundingInfo, InitInfo, NativeError, NotarizeOutcome, NotaryConfig, NotaryError, OnEvent,
+    Phase, REGISTER_NOT_YET, Step, Submitted, WalletStatus, faucet_url,
+};
+use crate::notary;
+use crate::seed::{self, SeedStore};
+use crate::store::NotarizationTx;
+
+#[derive(Default)]
+struct State {
+    stopped: bool,
+    /// A problem only the user can fix (no keyring…): nothing is tried
+    /// until [`NativeNotary::retry_now`].
+    failed: Option<NotaryError>,
+    address: Option<String>,
+}
+
+pub struct NativeNotary {
+    config: NotaryConfig,
+    endpoints: native::Endpoints,
+    seeds: Box<dyn SeedStore>,
+    on_event: OnEvent,
+    state: Mutex<State>,
+    wallet: Mutex<Option<native::Wallet>>,
+    sending: Mutex<()>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl NativeNotary {
+    pub fn for_config(config: NotaryConfig, on_event: OnEvent) -> Result<Self, NotaryError> {
+        let seeds = seed::store_for(config.network.id())?;
+        Ok(Self::new(config, seeds, on_event))
+    }
+
+    pub fn new(config: NotaryConfig, seeds: Box<dyn SeedStore>, on_event: OnEvent) -> Self {
+        let endpoints = native::Endpoints {
+            network_id: config.network.id().to_string(),
+            node_url: config.endpoints.node_url.clone(),
+            indexer_url: config.endpoints.indexer_url.clone(),
+            indexer_ws_url: config.endpoints.indexer_ws_url.clone(),
+        };
+        Self {
+            config,
+            endpoints,
+            seeds,
+            on_event,
+            state: Mutex::default(),
+            wallet: Mutex::new(None),
+            sending: Mutex::new(()),
+        }
+    }
+
+    pub fn config(&self) -> &NotaryConfig {
+        &self.config
+    }
+
+    pub fn phase(&self) -> Phase {
+        let st = lock(&self.state);
+        if st.stopped {
+            Phase::Stopped
+        } else if let Some(e) = &st.failed {
+            Phase::Failed(e.clone())
+        } else if let Some(address) = &st.address {
+            Phase::Ready(InitInfo {
+                network: self.config.network.id().to_string(),
+                address: address.clone(),
+                contract_address: self.config.contract_address.clone(),
+            })
+        } else {
+            Phase::Idle
+        }
+    }
+
+    pub fn retry_now(&self) {
+        lock(&self.state).failed = None;
+    }
+
+    pub fn seed(&self) -> Result<seed::Seed, NotaryError> {
+        Ok(seed::load_or_create(self.seeds.as_ref())?)
+    }
+
+    pub fn replace_seed(&self, new: &seed::Seed) -> Result<(), NotaryError> {
+        self.seeds.save(new)?;
+        *lock(&self.wallet) = None;
+        let mut st = lock(&self.state);
+        st.address = None;
+        st.failed = None;
+        Ok(())
+    }
+
+    fn check_running(&self) -> Result<(), NotaryError> {
+        let st = lock(&self.state);
+        if st.stopped {
+            return Err(NotaryError::Disabled);
+        }
+        st.failed.clone().map_or(Ok(()), Err)
+    }
+
+    /// Run `f` on the wallet, made from the seed on first use.
+    fn with_wallet<R>(
+        &self,
+        f: impl FnOnce(&mut native::Wallet) -> Result<R, NotaryError>,
+    ) -> Result<R, NotaryError> {
+        self.check_running()?;
+        let mut guard = lock(&self.wallet);
+        let wallet = match &mut *guard {
+            Some(w) => w,
+            empty => {
+                let seed = self.seed().inspect_err(|e| {
+                    if e.is_permanent() {
+                        lock(&self.state).failed = Some(e.clone());
+                    }
+                })?;
+                let w = native::Wallet::new(seed.expose_bytes(), self.config.network.id())
+                    .map_err(native_error)?;
+                drop(seed);
+                lock(&self.state).address = w.address().ok();
+                empty.insert(w)
+            }
+        };
+        f(wallet)
+    }
+
+    fn sync(&self) -> Result<native::Snapshot, NotaryError> {
+        let indexer = self.endpoints.indexer().map_err(native_error)?;
+        self.with_wallet(|w| w.sync(&indexer).map_err(native_error))
+    }
+
+    /// The address and DUST, synced with the chain. No proof server is
+    /// involved, and NIGHT isn't tracked yet (`None`).
+    pub fn status(&self) -> Result<WalletStatus, NotaryError> {
+        let s = self.sync()?;
+        Ok(WalletStatus {
+            network: self.config.network.id().to_string(),
+            address: s.address.clone(),
+            contract_address: self.config.contract_address.clone(),
+            synced: true,
+            proof_server: None,
+            night: None,
+            dust: s.dust_balance(),
+            unregistered_night_utxos: 0,
+        })
+    }
+
+    pub fn funding_info(&self) -> Result<FundingInfo, NotaryError> {
+        let address = self.with_wallet(|w| w.address().map_err(native_error))?;
+        Ok(FundingInfo {
+            address,
+            faucet_url: faucet_url(self.config.network).map(str::to_string),
+        })
+    }
+
+    pub fn register_dust(&self) -> Result<u64, NotaryError> {
+        Err(NotaryError::NotYet(REGISTER_NOT_YET))
+    }
+
+    pub fn notarize(&self, commitment: &[u8; 32]) -> Result<NotarizeOutcome, NotaryError> {
+        let _one_at_a_time = lock(&self.sending);
+        let contract = self.config.contract_address.as_deref().ok_or_else(|| {
+            NotaryError::Native(NativeError::NoContract(
+                "no notary contract address is set".into(),
+            ))
+        })?;
+        let contract = notary::from_hex32(contract).map_err(|_| {
+            NotaryError::Config(format!(
+                "The notary contract address must be 32 bytes of hex: {contract}"
+            ))
+        })?;
+        let commitment = *commitment;
+        let emit = |step| (self.on_event)(Event::Progress { commitment, step });
+        emit(Step::Syncing);
+        let started = Instant::now();
+        let snapshot = self.sync()?;
+        let sync_ms = started.elapsed().as_millis();
+        let outcome = native::notarize_synced(
+            &snapshot,
+            &self.endpoints,
+            contract,
+            commitment,
+            sync_ms,
+            |p| {
+                log::info!("notarize: {}", p.line);
+                match p.step {
+                    Some(native::Step::Proving) => emit(Step::Proving),
+                    Some(native::Step::Submitted { tx_hash }) => {
+                        (self.on_event)(Event::Submitted(Submitted {
+                            commitment,
+                            tx_hash,
+                        }));
+                        emit(Step::Submitted);
+                    }
+                    Some(native::Step::Included) => emit(Step::Included),
+                    None => {}
+                }
+            },
+        )
+        .map_err(native_error)?;
+        Ok(match outcome {
+            native::Outcome::Included {
+                tx_hash,
+                block_height,
+                block_time_ms,
+                ..
+            } => NotarizeOutcome::Recorded(NotarizationTx {
+                tx_hash: Some(tx_hash),
+                block_height: Some(block_height),
+                block_time_ms: Some(block_time_ms),
+            }),
+            native::Outcome::AlreadyNotarized => NotarizeOutcome::AlreadyNotarized,
+        })
+    }
+
+    /// Later calls answer [`NotaryError::Disabled`]. Work in progress
+    /// finishes on its thread (a submitted transaction is still recorded).
+    pub fn shutdown(&self, _grace: Duration) {
+        lock(&self.state).stopped = true;
+    }
+}
+
+/// A native error as one the user can act on.
+fn native_error(e: anyhow::Error) -> NotaryError {
+    NotaryError::Native(match native::failure(&e) {
+        Some(Failure::NoDust { need, balance }) => NativeError::NoDust { need, balance },
+        Some(f @ Failure::NoContract { .. }) => NativeError::NoContract(f.to_string()),
+        Some(f @ (Failure::NotANotary | Failure::WrongVerifierKey)) => {
+            NativeError::WrongContract(f.to_string())
+        }
+        Some(Failure::Network(why)) => NativeError::Network(why),
+        Some(Failure::Params(why)) => NativeError::Params(why),
+        Some(Failure::Rejected(why)) => NativeError::Rejected(why),
+        Some(Failure::TxFailed(why)) => NativeError::TxFailed(why),
+        None => NativeError::Other(format!("{e:#}")),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::notarize::{Backend, Endpoints};
+    use crate::seed::{MemorySeedStore, Seed};
+    use crate::settings::MidnightNetwork;
+    use std::sync::Arc;
+
+    /// Nothing listens there.
+    const CLOSED: &str = "http://127.0.0.1:9/api/v4/graphql";
+
+    fn config(contract: Option<&str>) -> NotaryConfig {
+        NotaryConfig {
+            network: MidnightNetwork::Undeployed,
+            endpoints: Endpoints {
+                node_url: "ws://127.0.0.1:9".into(),
+                indexer_url: CLOSED.into(),
+                indexer_ws_url: None,
+                proof_server_url: "http://127.0.0.1:9".into(),
+            },
+            contract_address: contract.map(str::to_string),
+            data_dir: std::env::temp_dir(),
+            backend: Backend::Native,
+        }
+    }
+
+    fn notary(
+        seeds: MemorySeedStore,
+        contract: Option<&str>,
+    ) -> (NativeNotary, Arc<Mutex<Vec<Event>>>) {
+        let events = Arc::new(Mutex::new(vec![]));
+        let sink = events.clone();
+        let n = NativeNotary::new(
+            config(contract),
+            Box::new(seeds),
+            Arc::new(move |e| lock(&sink).push(e)),
+        );
+        (n, events)
+    }
+
+    #[test]
+    fn no_keyring_is_permanent() {
+        let (n, _) = notary(MemorySeedStore::missing(), None);
+        assert_eq!(n.phase(), Phase::Idle);
+        let err = n.status().unwrap_err();
+        assert_eq!(err.code(), "NO_KEYRING");
+        assert!(matches!(n.phase(), Phase::Failed(_)));
+        assert_eq!(n.funding_info().unwrap_err().code(), "NO_KEYRING");
+        n.retry_now();
+        assert_eq!(n.phase(), Phase::Idle);
+    }
+
+    #[test]
+    fn network_down_is_reported_and_the_address_is_known() {
+        let seeds = MemorySeedStore::default();
+        seeds.save(&Seed::from_bytes([3; 32])).unwrap();
+        let (n, _) = notary(seeds, None);
+        let err = n.status().unwrap_err();
+        assert_eq!(err.code(), "NETWORK", "{err}");
+        assert!(
+            err.to_string()
+                .starts_with("Can't reach the Midnight network"),
+            "{err}"
+        );
+        assert!(!err.is_permanent());
+        // The keys were derived: the address is there without the network.
+        let Phase::Ready(info) = n.phase() else {
+            panic!("not ready: {:?}", n.phase())
+        };
+        assert!(info.address.starts_with("mn_addr_undeployed1"));
+        let funding = n.funding_info().unwrap();
+        assert_eq!(funding.address, info.address);
+        assert_eq!(funding.faucet_url, None);
+    }
+
+    #[test]
+    fn refusals_before_any_network_call() {
+        let seeds = MemorySeedStore::default();
+        seeds.save(&Seed::from_bytes([3; 32])).unwrap();
+        let (n, events) = notary(seeds, None);
+        assert_eq!(n.notarize(&[1; 32]).unwrap_err().code(), "NO_CONTRACT");
+        assert_eq!(n.register_dust().unwrap_err().code(), "NOT_YET");
+        assert!(lock(&events).is_empty());
+        n.shutdown(Duration::ZERO);
+        assert_eq!(n.phase(), Phase::Stopped);
+        assert_eq!(n.status().unwrap_err().code(), "DISABLED");
+    }
+
+    #[test]
+    fn notarize_reports_syncing_first() {
+        let seeds = MemorySeedStore::default();
+        seeds.save(&Seed::from_bytes([3; 32])).unwrap();
+        let (n, events) = notary(seeds, Some(&"ab".repeat(32)));
+        assert_eq!(n.notarize(&[1; 32]).unwrap_err().code(), "NETWORK");
+        assert_eq!(
+            lock(&events).first(),
+            Some(&Event::Progress {
+                commitment: [1; 32],
+                step: Step::Syncing
+            })
+        );
+    }
+
+    #[test]
+    fn failures_map_to_codes() {
+        let code = |f: Failure| native_error(anyhow::anyhow!(f)).code().to_string();
+        assert_eq!(
+            code(Failure::NoDust {
+                need: 1,
+                balance: 0
+            }),
+            "NO_DUST"
+        );
+        assert_eq!(
+            code(Failure::NoContract {
+                address: "ab".into()
+            }),
+            "NO_CONTRACT"
+        );
+        assert_eq!(code(Failure::NotANotary), "WRONG_CONTRACT");
+        assert_eq!(code(Failure::WrongVerifierKey), "WRONG_CONTRACT");
+        assert_eq!(code(Failure::Params("x".into())), "PARAMS");
+        assert_eq!(code(Failure::Rejected("x".into())), "TX_REJECTED");
+        assert_eq!(native_error(anyhow::anyhow!("odd")).code(), "NATIVE");
+    }
+}

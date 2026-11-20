@@ -1,11 +1,18 @@
-//! Notarize from the app (phase N3, `docs/NOTARIZE.md` §4, §7, §9).
+//! Notarize from the app (phases N3 and B1, `docs/NOTARIZE.md` §4, §7, §9).
 //!
-//! - Where Node and the sidecar are, and the sidecar's `init` parameters,
-//!   from the Notarize settings.
-//! - [`Notary`]: the sidecar's life. Started on demand (first call), its
-//!   wallet seed taken from the OS keyring and passed over stdin, restarted
-//!   with exponential backoff after a crash, stopped on request. Blocking:
-//!   callers run it off the UI thread.
+//! - [`NotaryConfig`]: the network, endpoints, contract and backend, from
+//!   the Notarize settings.
+//! - [`Notary`]: the backend boundary. The UI and `metis notarize` call it
+//!   the same way whichever backend runs:
+//!   - native (default, `src/notarize_native.rs` over `src/native`): keys,
+//!     DUST, proving and submission in-process;
+//!   - sidecar (developer option, [`SidecarNotary`]): the Node sidecar's
+//!     life. Started on demand (first call), its wallet seed taken from the
+//!     OS keyring and passed over stdin, restarted with exponential backoff
+//!     after a crash, stopped on request.
+//!
+//!   Every call blocks: callers run it off the UI thread. Progress and the
+//!   transaction hash come as [`Event`]s while a notarization runs.
 //! - [`NotaryError`]: stable codes with sentences a user can act on.
 //! - The notarization records: what a `submitted` notification, an answer or
 //!   a lookup means for a stored row, and which rows to resume after a
@@ -26,7 +33,7 @@ use serde_json::{Value, json};
 use crate::indexer;
 use crate::notary::{self, Target};
 use crate::seed::{self, SeedError, SeedStore};
-use crate::settings::{MidnightNetwork, NotarizeSettings, non_empty};
+use crate::settings::{MidnightNetwork, NotarizeSettings, NotaryBackend, non_empty};
 use crate::sidecar::{Notification, RpcError, Sidecar, Stderr, TransportError};
 use crate::store::{Id, NotarizationStatus, NotarizationTx, Store};
 
@@ -34,6 +41,8 @@ use crate::store::{Id, NotarizationStatus, NotarizationTx, Store};
 pub const NODE_VAR: &str = "METIS_NODE";
 /// Overrides the sidecar's `main.js` (after the setting).
 pub const SIDECAR_VAR: &str = "METIS_SIDECAR";
+/// Chooses the backend (`native` or `sidecar`), over the setting.
+pub const BACKEND_VAR: &str = "METIS_NOTARIZE_BACKEND";
 /// Node major version the sidecar needs.
 const NODE_MAJOR: u32 = 22;
 
@@ -54,6 +63,7 @@ fn timeout_for(method: &str) -> Duration {
 // ----- errors --------------------------------------------------------------
 
 /// Why Notarize couldn't do something. `Display` is a sentence for the user.
+#[cfg_attr(not(feature = "native"), allow(dead_code))] // made by the native backend
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NotaryError {
     /// Notarize is turned off.
@@ -87,6 +97,29 @@ pub enum NotaryError {
     },
     /// The sidecar answered something Metis doesn't understand.
     Unexpected(String),
+    /// The native backend failed.
+    Native(NativeError),
+    /// The backend can't do this yet.
+    NotYet(&'static str),
+}
+
+/// Why the native backend failed, as far as the user can act on it.
+#[cfg_attr(not(feature = "native"), allow(dead_code))] // made by the native backend
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NativeError {
+    NoDust {
+        need: u128,
+        balance: u128,
+    },
+    NoContract(String),
+    /// Not a Metis notary, or a notary built from another `notary.compact`.
+    WrongContract(String),
+    Network(String),
+    /// The ZK parameters can't be downloaded (or are damaged).
+    Params(String),
+    Rejected(String),
+    TxFailed(String),
+    Other(String),
 }
 
 impl NotaryError {
@@ -105,6 +138,17 @@ impl NotaryError {
             NotaryError::Rpc(e) => &e.name,
             NotaryError::Backoff { last, .. } => last.code(),
             NotaryError::Unexpected(_) => "UNEXPECTED",
+            NotaryError::Native(e) => match e {
+                NativeError::NoDust { .. } => "NO_DUST",
+                NativeError::NoContract(_) => "NO_CONTRACT",
+                NativeError::WrongContract(_) => "WRONG_CONTRACT",
+                NativeError::Network(_) => "NETWORK",
+                NativeError::Params(_) => "PARAMS",
+                NativeError::Rejected(_) => "TX_REJECTED",
+                NativeError::TxFailed(_) => "TX_FAILED",
+                NativeError::Other(_) => "NATIVE",
+            },
+            NotaryError::NotYet(_) => "NOT_YET",
         }
     }
 
@@ -117,7 +161,8 @@ impl NotaryError {
             | NotaryError::NodeTooOld { .. }
             | NotaryError::SidecarMissing { .. }
             | NotaryError::Seed(_)
-            | NotaryError::Config(_) => true,
+            | NotaryError::Config(_)
+            | NotaryError::NotYet(_) => true,
             NotaryError::Rpc(e) => matches!(
                 e.name.as_str(),
                 "INVALID_PARAMS" | "NOT_ALLOWED" | "METHOD_NOT_FOUND"
@@ -125,7 +170,8 @@ impl NotaryError {
             NotaryError::Backoff { .. }
             | NotaryError::Crashed(_)
             | NotaryError::Timeout { .. }
-            | NotaryError::Unexpected(_) => false,
+            | NotaryError::Unexpected(_)
+            | NotaryError::Native(_) => false,
         }
     }
 }
@@ -188,6 +234,8 @@ impl fmt::Display for NotaryError {
             NotaryError::Unexpected(why) => {
                 write!(f, "The Notarize sidecar gave an unexpected answer: {why}")
             }
+            NotaryError::Native(e) => f.write_str(&native_message(e)),
+            NotaryError::NotYet(what) => f.write_str(what),
         }
     }
 }
@@ -222,6 +270,46 @@ fn rpc_message(e: &RpcError) -> String {
         "SHUTTING_DOWN" => "The Notarize sidecar is shutting down. Try again.".into(),
         _ => format!("The Notarize sidecar failed: {}", e.message),
     }
+}
+
+/// Native failures as advice, worded like the sidecar's codes.
+fn native_message(e: &NativeError) -> String {
+    match e {
+        NativeError::NoDust { need, balance } => format!(
+            "The wallet doesn't have enough DUST to pay the fee (it has {} DUST, the fee needs about {}). \
+             DUST is generated by NIGHT registered for it. Metis can't register NIGHT yet: send tNIGHT to \
+             this wallet and register it for DUST with another Midnight wallet, then wait a few minutes.",
+            format_amount(*balance, 15),
+            format_amount(*need, 15)
+        ),
+        NativeError::NoContract(why) => format!(
+            "No notary contract for this network: {why}. Set its address under Advanced in Preferences → \
+             Accounts → Midnight."
+        ),
+        NativeError::WrongContract(why) => format!(
+            "The contract at this address isn't the notary this version of Metis was built for: {why}. \
+             Check the address under Advanced in Preferences → Accounts → Midnight."
+        ),
+        NativeError::Network(why) => format!("Can't reach the Midnight network: {why}"),
+        NativeError::Params(why) => format!(
+            "The zero-knowledge parameters couldn't be downloaded or read ({why}). Metis fetches them once \
+             from https://srs.midnight.network/ into {} (about 33 MB). Check the internet connection and \
+             try again, or fill that folder by hand (see \"Notarize\" in the README).",
+            params_dir()
+        ),
+        NativeError::Rejected(why) => format!("The network refused the transaction: {why}"),
+        NativeError::TxFailed(why) => format!("The transaction failed: {why}"),
+        NativeError::Other(why) => format!("Notarize failed: {why}"),
+    }
+}
+
+/// Where the native backend keeps the ZK parameters, for messages.
+pub fn params_dir() -> String {
+    #[cfg(feature = "native")]
+    if let Some(dir) = crate::native::prover::cache_dir() {
+        return dir.display().to_string();
+    }
+    "~/.cache/midnight/zk-params (or $MIDNIGHT_PP)".into()
 }
 
 impl From<SeedError> for NotaryError {
@@ -293,8 +381,55 @@ fn default_endpoints(
     })
 }
 
-/// Everything needed to run the sidecar for one network. Equal configs
-/// mean the running sidecar can stay.
+/// Which backend runs, and what it needs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Backend {
+    /// In-process Rust (`src/native`).
+    Native,
+    /// `node main.js`.
+    Sidecar { node: String, main_js: PathBuf },
+}
+
+impl Backend {
+    pub fn kind(&self) -> NotaryBackend {
+        match self {
+            Backend::Native => NotaryBackend::Native,
+            Backend::Sidecar { .. } => NotaryBackend::Sidecar,
+        }
+    }
+}
+
+/// The backend the settings and [`BACKEND_VAR`] choose.
+pub fn chosen_backend(s: &NotarizeSettings) -> Result<NotaryBackend, NotaryError> {
+    chosen_backend_with(s, std::env::var(BACKEND_VAR).ok().as_deref())
+}
+
+fn chosen_backend_with(
+    s: &NotarizeSettings,
+    var: Option<&str>,
+) -> Result<NotaryBackend, NotaryError> {
+    let chosen = match var.map(str::trim).filter(|v| !v.is_empty()) {
+        Some("native") => NotaryBackend::Native,
+        Some("sidecar") => NotaryBackend::Sidecar,
+        Some(other) => {
+            return Err(NotaryError::Config(format!(
+                "{BACKEND_VAR} must be \"native\" or \"sidecar\", not {other:?}."
+            )));
+        }
+        None => s.backend.unwrap_or(NotaryBackend::BUILT_IN),
+    };
+    if chosen == NotaryBackend::Native && !cfg!(feature = "native") {
+        return Err(NotaryError::Config(
+            "This build of Metis has no built-in Notarize backend (built without the `native` \
+             feature). Choose the sidecar (settings.json: notarize.backend) or use a full build."
+                .into(),
+        ));
+    }
+    Ok(chosen)
+}
+
+/// Everything needed to run a backend for one network. Equal configs mean
+/// the running backend can stay.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NotaryConfig {
     pub network: MidnightNetwork,
@@ -304,8 +439,7 @@ pub struct NotaryConfig {
     pub contract_address: Option<String>,
     /// The sidecar's private-state store.
     pub data_dir: PathBuf,
-    pub node: String,
-    pub main_js: PathBuf,
+    pub backend: Backend,
 }
 
 impl NotaryConfig {
@@ -330,13 +464,19 @@ impl NotaryConfig {
         let contract_address = non_empty(current.contract_address.as_deref())
             .map(normalize_contract)
             .transpose()?;
+        let backend = match chosen_backend(s)? {
+            NotaryBackend::Native => Backend::Native,
+            NotaryBackend::Sidecar => Backend::Sidecar {
+                node: locate_node(s),
+                main_js: locate_sidecar(s)?,
+            },
+        };
         Ok(Self {
             network: s.network,
             endpoints,
             contract_address,
             data_dir: data_dir.join("midnight").join(s.network.id()),
-            node: locate_node(s),
-            main_js: locate_sidecar(s)?,
+            backend,
         })
     }
 
@@ -603,7 +743,7 @@ struct Inner {
 
 /// The sidecar for one [`NotaryConfig`]. Every method blocks; share it in an
 /// `Arc` and call it from background threads. Calls may overlap.
-pub struct Notary {
+pub struct SidecarNotary {
     config: NotaryConfig,
     launcher: Box<dyn Launch>,
     seeds: Box<dyn SeedStore>,
@@ -617,17 +757,20 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-impl Notary {
+impl SidecarNotary {
     /// A notary for `config` running the real sidecar with the seed from
     /// the OS keyring (or the development seed file, see [`seed::store_for`]).
     pub fn for_config(
         config: NotaryConfig,
         on_notification: Arc<dyn Fn(Notification) + Send + Sync>,
     ) -> Result<Self, NotaryError> {
+        let Backend::Sidecar { node, main_js } = &config.backend else {
+            return Err(NotaryError::Config("not a sidecar configuration".into()));
+        };
         let seeds = seed::store_for(config.network.id())?;
         let launcher = Box::new(NodeLauncher {
-            node: config.node.clone(),
-            main_js: config.main_js.clone(),
+            node: node.clone(),
+            main_js: main_js.clone(),
         });
         Ok(Self::new(
             config,
@@ -907,11 +1050,168 @@ impl Notary {
     }
 }
 
-impl Drop for Notary {
+impl Drop for SidecarNotary {
     fn drop(&mut self) {
         if let State::Ready(s, _) = &lock(&self.inner).state {
             s.kill();
         }
+    }
+}
+
+// ----- the backend boundary ------------------------------------------------
+
+/// Where a notarization is (native backend; the sidecar only reports
+/// [`Event::Submitted`]).
+#[cfg_attr(not(feature = "native"), allow(dead_code))] // made by the native backend
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    Syncing,
+    Proving,
+    Submitted,
+    Included,
+}
+
+impl Step {
+    /// For the notarization list and the status bar.
+    pub fn label(self) -> &'static str {
+        match self {
+            Step::Syncing => "Syncing the wallet…",
+            Step::Proving => "Proving…",
+            Step::Submitted => "Submitted, waiting for a block…",
+            Step::Included => "In a block, confirming…",
+        }
+    }
+}
+
+/// What a backend reports while it works.
+#[cfg_attr(not(feature = "native"), allow(dead_code))] // made by the native backend
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    Progress {
+        commitment: [u8; 32],
+        step: Step,
+    },
+    /// The transaction was handed to the network. Record its hash at once:
+    /// after a crash it's how the notarization is found again.
+    Submitted(Submitted),
+}
+
+pub type OnEvent = Arc<dyn Fn(Event) + Send + Sync>;
+
+/// Register for DUST under the native backend (it comes in B2).
+pub const REGISTER_NOT_YET: &str = "Not yet in the built-in wallet: register this wallet's NIGHT \
+     for DUST with another Midnight wallet for now.";
+
+/// The faucet page of a test network.
+#[cfg_attr(not(feature = "native"), allow(dead_code))] // made by the native backend
+pub fn faucet_url(network: MidnightNetwork) -> Option<&'static str> {
+    match network {
+        MidnightNetwork::Preview => Some("https://faucet.preview.midnight.network/"),
+        MidnightNetwork::Preprod => Some("https://faucet.preprod.midnight.network/"),
+        MidnightNetwork::Undeployed => None,
+    }
+}
+
+/// The app's notary: the configured backend behind one interface. Every
+/// method blocks; share it in an `Arc` and call it from background threads.
+pub struct Notary(Engine);
+
+enum Engine {
+    Sidecar(Box<SidecarNotary>),
+    #[cfg(feature = "native")]
+    Native(Box<crate::notarize_native::NativeNotary>),
+}
+
+macro_rules! each {
+    ($self:ident, $n:ident => $e:expr) => {
+        match &$self.0 {
+            Engine::Sidecar($n) => $e,
+            #[cfg(feature = "native")]
+            Engine::Native($n) => $e,
+        }
+    };
+}
+
+impl Notary {
+    /// The backend `config` names, with the seed from the OS keyring (or the
+    /// development seed file, see [`seed::store_for`]). Starts nothing yet.
+    pub fn for_config(config: NotaryConfig, on_event: OnEvent) -> Result<Self, NotaryError> {
+        match &config.backend {
+            Backend::Sidecar { .. } => {
+                let forward = Arc::new(move |n: Notification| {
+                    if let Some(s) = Submitted::from_notification(&n) {
+                        on_event(Event::Submitted(s));
+                    }
+                });
+                Ok(Self(Engine::Sidecar(Box::new(SidecarNotary::for_config(
+                    config, forward,
+                )?))))
+            }
+            #[cfg(feature = "native")]
+            Backend::Native => Ok(Self(Engine::Native(Box::new(
+                crate::notarize_native::NativeNotary::for_config(config, on_event)?,
+            )))),
+            #[cfg(not(feature = "native"))]
+            Backend::Native => Err(NotaryError::Config(
+                "This build of Metis has no built-in Notarize backend.".into(),
+            )),
+        }
+    }
+
+    pub fn kind(&self) -> NotaryBackend {
+        self.config().backend.kind()
+    }
+
+    pub fn config(&self) -> &NotaryConfig {
+        each!(self, n => n.config())
+    }
+
+    /// Where it stands. Never blocks on the network.
+    pub fn phase(&self) -> Phase {
+        each!(self, n => n.phase())
+    }
+
+    /// Forget a failure and allow an immediate start.
+    pub fn retry_now(&self) {
+        each!(self, n => n.retry_now())
+    }
+
+    /// The wallet seed, made on first use (keyring access: may block).
+    pub fn seed(&self) -> Result<seed::Seed, NotaryError> {
+        each!(self, n => n.seed())
+    }
+
+    /// Replace the wallet seed (restore from a recovery phrase).
+    pub fn replace_seed(&self, new: &seed::Seed) -> Result<(), NotaryError> {
+        each!(self, n => n.replace_seed(new))
+    }
+
+    /// The wallet as the chain sees it (and the proof server, for the sidecar).
+    pub fn status(&self) -> Result<WalletStatus, NotaryError> {
+        each!(self, n => n.status())
+    }
+
+    /// The address to fund and the faucet page.
+    pub fn funding_info(&self) -> Result<FundingInfo, NotaryError> {
+        each!(self, n => n.funding_info())
+    }
+
+    /// Register unregistered NIGHT for DUST. Returns how many UTXOs.
+    pub fn register_dust(&self) -> Result<u64, NotaryError> {
+        each!(self, n => n.register_dust())
+    }
+
+    /// Record `commitment` on-chain and wait for its block. Not retried
+    /// after a crash: the transaction may be in flight; the resume logic
+    /// looks it up instead.
+    pub fn notarize(&self, commitment: &[u8; 32]) -> Result<NotarizeOutcome, NotaryError> {
+        each!(self, n => n.notarize(commitment))
+    }
+
+    /// Stop (the sidecar is asked politely, killed after `grace`). Later
+    /// calls answer [`NotaryError::Disabled`].
+    pub fn shutdown(&self, grace: Duration) {
+        each!(self, n => n.shutdown(grace))
     }
 }
 
@@ -950,9 +1250,10 @@ pub struct WalletStatus {
     pub address: String,
     pub contract_address: Option<String>,
     pub synced: bool,
-    pub proof_server: bool,
-    /// STAR (10⁻⁶ NIGHT).
-    pub night: u128,
+    /// `None`: no proof server involved (native backend).
+    pub proof_server: Option<bool>,
+    /// STAR (10⁻⁶ NIGHT). `None`: not tracked (native backend, until B2).
+    pub night: Option<u128>,
     /// SPECK (10⁻¹⁵ DUST).
     pub dust: u128,
     pub unregistered_night_utxos: u64,
@@ -977,11 +1278,12 @@ impl WalletStatus {
                 .and_then(Value::as_str)
                 .map(str::to_string),
             synced: v.get("synced").and_then(Value::as_bool).unwrap_or(false),
-            proof_server: v
-                .get("proofServer")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            night: amount("night")?,
+            proof_server: Some(
+                v.get("proofServer")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            ),
+            night: Some(amount("night")?),
             dust: amount("dust")?,
             unregistered_night_utxos: v
                 .get("unregisteredNightUtxos")
@@ -994,11 +1296,11 @@ impl WalletStatus {
     pub fn not_ready_reason(&self, has_contract: bool) -> Option<&'static str> {
         if !has_contract {
             Some("no notary contract is set for this network")
-        } else if !self.proof_server {
+        } else if self.proof_server == Some(false) {
             Some("the proof server isn't running")
         } else if !self.synced {
             Some("the wallet is still syncing")
-        } else if self.night == 0 {
+        } else if self.night == Some(0) {
             Some("the wallet has no tNIGHT yet")
         } else if self.dust == 0 {
             Some("the wallet has no DUST yet")
@@ -1333,8 +1635,10 @@ mod tests {
             endpoints: default_endpoints(MidnightNetwork::Undeployed, None).unwrap(),
             contract_address: Some(CONTRACT.into()),
             data_dir: std::env::temp_dir(),
-            node: "node".into(),
-            main_js: PathBuf::from("main.js"),
+            backend: Backend::Sidecar {
+                node: "node".into(),
+                main_js: PathBuf::from("main.js"),
+            },
         }
     }
 
@@ -1412,7 +1716,7 @@ done
         seeds.save(&Seed::from_bytes([0x5a; 32])).unwrap();
         let notes = Arc::new(Mutex::new(Vec::new()));
         let n2 = notes.clone();
-        let notary = Notary::new(
+        let notary = SidecarNotary::new(
             config(),
             Box::new(launcher),
             Box::new(seeds),
@@ -1427,7 +1731,7 @@ done
 
         let status = notary.status().unwrap();
         assert_eq!(status.address, "mn_addr_test1");
-        assert_eq!(status.night, 1_500_000);
+        assert_eq!(status.night, Some(1_500_000));
         assert_eq!(
             status.not_ready_reason(true),
             Some("the wallet has no DUST yet")
@@ -1479,7 +1783,7 @@ done
     #[test]
     fn a_failed_start_backs_off_then_restarts() {
         let (launcher, dir) = fake_sidecar(2);
-        let notary = Notary::new(
+        let notary = SidecarNotary::new(
             config(),
             Box::new(launcher),
             Box::new(MemorySeedStore::default()),
@@ -1526,7 +1830,7 @@ done
     #[test]
     fn a_crash_is_noticed_and_the_next_call_restarts_it() {
         let (launcher, dir) = fake_sidecar(0);
-        let notary = Notary::new(
+        let notary = SidecarNotary::new(
             config(),
             Box::new(launcher),
             Box::new(MemorySeedStore::default()),
@@ -1556,7 +1860,7 @@ done
     #[test]
     fn overlapping_first_calls_start_one_sidecar() {
         let (launcher, dir) = fake_sidecar(0);
-        let notary = Arc::new(Notary::new(
+        let notary = Arc::new(SidecarNotary::new(
             config(),
             Box::new(launcher),
             Box::new(MemorySeedStore::default()),
@@ -1598,7 +1902,7 @@ done
                 panic!("must not launch without a seed")
             }
         }
-        let notary = Notary::new(
+        let notary = SidecarNotary::new(
             config(),
             Box::new(Never),
             Box::new(MemorySeedStore::missing()),
@@ -1649,12 +1953,104 @@ done
     }
 
     #[test]
+    fn backend_choice() {
+        let mut s = NotarizeSettings::default();
+        assert_eq!(
+            chosen_backend_with(&s, None).unwrap(),
+            NotaryBackend::BUILT_IN
+        );
+        assert_eq!(
+            chosen_backend_with(&s, Some("sidecar")).unwrap(),
+            NotaryBackend::Sidecar
+        );
+        s.backend = Some(NotaryBackend::Sidecar);
+        assert_eq!(
+            chosen_backend_with(&s, Some(" ")).unwrap(),
+            NotaryBackend::Sidecar
+        );
+        assert_eq!(
+            chosen_backend_with(&s, Some("warp")).unwrap_err().code(),
+            "CONFIG"
+        );
+        let native = chosen_backend_with(&s, Some("native"));
+        if cfg!(feature = "native") {
+            assert_eq!(native.unwrap(), NotaryBackend::Native);
+            // The native backend needs no sidecar: a missing one is fine.
+            s.backend = Some(NotaryBackend::Native);
+            s.sidecar_path = Some("/nonexistent/main.js".into());
+            let c = NotaryConfig::from_settings(&s, Path::new("/d")).unwrap();
+            assert_eq!(c.backend, Backend::Native);
+        } else {
+            assert!(native.unwrap_err().to_string().contains("`native`"));
+        }
+    }
+
+    #[test]
+    fn native_errors_read_as_advice() {
+        let e = |n: NativeError| NotaryError::Native(n);
+        let no_dust = e(NativeError::NoDust {
+            need: 400_000_000_000,
+            balance: 0,
+        });
+        assert_eq!(no_dust.code(), "NO_DUST");
+        assert!(no_dust.to_string().contains("enough DUST"), "{no_dust}");
+        let nc = e(NativeError::NoContract(
+            "the indexer knows no contract abab".into(),
+        ));
+        assert_eq!(nc.code(), "NO_CONTRACT");
+        assert!(
+            nc.to_string()
+                .starts_with("No notary contract for this network")
+        );
+        let wrong = e(NativeError::WrongContract("verifier key differs".into()));
+        assert!(wrong.to_string().contains("isn't the notary"), "{wrong}");
+        assert!(
+            e(NativeError::Network("down".into()))
+                .to_string()
+                .contains("Can't reach")
+        );
+        let params = e(NativeError::Params("Failed to fetch".into()));
+        assert_eq!(params.code(), "PARAMS");
+        assert!(
+            params.to_string().contains("srs.midnight.network"),
+            "{params}"
+        );
+        assert!(!params.is_permanent());
+        let not_yet = NotaryError::NotYet("later");
+        assert_eq!(not_yet.code(), "NOT_YET");
+        assert!(not_yet.is_permanent());
+    }
+
+    #[test]
+    fn readiness_without_a_proof_server_or_night() {
+        let mut s = WalletStatus {
+            network: "undeployed".into(),
+            address: "mn_addr_undeployed1x".into(),
+            contract_address: None,
+            synced: true,
+            proof_server: None,
+            night: None,
+            dust: 1,
+            unregistered_night_utxos: 0,
+        };
+        assert_eq!(s.not_ready_reason(true), None);
+        s.dust = 0;
+        assert_eq!(s.not_ready_reason(true), Some("the wallet has no DUST yet"));
+        s.proof_server = Some(false);
+        assert_eq!(
+            s.not_ready_reason(true),
+            Some("the proof server isn't running")
+        );
+    }
+
+    #[test]
     fn config_from_settings() {
         let dir = std::env::temp_dir().join(format!("metis-cfg-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let main_js = dir.join("main.js");
         std::fs::write(&main_js, "").unwrap();
         let mut s = NotarizeSettings {
+            backend: Some(NotaryBackend::Sidecar),
             sidecar_path: Some(main_js.to_string_lossy().into()),
             node_path: Some("/opt/node/bin/node".into()),
             ..Default::default()
@@ -1665,8 +2061,13 @@ done
         assert_eq!(c.endpoints.proof_server_url, "http://127.0.0.1:6300");
         assert_eq!(c.contract_address, None);
         assert_eq!(c.data_dir, Path::new("/data/midnight/preview"));
-        assert_eq!(c.node, "/opt/node/bin/node");
-        assert_eq!(c.main_js, main_js);
+        assert_eq!(
+            c.backend,
+            Backend::Sidecar {
+                node: "/opt/node/bin/node".into(),
+                main_js: main_js.clone()
+            }
+        );
         assert!(c.init_params().get("contractAddress").is_none());
         assert!(c.init_params().get("seed").is_none());
 

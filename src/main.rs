@@ -13,7 +13,11 @@ mod content;
 mod detail;
 mod import;
 mod indexer;
+#[cfg(feature = "native")]
+mod native;
 mod notarize;
+#[cfg(feature = "native")]
+mod notarize_native;
 mod notarize_ui;
 mod notary;
 mod platform;
