@@ -14,6 +14,7 @@ use bip32::{DerivationPath, XPrv};
 use midnight_base_crypto::schnorr::SigningKey;
 use midnight_coin_structure::coin::UserAddress;
 use midnight_ledger_v9::dust::{DustPublicKey, DustSecretKey};
+use midnight_ledger_v9::structure::{SignatureVerifyingKey, SigningKey as LedgerSigningKey};
 
 /// BIP32 roles, as `Roles` in the wallet SDK.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,11 +32,12 @@ pub fn role_seed(master: &[u8; 32], role: Role) -> Result<[u8; 32]> {
     Ok(key.private_key().to_bytes().into())
 }
 
-/// What a notarization needs from the wallet: the NIGHT address (to show
-/// which wallet this is) and the DUST secret key (to pay the fee). Nothing
-/// here is printed by `Debug`.
+/// The wallet's keys: the NIGHT address, the NIGHT signing key (to spend
+/// NIGHT and to sign a DUST registration) and the DUST secret key (to pay
+/// fees). `Debug` shows the address only.
 pub struct Keys {
     pub address: UserAddress,
+    pub night_signing: SigningKey,
     pub dust_secret: DustSecretKey,
 }
 
@@ -58,8 +60,19 @@ impl Keys {
         let dust_secret = DustSecretKey::derive_secret_key(&role_seed(master, Role::Dust)?);
         Ok(Self {
             address,
+            night_signing: signing,
             dust_secret,
         })
+    }
+
+    /// The NIGHT key as the ledger names owners and registrants.
+    pub fn night_verifying(&self) -> SignatureVerifyingKey {
+        SignatureVerifyingKey::Schnorr(self.night_signing.verifying_key())
+    }
+
+    /// The NIGHT signing key as the ledger's `Intent::sign` takes it.
+    pub fn ledger_signing(&self) -> LedgerSigningKey {
+        LedgerSigningKey::Schnorr(self.night_signing.clone())
     }
 
     pub fn dust_public(&self) -> DustPublicKey {
@@ -82,6 +95,25 @@ pub fn bech32_address(credential: &str, network_id: &str, data: &[u8]) -> Result
     };
     let hrp = Hrp::parse(&format!("mn_{credential}{suffix}")).context("address prefix")?;
     bech32::encode::<Bech32m>(hrp, data).context("bech32m encoding")
+}
+
+/// The 32-byte payload of a `mn_addr_<network>1…` address. Refuses another
+/// network's address.
+pub fn parse_address(address: &str, network_id: &str) -> Result<UserAddress> {
+    let (hrp, data) = bech32::decode(address.trim()).context("not a bech32m Midnight address")?;
+    let suffix = if network_id == "mainnet" {
+        String::new()
+    } else {
+        format!("_{network_id}")
+    };
+    let want = format!("mn_addr{suffix}");
+    if hrp.as_str() != want {
+        anyhow::bail!("not a {network_id} NIGHT address (it starts with {hrp}, expected {want})");
+    }
+    let bytes: [u8; 32] = data
+        .try_into()
+        .map_err(|_| anyhow!("a NIGHT address holds 32 bytes"))?;
+    Ok(UserAddress(midnight_base_crypto::hash::HashOutput(bytes)))
 }
 
 /// Parse a 32-byte hex seed (64 hex digits, optional `0x`).
@@ -126,6 +158,17 @@ mod tests {
         );
         assert!(k.night_address("mainnet").unwrap().starts_with("mn_addr1"));
         assert!(!format!("{k:?}").contains("dust_secret"));
+    }
+
+    #[test]
+    fn addresses_round_trip_and_name_their_network() {
+        let k = Keys::derive(&[1u8; 32]).unwrap();
+        let a = k.night_address("undeployed").unwrap();
+        assert_eq!(parse_address(&a, "undeployed").unwrap(), k.address);
+        assert_eq!(UserAddress::from(k.night_verifying()), k.address);
+        let err = parse_address(&a, "preview").unwrap_err().to_string();
+        assert!(err.contains("mn_addr_preview"), "{err}");
+        assert!(parse_address("mn_addr_undeployed1xyz", "undeployed").is_err());
     }
 
     #[test]

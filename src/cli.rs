@@ -12,6 +12,9 @@
 //! metis notarize --task <id>|--project <id> --dev-sidecar <main.js> --dev-config <file> [--out <file>]
 //! metis notarize --task <id>|--project <id> --native --dev-config <file> [--out <file>]
 //! metis notarize --native --dev-config <file> --wallet
+//! metis notarize --native --dev-config <file> --register-dust
+//! metis notarize --native --dev-config <file> --transfer <tNIGHT> --to <address>
+//! metis notarize --register-dust
 //! ```
 
 use std::io::{BufRead as _, IsTerminal as _, Write as _};
@@ -58,6 +61,8 @@ Usage:
                                               Runs in-process; METIS_NOTARIZE_BACKEND=sidecar (or
                                               notarize.backend in settings.json) uses the sidecar
   metis notarize --resume                     look up or resend unfinished notarizations
+  metis notarize --register-dust              register the Notarize wallet's NIGHT for DUST
+                                              (with the app's Notarize settings, like the button)
   metis --help | --version
 
 Development (local Midnight devnet only, see docs/NOTARIZE.md):
@@ -70,7 +75,11 @@ Development (local Midnight devnet only, see docs/NOTARIZE.md):
   metis notarize --task <id> | --project <id> --native --dev-config <file> [--out <file>]
                                               the same, in-process in Rust: no Node, no proof server
   metis notarize --native --dev-config <file> --wallet
-                                              show the wallet's address and DUST from the chain
+                                              show the wallet's address, NIGHT and DUST from the chain
+  metis notarize --native --dev-config <file> --register-dust
+                                              register the wallet's NIGHT for DUST
+  metis notarize --native --dev-config <file> --transfer <tNIGHT> --to <address>
+                                              send tNIGHT to another address (fee paid with DUST)
 ";
 
 /// Handle CLI arguments. `None` means "no command: start the GUI".
@@ -526,12 +535,18 @@ fn notarize(args: &[String]) -> i32 {
                          metis notarize --resume\n       \
                          metis notarize --task <id> | --project <id> --dev-sidecar <main.js> --dev-config <file> [--out <file>]\n       \
                          metis notarize --task <id> | --project <id> --native --dev-config <file> [--out <file>]\n       \
-                         metis notarize --native --dev-config <file> --wallet";
+                         metis notarize --native --dev-config <file> --wallet\n       \
+                         metis notarize --native --dev-config <file> --register-dust\n       \
+                         metis notarize --native --dev-config <file> --transfer <tNIGHT> --to <address>\n       \
+                         metis notarize --register-dust";
     if args.iter().any(|a| a == "--resume") {
         return report(app_resume());
     }
     if args.iter().any(|a| a == "--native") {
         return native_command(args, USAGE);
+    }
+    if args.iter().any(|a| a == "--register-dust") {
+        return report(app_register_dust());
     }
     let Some(target) = parse_target(args) else {
         eprintln!("{USAGE}");
@@ -742,6 +757,41 @@ fn app_notarize(target: Target, out: Option<&str>) -> anyhow::Result<i32> {
         println!("proof written to {}", path.display());
     }
     Ok(code)
+}
+
+/// `metis notarize --register-dust`: the Midnight page's Register for DUST,
+/// with the app's settings and seed store.
+fn app_register_dust() -> anyhow::Result<i32> {
+    let (notary, _events) = app_notary()?;
+    let status = synced_status(&notary)?;
+    println!(
+        "wallet {} on {} ({} backend): {}{} DUST, {} NIGHT output(s) not registered",
+        status.address,
+        status.network,
+        notary.kind().id(),
+        status.night.map_or_else(String::new, |n| format!(
+            "{} tNIGHT, ",
+            notarize::format_amount(n, 6)
+        )),
+        notarize::format_amount(status.dust, 15),
+        status.unregistered_night_utxos
+    );
+    let result = notary.register_dust();
+    notary.shutdown(Duration::from_secs(30));
+    match result? {
+        0 => {
+            eprintln!(
+                "\u{2718} Nothing to register: all NIGHT of this wallet already generates DUST. Nothing was sent."
+            );
+            Ok(1)
+        }
+        n => {
+            println!(
+                "\u{2714} registered {n} NIGHT output(s) for DUST; DUST builds up over the next minutes"
+            );
+            Ok(0)
+        }
+    }
 }
 
 /// `metis notarize --resume`: what the app does at start for unfinished
@@ -962,8 +1012,52 @@ fn native_command(args: &[String], usage: &str) -> i32 {
                 println!("wallet      {}", w.address);
                 println!("dust key    {}", w.dust_public);
                 println!(
+                    "NIGHT       {} STAR ({} tNIGHT) in {} outputs, {} not registered for DUST",
+                    w.night_balance,
+                    notarize::format_amount(w.night_balance, 6),
+                    w.night_utxos,
+                    w.night_unregistered
+                );
+                println!(
                     "DUST        {} SPECK in {} outputs ({} DUST events, block {})",
                     w.dust_balance, w.dust_utxos, w.dust_events, w.tip_height
+                );
+                0
+            }
+            Err(err) => {
+                eprintln!("metis: {err:#}");
+                1
+            }
+        };
+    }
+    if args.iter().any(|a| a == "--register-dust") {
+        return native_register(&config);
+    }
+    if let Some(amount) = flag_value(args, "--transfer") {
+        let (Some(amount), Some(Some(to))) = (amount, flag_value(args, "--to")) else {
+            eprintln!("{usage}");
+            return 2;
+        };
+        let amount = match parse_night(amount) {
+            Ok(a) => a,
+            Err(err) => {
+                eprintln!("metis: {err:#}");
+                return 2;
+            }
+        };
+        let request = crate::native::TransferRequest {
+            to: to.to_string(),
+            amount,
+        };
+        return match crate::native::transfer(&config, &request, |line| println!("{line}")) {
+            Ok(landed) => {
+                println!(
+                    "\u{2714} sent {} tNIGHT to {to} in block {}, transaction {}; fee {} SPECK (indexer: {})",
+                    notarize::format_amount(amount, 6),
+                    landed.block_height,
+                    landed.tx_hash,
+                    landed.fee,
+                    landed.fee_reported.as_deref().unwrap_or("?")
                 );
                 0
             }
@@ -992,6 +1086,90 @@ fn native_command(args: &[String], usage: &str) -> i32 {
             1
         }
     }
+}
+
+/// `--native --register-dust`: register the wallet's NIGHT for DUST.
+#[cfg(feature = "native")]
+fn native_register(config: &crate::native::Config) -> i32 {
+    use crate::native::Failure;
+
+    let started = Instant::now();
+    match crate::native::register(config, |line| println!("{line}")) {
+        Ok(r) => {
+            let t = &r.landed.timings;
+            println!(
+                "\u{2714} registered {} NIGHT output(s) for DUST in block {}, transaction {} \
+                 ({:.1} s from start)",
+                r.utxos,
+                r.landed.block_height,
+                r.landed.tx_hash,
+                started.elapsed().as_secs_f64()
+            );
+            println!(
+                "timings ms: build {}, prove {}, submit {}, inclusion {}; fee {} SPECK (indexer: {}), \
+                 claimed from the NIGHT's own DUST: up to {} SPECK{}",
+                t.build_ms,
+                t.prove_ms,
+                t.submit_ms,
+                t.inclusion_ms,
+                r.landed.fee,
+                r.landed.fee_reported.as_deref().unwrap_or("?"),
+                r.allow_fee_payment,
+                if r.paid_with_dust {
+                    ", the rest from the wallet's DUST"
+                } else {
+                    ""
+                }
+            );
+            0
+        }
+        Err(err) => {
+            match crate::native::failure(&err) {
+                Some(Failure::AlreadyRegistered { utxos }) => eprintln!(
+                    "\u{2718} Already registered: all {utxos} NIGHT output(s) of this wallet generate DUST. \
+                     Nothing was sent."
+                ),
+                Some(Failure::NoNight) => eprintln!(
+                    "\u{2718} This wallet has no tNIGHT to register for DUST. Send it some first."
+                ),
+                Some(Failure::DustNotYet { wait_secs, .. }) => {
+                    eprintln!("\u{2718} Not yet: {err:#}. Nothing was sent. (wait {wait_secs} s)")
+                }
+                _ => eprintln!("metis: {err:#}"),
+            }
+            1
+        }
+    }
+}
+
+/// tNIGHT as typed (`12`, `0.5`) in STAR (6 decimals).
+#[cfg_attr(not(feature = "native"), allow(dead_code))]
+fn parse_night(text: &str) -> anyhow::Result<u128> {
+    let bad = || anyhow!("{text:?} is not an amount of tNIGHT (up to 6 decimals)");
+    let (whole, frac) = text.trim().split_once('.').unwrap_or((text.trim(), ""));
+    if whole.is_empty() && frac.is_empty()
+        || frac.len() > 6
+        || !whole
+            .chars()
+            .chain(frac.chars())
+            .all(|c| c.is_ascii_digit())
+    {
+        return Err(bad());
+    }
+    let whole: u128 = if whole.is_empty() {
+        0
+    } else {
+        whole.parse().map_err(|_| bad())?
+    };
+    let frac: u128 = format!("{frac:0<6}").parse().map_err(|_| bad())?;
+    let star = whole
+        .checked_mul(1_000_000)
+        .and_then(|w| w.checked_add(frac))
+        .ok_or_else(bad)?;
+    if star == 0 {
+        bail!("the amount must be more than 0");
+    }
+    Ok(star)
 }
 
 /// Like [`dev_notarize`], with the in-process Rust path instead of the sidecar.
@@ -1278,6 +1456,17 @@ mod tests {
         std::fs::write(&path, "nope").unwrap();
         assert!(read_dev_config(&path, "--native").is_err());
         assert!(read_dev_config(&dir.join("missing.json"), "--native").is_err());
+    }
+
+    #[test]
+    fn night_amounts() {
+        assert_eq!(parse_night("12").unwrap(), 12_000_000);
+        assert_eq!(parse_night("0.5").unwrap(), 500_000);
+        assert_eq!(parse_night(".000001").unwrap(), 1);
+        assert_eq!(parse_night("2000").unwrap(), 2_000_000_000);
+        for bad in ["", ".", "1.2345678", "-1", "1e3", "0", "abc"] {
+            assert!(parse_night(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

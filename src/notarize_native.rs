@@ -11,7 +11,9 @@
 //! - One notarization at a time: each spends DUST the next must not reuse.
 //! - Progress goes out as [`Event`]s; the transaction hash as soon as the
 //!   node took it, so a crash while waiting for the block can be resumed.
-//! - NIGHT balances and registering NIGHT for DUST are not here yet (B2).
+//! - NIGHT is followed from the indexer too (B2): the balance, and how many
+//!   outputs don't generate DUST yet. Register for DUST signs and sends the
+//!   registration in-process, one transaction at a time with notarizations.
 
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -19,7 +21,7 @@ use std::time::{Duration, Instant};
 use crate::native::{self, Failure};
 use crate::notarize::{
     Event, FundingInfo, InitInfo, NativeError, NotarizeOutcome, NotaryConfig, NotaryError, OnEvent,
-    Phase, REGISTER_NOT_YET, Step, Submitted, WalletStatus, faucet_url,
+    Phase, Step, Submitted, WalletStatus, faucet_url,
 };
 use crate::notary;
 use crate::seed::{self, SeedStore};
@@ -148,8 +150,8 @@ impl NativeNotary {
         self.with_wallet(|w| w.sync(&indexer).map_err(native_error))
     }
 
-    /// The address and DUST, synced with the chain. No proof server is
-    /// involved, and NIGHT isn't tracked yet (`None`).
+    /// The address, NIGHT and DUST, synced with the chain. No proof server
+    /// is involved.
     pub fn status(&self) -> Result<WalletStatus, NotaryError> {
         let s = self.sync()?;
         Ok(WalletStatus {
@@ -158,9 +160,9 @@ impl NativeNotary {
             contract_address: self.config.contract_address.clone(),
             synced: true,
             proof_server: None,
-            night: None,
+            night: Some(s.night.balance()),
             dust: s.dust_balance(),
-            unregistered_night_utxos: 0,
+            unregistered_night_utxos: s.night.unregistered().count() as u64,
         })
     }
 
@@ -172,8 +174,22 @@ impl NativeNotary {
         })
     }
 
+    /// Register the wallet's unregistered NIGHT for DUST and wait for the
+    /// block. Returns how many NIGHT outputs; 0 when all generate DUST
+    /// already (nothing is sent then).
     pub fn register_dust(&self) -> Result<u64, NotaryError> {
-        Err(NotaryError::NotYet(REGISTER_NOT_YET))
+        // A registration may spend DUST too: one transaction at a time.
+        let _one_at_a_time = lock(&self.sending);
+        let snapshot = self.sync()?;
+        match native::register_synced(&snapshot, &self.endpoints, |p| {
+            log::info!("register for DUST: {}", p.line)
+        }) {
+            Ok(r) => Ok(r.utxos as u64),
+            Err(e) if matches!(native::failure(&e), Some(Failure::AlreadyRegistered { .. })) => {
+                Ok(0)
+            }
+            Err(e) => Err(native_error(e)),
+        }
     }
 
     pub fn notarize(&self, commitment: &[u8; 32]) -> Result<NotarizeOutcome, NotaryError> {
@@ -251,6 +267,20 @@ fn native_error(e: anyhow::Error) -> NotaryError {
         Some(Failure::Params(why)) => NativeError::Params(why),
         Some(Failure::Rejected(why)) => NativeError::Rejected(why),
         Some(Failure::TxFailed(why)) => NativeError::TxFailed(why),
+        Some(Failure::NoNight) => NativeError::NoNight,
+        Some(Failure::DustNotYet {
+            need,
+            available,
+            wait_secs,
+        }) => NativeError::DustNotYet {
+            need,
+            available,
+            wait_secs,
+        },
+        Some(Failure::NightTooSmall { need, cap }) => NativeError::NightTooSmall { need, cap },
+        Some(f @ (Failure::AlreadyRegistered { .. } | Failure::NotEnoughNight { .. })) => {
+            NativeError::Other(f.to_string())
+        }
         None => NativeError::Other(format!("{e:#}")),
     })
 }
@@ -336,7 +366,9 @@ mod tests {
         seeds.save(&Seed::from_bytes([3; 32])).unwrap();
         let (n, events) = notary(seeds, None);
         assert_eq!(n.notarize(&[1; 32]).unwrap_err().code(), "NO_CONTRACT");
-        assert_eq!(n.register_dust().unwrap_err().code(), "NOT_YET");
+        // Registering needs the chain: down here, so NETWORK, and no
+        // notarization event.
+        assert_eq!(n.register_dust().unwrap_err().code(), "NETWORK");
         assert!(lock(&events).is_empty());
         n.shutdown(Duration::ZERO);
         assert_eq!(n.phase(), Phase::Stopped);
@@ -378,6 +410,19 @@ mod tests {
         assert_eq!(code(Failure::WrongVerifierKey), "WRONG_CONTRACT");
         assert_eq!(code(Failure::Params("x".into())), "PARAMS");
         assert_eq!(code(Failure::Rejected("x".into())), "TX_REJECTED");
+        assert_eq!(code(Failure::NoNight), "NO_FUNDS");
+        assert_eq!(
+            code(Failure::DustNotYet {
+                need: 2,
+                available: 1,
+                wait_secs: 30
+            }),
+            "DUST_NOT_YET"
+        );
+        assert_eq!(
+            code(Failure::NightTooSmall { need: 2, cap: 1 }),
+            "NIGHT_TOO_SMALL"
+        );
         assert_eq!(native_error(anyhow::anyhow!("odd")).code(), "NATIVE");
     }
 }

@@ -11,12 +11,18 @@ use midnight_base_crypto::fab::AlignedValue;
 use midnight_base_crypto::rng::SplittableRng as _;
 use midnight_base_crypto::time::Timestamp;
 use midnight_coin_structure::coin::TokenType;
+use midnight_coin_structure::coin::{NIGHT, UserAddress};
 use midnight_coin_structure::contract::ContractAddress;
 use midnight_ledger_v9::construct::{PrePartitionContractCall, PreTranscript, SegmentSpecifier};
-use midnight_ledger_v9::dust::{DustActions, DustLocalState, DustOutput, DustSecretKey, DustSpend};
+use midnight_ledger_v9::dust::{
+    DustActions, DustLocalState, DustOutput, DustPublicKey, DustRegistration, DustSecretKey,
+    DustSpend,
+};
 use midnight_ledger_v9::events::Event;
 use midnight_ledger_v9::structure::{
-    LedgerParameters, ProofMarker, ProofPreimageMarker, Signature, StandardTransaction, Transaction,
+    Intent, LedgerParameters, ProofMarker, ProofPreimageMarker, Signature, SignatureVerifyingKey,
+    SigningKey as LedgerSigningKey, StandardTransaction, Transaction, UnshieldedOffer, UtxoOutput,
+    UtxoSpend,
 };
 use midnight_onchain_runtime::context::QueryContext;
 use midnight_onchain_runtime::ops::{Key, Op};
@@ -33,9 +39,11 @@ use rand::Rng as _;
 use rand::rngs::StdRng;
 
 use super::Failure;
+use super::night::{NightUtxo, RegistrationPlan};
 use super::prover::{self, NOTARIZE_KEY, NOTARIZE_VERIFIER};
 
 pub type Db = InMemoryDB;
+pub type Stx = StandardTransaction<Signature, ProofPreimageMarker, PedersenRandomness, Db>;
 pub type Unproven = Transaction<Signature, ProofPreimageMarker, PedersenRandomness, Db>;
 pub type Sealed = Transaction<Signature, ProofMarker, PureGeneratorPedersen, Db>;
 
@@ -142,7 +150,7 @@ pub fn notarize_call(
     state: &ContractState<Db>,
     commitment: [u8; 32],
     ttl: Timestamp,
-) -> Result<StandardTransaction<Signature, ProofPreimageMarker, PedersenRandomness, Db>> {
+) -> Result<Stx> {
     let call = PrePartitionContractCall {
         address,
         entry_point: EntryPointBuf(ENTRY_POINT.to_vec()),
@@ -265,9 +273,10 @@ fn decode_events(events: &[(u64, Vec<u8>)]) -> Result<Vec<Event<Db>>> {
         .collect()
 }
 
-/// `stx` with `spends` paying its fees, in the call's intent.
+/// `stx` with `spends` paying its fees, in its segment-1 intent, at `now`.
+/// The intent's DUST registrations (if any) are kept.
 fn with_dust(
-    stx: &StandardTransaction<Signature, ProofPreimageMarker, PedersenRandomness, Db>,
+    stx: &Stx,
     spends: Vec<DustSpend<ProofPreimageMarker, Db>>,
     now: Timestamp,
 ) -> Result<Unproven> {
@@ -275,15 +284,21 @@ fn with_dust(
         .intents
         .get(&SEGMENT)
         .map(|i| (*i).clone())
-        .context("the transaction has no call intent")?;
+        .context("the transaction has no segment-1 intent")?;
+    let registrations = intent
+        .dust_actions
+        .as_ref()
+        .map(|da| da.registrations.clone())
+        .unwrap_or_else(|| vec![].into());
     intent.dust_actions = Some(Sp::new(DustActions {
         spends: spends.into(),
-        registrations: vec![].into(),
+        registrations,
         ctime: now,
     }));
-    // No NIGHT is spent and nothing is registered: there is nothing to sign.
-    // The DUST spends are authorized by their proofs. `set_intent` recomputes
-    // the binding randomness.
+    // The DUST spends are authorized by their proofs; NIGHT spends and
+    // registrations by signatures, added afterwards (`sign`): they cover the
+    // whole intent, fee payment included. `set_intent` recomputes the
+    // binding randomness.
     Ok(Transaction::Standard(stx.set_intent(SEGMENT, intent)))
 }
 
@@ -313,26 +328,227 @@ where
     Ok((fees, if dust < 0 { dust.unsigned_abs() } else { 0 }))
 }
 
-/// The fee-paid, still unproven transaction, and the fee it was sized for.
-/// Sized on the unproven transaction (the ledger estimates proof sizes for
-/// it), so proving happens once.
+/// A fee-paid, signed, still unproven transaction.
+pub struct Paid {
+    pub tx: Unproven,
+    /// The fee it was sized for (with margin), in SPECK.
+    pub fee: u128,
+    /// DUST spends added (each needs a proof).
+    pub dust_spends: usize,
+}
+
+/// Signs a candidate transaction: called on every fee-paid candidate, so
+/// signatures always cover the final fee payment.
+pub type Signer<'a> = &'a mut dyn FnMut(Unproven) -> Result<Unproven>;
+
+/// For transactions with nothing to sign (the notarize call).
+pub fn unsigned(tx: Unproven) -> Result<Unproven> {
+    Ok(tx)
+}
+
+/// `stx` with DUST paying its fees (beyond what it pays itself, such as a
+/// registration's `allow_fee_payment`), then signed, and the fee it was
+/// sized for. Sized on the unproven, signed transaction (the ledger
+/// estimates proof sizes for it), so proving happens once.
 pub fn pay_fees(
-    stx: &StandardTransaction<Signature, ProofPreimageMarker, PedersenRandomness, Db>,
+    stx: &Stx,
     dust: &Dust,
     params: &LedgerParameters,
     now: Timestamp,
     extra: u128,
-) -> Result<(Unproven, u128)> {
+    sign: Signer<'_>,
+) -> Result<Paid> {
     let mut amount = extra;
     for _ in 0..10 {
-        let candidate = with_dust(stx, dust.spends(amount, now)?, now)?;
-        let (fees, missing) = missing_dust(&candidate, params)?;
+        let spends = if amount == 0 {
+            vec![]
+        } else {
+            dust.spends(amount, now)?
+        };
+        let dust_spends = spends.len();
+        let candidate = sign(with_dust(stx, spends, now)?)?;
+        let (fee, missing) = missing_dust(&candidate, params)?;
         if missing == 0 {
-            return Ok((candidate, fees));
+            return Ok(Paid {
+                tx: candidate,
+                fee,
+                dust_spends,
+            });
         }
         amount += missing;
     }
     bail!("couldn't balance the transaction's fees")
+}
+
+/// DUST `stx` still owes once signed, without any DUST spend.
+pub fn fee_shortfall(
+    stx: &Stx,
+    params: &LedgerParameters,
+    now: Timestamp,
+    sign: Signer<'_>,
+) -> Result<u128> {
+    let candidate = sign(with_dust(stx, vec![], now)?)?;
+    Ok(missing_dust(&candidate, params)?.1)
+}
+
+/// Sign every NIGHT input and DUST registration of the segment-1 intent with
+/// the wallet's NIGHT key (`Intent::sign` checks each owner and registrant
+/// is that key). The intent must not be signed yet.
+pub fn sign(tx: Unproven, key: &LedgerSigningKey, rng: &mut StdRng) -> Result<Unproven> {
+    let Transaction::Standard(stx) = tx else {
+        bail!("only standard transactions are signed here");
+    };
+    let intent = stx
+        .intents
+        .get(&SEGMENT)
+        .map(|i| (*i).clone())
+        .context("the transaction has no segment-1 intent")?;
+    let inputs = |o: &Option<Sp<UnshieldedOffer<Signature, Db>, Db>>| -> Result<usize> {
+        match o {
+            Some(o) if !o.signatures.is_empty() => bail!("the intent is signed already"),
+            Some(o) => Ok(o.inputs.len()),
+            None => Ok(0),
+        }
+    };
+    let guaranteed = vec![key.clone(); inputs(&intent.guaranteed_unshielded_offer)?];
+    let fallible = vec![key.clone(); inputs(&intent.fallible_unshielded_offer)?];
+    let registrations = vec![
+        key.clone();
+        intent
+            .dust_actions
+            .as_ref()
+            .map_or(0, |da| da.registrations.len())
+    ];
+    let signed = intent
+        .sign(rng, SEGMENT, &guaranteed, &fallible, &registrations)
+        .map_err(|e| anyhow!("signing the intent: {e:?}"))?;
+    Ok(Transaction::Standard(stx.set_intent(SEGMENT, signed)))
+}
+
+// ----- NIGHT: DUST registration, transfer ---------------------------------------
+
+/// Sorted, as the ledger requires.
+fn offer(
+    mut inputs: Vec<UtxoSpend>,
+    mut outputs: Vec<UtxoOutput>,
+) -> UnshieldedOffer<Signature, Db> {
+    inputs.sort();
+    outputs.sort();
+    UnshieldedOffer {
+        inputs: inputs.into(),
+        outputs: outputs.into(),
+        signatures: vec![].into(),
+    }
+}
+
+fn night_output(value: u128, owner: UserAddress) -> UtxoOutput {
+    UtxoOutput {
+        value,
+        owner,
+        type_: NIGHT,
+    }
+}
+
+fn standard(
+    network_id: &str,
+    intent: Intent<Signature, ProofPreimageMarker, PedersenRandomness, Db>,
+) -> Stx {
+    StandardTransaction::new(network_id, Default::default(), None, Default::default())
+        .set_intent(SEGMENT, intent)
+}
+
+/// The registration of the wallet's unregistered NIGHT for DUST, unsigned
+/// and without DUST spends (midnight-node's toolkit,
+/// `register_dust_address.rs`): the paying output in the guaranteed offer,
+/// the others in the fallible one, each sent back to the wallet, and one
+/// `DustRegistration` of the NIGHT key to the wallet's DUST key that may
+/// claim the paying output's retroactive DUST for the fee.
+#[allow(clippy::too_many_arguments)]
+pub fn registration(
+    rng: &mut StdRng,
+    network_id: &str,
+    night_key: SignatureVerifyingKey,
+    dust_key: DustPublicKey,
+    plan: &RegistrationPlan,
+    now: Timestamp,
+    ttl: Timestamp,
+) -> Stx {
+    let me = UserAddress::from(night_key.clone());
+    let guaranteed = offer(
+        vec![plan.guaranteed.spend(night_key.clone())],
+        vec![night_output(plan.guaranteed.value, me)],
+    );
+    let fallible = (!plan.fallible.is_empty()).then(|| {
+        offer(
+            plan.fallible
+                .iter()
+                .map(|u| u.spend(night_key.clone()))
+                .collect(),
+            vec![night_output(
+                plan.fallible.iter().map(|u| u.value).sum(),
+                me,
+            )],
+        )
+    });
+    let registration = DustRegistration {
+        night_key,
+        dust_address: Some(Sp::new(dust_key)),
+        allow_fee_payment: plan.allow_fee_payment,
+        signature: None,
+    };
+    let intent = Intent::new(
+        rng,
+        Some(guaranteed),
+        fallible,
+        vec![],
+        vec![],
+        vec![],
+        Some(DustActions {
+            spends: vec![].into(),
+            registrations: vec![registration].into(),
+            ctime: now,
+        }),
+        ttl,
+    );
+    standard(network_id, intent)
+}
+
+/// Inputs plus outputs that still fit the guaranteed offer
+/// (midnight-node's toolkit, `MAX_GUARANTEED_INPUTS_OUTPUTS`).
+const MAX_GUARANTEED_INPUTS_OUTPUTS: usize = 3;
+
+/// A NIGHT transfer of `amount` STAR to `to` from `inputs` (owned by
+/// `night_key`), with the change back to the wallet; unsigned, fees unpaid.
+pub fn transfer(
+    rng: &mut StdRng,
+    network_id: &str,
+    night_key: SignatureVerifyingKey,
+    inputs: &[NightUtxo],
+    to: UserAddress,
+    amount: u128,
+    ttl: Timestamp,
+) -> Result<Stx> {
+    let total: u128 = inputs.iter().map(|u| u.value).sum();
+    if amount == 0 || total < amount {
+        bail!("can't send {amount} STAR from inputs worth {total}");
+    }
+    let me = UserAddress::from(night_key.clone());
+    let mut outputs = vec![night_output(amount, to)];
+    if total > amount {
+        outputs.push(night_output(total - amount, me));
+    }
+    let spends: Vec<UtxoSpend> = inputs.iter().map(|u| u.spend(night_key.clone())).collect();
+    let guaranteed = spends.len() + outputs.len() <= MAX_GUARANTEED_INPUTS_OUTPUTS;
+    let offer = offer(spends, outputs);
+    let (g, f) = if guaranteed {
+        (Some(offer), None)
+    } else {
+        (None, Some(offer))
+    };
+    Ok(standard(
+        network_id,
+        Intent::new(rng, g, f, vec![], vec![], vec![], None, ttl),
+    ))
 }
 
 /// DUST the proven transaction still owes (0 if balanced), and its fee.
@@ -426,5 +642,259 @@ mod tests {
     fn program_rejects_a_repeat() {
         let c = [9u8; 32];
         assert!(run(notary_state(&[c]), c).is_err());
+    }
+
+    // ----- NIGHT: registration, transfer, signing -----------------------------
+
+    use crate::native::keys::Keys;
+    use crate::native::night::NightUtxo;
+    use midnight_ledger_v9::structure::INITIAL_PARAMETERS;
+    use rand::SeedableRng as _;
+
+    const NOW: u64 = 1_795_106_400;
+
+    fn night(value: u128, n: u8) -> NightUtxo {
+        NightUtxo {
+            value,
+            intent_hash: [n; 32],
+            output_no: u32::from(n),
+            ctime: NOW - 600,
+            registered: false,
+        }
+    }
+
+    fn plan() -> RegistrationPlan {
+        RegistrationPlan {
+            guaranteed: night(2_000_000_000, 7),
+            fallible: vec![night(5_000_000, 9), night(3_000_000, 4)],
+            // Far more than any fee: the registration pays for itself.
+            allow_fee_payment: 10u128.pow(17),
+        }
+    }
+
+    fn rng() -> StdRng {
+        StdRng::seed_from_u64(42)
+    }
+
+    fn segment(tx: &Unproven) -> Intent<Signature, ProofPreimageMarker, PedersenRandomness, Db> {
+        let Transaction::Standard(stx) = tx else {
+            panic!("not standard")
+        };
+        (*stx.intents.get(&SEGMENT).unwrap()).clone()
+    }
+
+    /// Every NIGHT input signature and registration signature verifies
+    /// against the intent as it is now (the ledger's `data_to_sign`).
+    fn signatures_valid(tx: &Unproven, keys: &Keys) -> bool {
+        let intent = segment(tx);
+        let data = intent
+            .erase_proofs()
+            .erase_signatures()
+            .data_to_sign(SEGMENT);
+        let vk = keys.night_signing.verifying_key();
+        let ok = |sig: &Signature| matches!(sig, Signature::Schnorr(s) if vk.verify(&data, s));
+        let offers = [
+            &intent.guaranteed_unshielded_offer,
+            &intent.fallible_unshielded_offer,
+        ];
+        let offers_ok = offers.iter().all(|o| {
+            o.as_ref().is_none_or(|o| {
+                o.signatures.len() == o.inputs.len() && o.signatures.iter().all(|s| ok(&s))
+            })
+        });
+        let regs_ok = intent.dust_actions.as_ref().is_none_or(|da| {
+            da.registrations
+                .iter()
+                .all(|r| r.signature.as_ref().is_some_and(|s| ok(s)))
+        });
+        offers_ok && regs_ok
+    }
+
+    #[test]
+    fn registration_intent_shape() {
+        let keys = Keys::derive(&[5; 32]).unwrap();
+        let now = Timestamp::from_secs(NOW);
+        let stx = registration(
+            &mut rng(),
+            "undeployed",
+            keys.night_verifying(),
+            keys.dust_public(),
+            &plan(),
+            now,
+            now + INITIAL_PARAMETERS.global_ttl,
+        );
+        assert_eq!(stx.intents.iter().count(), 1);
+        let intent = (*stx.intents.get(&SEGMENT).unwrap()).clone();
+        // The paying output alone in the guaranteed offer, sent back to the
+        // wallet unchanged.
+        let g = intent.guaranteed_unshielded_offer.as_ref().unwrap();
+        assert_eq!(g.inputs.len(), 1);
+        let input = g.inputs.get(0).unwrap();
+        assert_eq!(input.value, 2_000_000_000);
+        assert_eq!(input.owner, keys.night_verifying());
+        assert_eq!(input.type_, NIGHT);
+        assert_eq!(input.intent_hash.0.0, [7; 32]);
+        assert_eq!(input.output_no, 7);
+        let out = g.outputs.get(0).unwrap();
+        assert_eq!(
+            (out.value, out.owner, out.type_),
+            (2_000_000_000, keys.address, NIGHT)
+        );
+        // The others in the fallible offer, sorted, one output back.
+        let f = intent.fallible_unshielded_offer.as_ref().unwrap();
+        let ins: Vec<UtxoSpend> = f.inputs.iter_deref().cloned().collect();
+        assert_eq!(ins.len(), 2);
+        assert!(ins.is_sorted());
+        assert_eq!(f.outputs.len(), 1);
+        assert_eq!(f.outputs.get(0).unwrap().value, 8_000_000);
+        // One registration of the NIGHT key to the wallet's DUST key, with
+        // the claim, unsigned; no DUST spends yet; ctime is `now`.
+        let da = intent.dust_actions.as_ref().unwrap();
+        assert_eq!(da.ctime, now);
+        assert!(da.spends.is_empty());
+        assert_eq!(da.registrations.len(), 1);
+        let reg = da.registrations.get(0).unwrap();
+        assert_eq!(reg.night_key, keys.night_verifying());
+        assert_eq!(reg.dust_address.as_deref(), Some(&keys.dust_public()));
+        assert_eq!(reg.allow_fee_payment, 10u128.pow(17));
+        assert!(reg.signature.is_none());
+        assert!(g.signatures.is_empty() && f.signatures.is_empty());
+        // Balanced in NIGHT per segment; the claim credits DUST.
+        let tx = Transaction::Standard(stx);
+        let balance = tx.balance(None).unwrap();
+        assert!(balance.values().all(|v| *v >= 0), "{balance:?}");
+        assert_eq!(
+            balance.get(&(TokenType::Dust, GUARANTEED)).copied(),
+            Some(10i128.pow(17))
+        );
+    }
+
+    /// Signatures cover the fee payment: a signature made before the DUST
+    /// actions change no longer verifies, so `pay_fees` signs each
+    /// candidate after paying, and a retry signs again.
+    #[test]
+    fn signing_comes_after_the_fee() {
+        let keys = Keys::derive(&[5; 32]).unwrap();
+        let key = keys.ledger_signing();
+        let now = Timestamp::from_secs(NOW);
+        let params = INITIAL_PARAMETERS;
+        let stx = registration(
+            &mut rng(),
+            "undeployed",
+            keys.night_verifying(),
+            keys.dust_public(),
+            &plan(),
+            now,
+            now + params.global_ttl,
+        );
+        let mut r = rng();
+        // Signed, then the DUST actions change (another ctime here, as a
+        // fee payment would): the signatures break.
+        let early = sign(with_dust(&stx, vec![], now).unwrap(), &key, &mut r).unwrap();
+        assert!(signatures_valid(&early, &keys));
+        let Transaction::Standard(early_stx) = &early else {
+            unreachable!()
+        };
+        let changed = with_dust(early_stx, vec![], now + params.global_ttl).unwrap();
+        assert!(!signatures_valid(&changed, &keys));
+        // An intent is signed once.
+        assert!(sign(early.clone(), &key, &mut r).is_err());
+
+        // pay_fees signs every candidate after the payment.
+        let dust = Dust::replay(keys.dust_secret.clone(), &params, &[], now).unwrap();
+        let signed = std::cell::Cell::new(0);
+        let mut signer = |t: Unproven| {
+            signed.set(signed.get() + 1);
+            sign(t, &key, &mut r)
+        };
+        let paid = pay_fees(&stx, &dust, &params, now, 0, &mut signer).unwrap();
+        assert_eq!(signed.get(), 1);
+        assert_eq!(paid.dust_spends, 0);
+        assert!(paid.fee > 0);
+        assert!(signatures_valid(&paid.tx, &keys));
+        // A retry (more to pay) asks for DUST the empty wallet doesn't have,
+        // before anything is signed.
+        let Err(err) = pay_fees(&stx, &dust, &params, now, 1, &mut signer) else {
+            panic!("paid without DUST")
+        };
+        assert!(matches!(err.downcast_ref(), Some(Failure::NoDust { .. })));
+        assert_eq!(signed.get(), 1);
+        // With nothing claimed, the fee is short by about the fee.
+        let mut poor = plan();
+        poor.allow_fee_payment = 0;
+        let poor = registration(
+            &mut rng(),
+            "undeployed",
+            keys.night_verifying(),
+            keys.dust_public(),
+            &poor,
+            now,
+            now + params.global_ttl,
+        );
+        let mut r2 = rng();
+        let short = fee_shortfall(&poor, &params, now, &mut |t| sign(t, &key, &mut r2)).unwrap();
+        assert!(short >= paid.fee / 2, "{short} vs {}", paid.fee);
+    }
+
+    #[test]
+    fn transfer_shape() {
+        let keys = Keys::derive(&[5; 32]).unwrap();
+        let other = Keys::derive(&[6; 32]).unwrap().address;
+        let ttl = Timestamp::from_secs(NOW) + INITIAL_PARAMETERS.global_ttl;
+        let vk = keys.night_verifying();
+        // One input, recipient plus change: fits the guaranteed offer.
+        let stx = transfer(
+            &mut rng(),
+            "undeployed",
+            vk.clone(),
+            &[night(10, 1)],
+            other,
+            4,
+            ttl,
+        )
+        .unwrap();
+        let intent = (*stx.intents.get(&SEGMENT).unwrap()).clone();
+        assert!(intent.fallible_unshielded_offer.is_none());
+        let g = intent.guaranteed_unshielded_offer.unwrap();
+        let outs: Vec<UtxoOutput> = g.outputs.iter_deref().cloned().collect();
+        assert!(outs.is_sorted());
+        let mut values: Vec<(u128, bool)> =
+            outs.iter().map(|o| (o.value, o.owner == other)).collect();
+        values.sort();
+        assert_eq!(values, [(4, true), (6, false)]);
+        // The exact amount: no change output.
+        let stx = transfer(
+            &mut rng(),
+            "undeployed",
+            vk.clone(),
+            &[night(4, 1)],
+            other,
+            4,
+            ttl,
+        )
+        .unwrap();
+        let g = stx
+            .intents
+            .get(&SEGMENT)
+            .unwrap()
+            .guaranteed_unshielded_offer
+            .clone()
+            .unwrap();
+        assert_eq!(g.outputs.len(), 1);
+        // Three inputs and change: too many for the guaranteed offer.
+        let stx = transfer(
+            &mut rng(),
+            "undeployed",
+            vk.clone(),
+            &[night(3, 1), night(3, 2), night(3, 3)],
+            other,
+            8,
+            ttl,
+        )
+        .unwrap();
+        let intent = (*stx.intents.get(&SEGMENT).unwrap()).clone();
+        assert!(intent.guaranteed_unshielded_offer.is_none());
+        assert_eq!(intent.fallible_unshielded_offer.unwrap().inputs.len(), 3);
+        assert!(transfer(&mut rng(), "undeployed", vk, &[night(3, 1)], other, 4, ttl).is_err());
     }
 }

@@ -1,7 +1,7 @@
 //! What option B reads from and sends to a Midnight network, without Node:
-//! GraphQL queries to the indexer over HTTP, its `dustLedgerEvents`
-//! subscription over WebSocket (`graphql-transport-ws`), and the node's
-//! `author_submitExtrinsic` JSON-RPC.
+//! GraphQL queries to the indexer over HTTP, its `dustLedgerEvents` and
+//! `unshieldedTransactions` subscriptions over WebSocket
+//! (`graphql-transport-ws`), and the node's `author_submitExtrinsic` JSON-RPC.
 
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
@@ -215,6 +215,64 @@ impl Indexer {
         ws.close();
         Ok(events)
     }
+
+    /// The `unshieldedTransactions` messages for `address` from transaction
+    /// id `from` on (included; `None` from the start), in order. The first
+    /// message is a progress note with the highest transaction id the
+    /// indexer has for the address; this stops once that one arrived, or
+    /// after `idle` without a message.
+    pub fn unshielded_transactions(
+        &self,
+        address: &str,
+        from: Option<u64>,
+        idle: Duration,
+    ) -> Result<Vec<Value>> {
+        let mut ws = GraphqlWs::connect(&self.ws, idle)?;
+        ws.subscribe_with(UNSHIELDED_TRANSACTIONS, json!({ "a": address, "t": from }))?;
+        let mut messages = Vec::new();
+        let mut highest: Option<u64> = None;
+        let mut last: Option<u64> = None;
+        loop {
+            let Some(payload) = ws.next()? else { break };
+            let event = payload
+                .pointer("/data/unshieldedTransactions")
+                .context("an unshieldedTransactions message without the event")?
+                .clone();
+            if let Some(h) = event.get("highestTransactionId").and_then(Value::as_u64) {
+                highest = Some(highest.map_or(h, |old| old.max(h)));
+            }
+            if let Some(id) = event.pointer("/transaction/id").and_then(Value::as_u64) {
+                last = Some(id);
+                messages.push(event);
+            }
+            if unshielded_done(highest, last, from) {
+                break;
+            }
+        }
+        ws.close();
+        Ok(messages)
+    }
+}
+
+/// The unshielded transactions of an address, with what Metis needs of each
+/// output (the same fields as the wallet SDK's subscription).
+const UNSHIELDED_TRANSACTIONS: &str = "subscription($a: UnshieldedAddress!, $t: Int) { \
+     unshieldedTransactions(address: $a, transactionId: $t) { __typename \
+     ... on UnshieldedTransaction { transaction { id hash } \
+     createdUtxos { owner tokenType value intentHash outputIndex ctime registeredForDustGeneration } \
+     spentUtxos { owner tokenType value intentHash outputIndex ctime registeredForDustGeneration } } \
+     ... on UnshieldedTransactionsProgress { highestTransactionId } } }";
+
+/// Whether everything up to the indexer's highest transaction for the
+/// address has arrived: `highest` from its progress note, `last` the last
+/// transaction received, `from` where the subscription started.
+fn unshielded_done(highest: Option<u64>, last: Option<u64>, from: Option<u64>) -> bool {
+    match (highest, last) {
+        (None, _) => false,
+        // Nothing (new) for this address.
+        (Some(h), None) => h == 0 || from.is_some_and(|f| h < f),
+        (Some(h), Some(l)) => l >= h,
+    }
 }
 
 /// `data` of a GraphQL reply, or its errors as one error.
@@ -291,6 +349,14 @@ impl GraphqlWs {
 
     fn subscribe(&mut self, query: &str) -> Result<()> {
         self.send(&json!({ "id": "1", "type": "subscribe", "payload": { "query": query } }))
+    }
+
+    fn subscribe_with(&mut self, query: &str, variables: Value) -> Result<()> {
+        self.send(&json!({
+            "id": "1",
+            "type": "subscribe",
+            "payload": { "query": query, "variables": variables },
+        }))
     }
 
     /// One JSON message, `None` on read timeout.
@@ -489,6 +555,20 @@ mod tests {
             "{first}"
         );
         ws.close();
+    }
+
+    /// Seen on the devnet: progress first (the highest id for the address),
+    /// then the transactions; a resume past the highest gets progress only.
+    #[test]
+    fn unshielded_stream_ends() {
+        assert!(!unshielded_done(None, None, None));
+        assert!(!unshielded_done(None, Some(5), None));
+        assert!(unshielded_done(Some(0), None, None));
+        assert!(!unshielded_done(Some(31), None, None));
+        assert!(!unshielded_done(Some(31), Some(30), None));
+        assert!(unshielded_done(Some(31), Some(31), None));
+        assert!(unshielded_done(Some(31), None, Some(32)));
+        assert!(!unshielded_done(Some(31), None, Some(31)));
     }
 
     #[test]

@@ -960,10 +960,7 @@ impl Workspace {
                     ),
                     None,
                 ),
-                None => (
-                    format!("{} DUST", format_amount(s.dust, 15)),
-                    Some("DUST pays the fees. NIGHT isn't shown by the built-in wallet yet."),
-                ),
+                None => (format!("{} DUST", format_amount(s.dust, 15)), None),
             };
             rows.push(
                 pref_row(
@@ -1009,9 +1006,7 @@ impl Workspace {
             cx,
         )
         .into_any_element();
-        let native = self.notarize_backend() == Some(NotaryBackend::Native);
         let dust_subtitle = match &status {
-            _ if native => notarize::REGISTER_NOT_YET.to_string(),
             Some(s) if s.unregistered_night_utxos > 0 => format!(
                 "{} NIGHT output(s) don't generate DUST yet. DUST pays the fees.",
                 s.unregistered_night_utxos
@@ -1026,14 +1021,10 @@ impl Workspace {
             "Register for DUST",
             Some(dust_subtitle.as_str()),
             Button::new("mn-dust-button")
-                .label(if native {
-                    "Not Yet"
-                } else {
-                    self.notarize.action.unwrap_or("Register")
-                })
+                .label(self.notarize.action.unwrap_or("Register"))
                 .small()
                 .outline()
-                .disabled(native || busy || unregistered == 0)
+                .disabled(busy || unregistered == 0)
                 .on_click(cx.listener(|this, _, _, cx| this.notarize_register_dust(cx))),
             cx,
         )
