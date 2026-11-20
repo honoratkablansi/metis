@@ -26,7 +26,7 @@ use crate::notary::from_hex32;
 const NIGHT_HEX: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 /// One unspent NIGHT output of the wallet.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NightUtxo {
     /// STAR (10⁻⁶ NIGHT).
     pub value: u128,
@@ -84,6 +84,17 @@ pub struct NightUtxos {
 }
 
 impl NightUtxos {
+    /// From saved outputs and the last transaction id applied.
+    pub fn from_parts(utxos: Vec<NightUtxo>, last_tx: Option<u64>) -> Self {
+        Self {
+            utxos: utxos
+                .into_iter()
+                .map(|u| ((u.intent_hash, u.output_no), u))
+                .collect(),
+            last_tx,
+        }
+    }
+
     /// Unspent outputs, oldest key first (by intent hash and index).
     pub fn utxos(&self) -> impl Iterator<Item = &NightUtxo> {
         self.utxos.values()

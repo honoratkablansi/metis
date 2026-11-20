@@ -94,6 +94,10 @@ their content). A notarization proves that this exact content existed by
 then, not who wrote it or that it's true. Keep your backups: losing them
 loses the ability to make proofs. The wallet's recovery phrase is in
 Preferences → Accounts → Midnight; it restores the wallet in Metis.
+Metis keeps the wallet's chain state (its DUST and NIGHT outputs, no seed)
+in the data dir, under `midnight/<network>/`, so it doesn't replay the chain
+on every start; that file links your DUST to your address, so keep it as
+private as the database.
 
 While Notarize is on, Metis talks to the Midnight node and indexer of the
 chosen network (and once to `srs.midnight.network` for the parameters). Turn

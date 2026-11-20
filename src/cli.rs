@@ -88,6 +88,8 @@ Development (local Midnight devnet only, see docs/NOTARIZE.md):
                                               send tNIGHT to another address (fee paid with DUST)
   metis notarize --native --dev-config <file> --deploy
                                               deploy a new notary contract (contractAddress not needed)
+        --on-public-network  allow a dev config for preview or preprod (it holds a seed: test
+                             wallets only)
 ";
 
 /// Handle CLI arguments. `None` means "no command: start the GUI".
@@ -1015,6 +1017,12 @@ fn write_proof(store: &Store, id: crate::store::Id, out: Option<&str>) -> anyhow
 /// Read a dev config (it holds the seed: read it, never print it) and refuse
 /// anything but the local devnet.
 fn read_dev_config(config_path: &Path, flag: &str) -> anyhow::Result<Value> {
+    read_dev_config_on(config_path, flag, false)
+}
+
+/// [`read_dev_config`], allowing Preview or Preprod when `public` (the user
+/// passed `--on-public-network`).
+fn read_dev_config_on(config_path: &Path, flag: &str, public: bool) -> anyhow::Result<Value> {
     let config: Value = serde_json::from_slice(
         &std::fs::read(config_path)
             .with_context(|| format!("reading {}", config_path.display()))?,
@@ -1024,8 +1032,12 @@ fn read_dev_config(config_path: &Path, flag: &str) -> anyhow::Result<Value> {
         .get("networkId")
         .and_then(Value::as_str)
         .context("the dev config has no networkId")?;
-    if network != "undeployed" {
-        bail!("{flag} is for the local devnet only (networkId \"undeployed\"), not {network:?}");
+    let public_ok = public && matches!(network, "preview" | "preprod");
+    if network != "undeployed" && !public_ok {
+        bail!(
+            "{flag} is for the local devnet only (networkId \"undeployed\"), not {network:?}; \
+             pass --on-public-network to use it on preview or preprod"
+        );
     }
     Ok(config)
 }
@@ -1046,10 +1058,18 @@ fn native_command(args: &[String], usage: &str) -> i32 {
         eprintln!("{usage}");
         return 2;
     };
-    let config = match read_dev_config(Path::new(config_path), "--native")
+    let public = args.iter().any(|a| a == "--on-public-network");
+    let config = match read_dev_config_on(Path::new(config_path), "--native", public)
         .and_then(|c| crate::native::Config::from_json(&c))
     {
-        Ok(c) => c,
+        Ok(mut c) => {
+            // The wallet's chain state is kept under the data dir between runs.
+            c.state_dir = Some(crate::native::state_dir(
+                &Store::data_dir(),
+                &c.endpoints.network_id,
+            ));
+            c
+        }
         Err(err) => {
             eprintln!("metis: {err:#}");
             return 1;
@@ -1306,6 +1326,32 @@ fn dev_notarize_native(
             );
             0
         }
+        Ok(Outcome::LostRace {
+            winner_tx,
+            block_height,
+            block_time_ms,
+            ours,
+            our_fee_reported,
+        }) => {
+            let tx = NotarizationTx {
+                tx_hash: Some(winner_tx.clone()),
+                block_height: Some(block_height),
+                block_time_ms: Some(block_time_ms),
+            };
+            store.update_notarization(pending.id, NotarizationStatus::Confirmed, &tx, None)?;
+            println!(
+                "\u{2714} already notarized by transaction {winner_tx} in block {block_height}, which \
+                 landed first; {}",
+                match ours {
+                    Some(ours) => format!(
+                        "this run's transaction {ours} failed on-chain and its fee was paid ({} SPECK)",
+                        our_fee_reported.as_deref().unwrap_or("?")
+                    ),
+                    None => "the node refused this run's transaction, so no fee was paid".into(),
+                }
+            );
+            0
+        }
         Ok(Outcome::AlreadyNotarized) => {
             let why = "already notarized; Metis knows no transaction for it";
             store.update_notarization(
@@ -1538,6 +1584,12 @@ mod tests {
         std::fs::write(&path, "nope").unwrap();
         assert!(read_dev_config(&path, "--native").is_err());
         assert!(read_dev_config(&dir.join("missing.json"), "--native").is_err());
+        // Preview only with the explicit flag; never an unknown network.
+        std::fs::write(&path, r#"{"networkId":"preview","seed":"00"}"#).unwrap();
+        assert!(read_dev_config(&path, "--native").is_err());
+        assert!(read_dev_config_on(&path, "--native", true).is_ok());
+        std::fs::write(&path, r#"{"networkId":"mainnet","seed":"00"}"#).unwrap();
+        assert!(read_dev_config_on(&path, "--native", true).is_err());
     }
 
     #[test]

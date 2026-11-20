@@ -36,6 +36,16 @@ pub struct Included {
     pub fee: Option<String>,
 }
 
+/// A contract action as the indexer reports it.
+#[derive(Clone, Debug)]
+pub struct Action {
+    pub tx_hash: String,
+    pub block_height: i64,
+    pub block_time_ms: i64,
+    /// Tagged contract state at the end of the action's block.
+    pub state: Vec<u8>,
+}
+
 pub struct Indexer {
     http: String,
     ws: String,
@@ -138,6 +148,41 @@ impl Indexer {
                 Ok(Some(from_hex(state).context("contract state is not hex")?))
             }
         }
+    }
+
+    /// The contract's action in block `height`, if any: its transaction and
+    /// the contract's state at the end of that block.
+    pub fn contract_action_at(&self, address: &str, height: i64) -> Result<Option<Action>> {
+        let data = self.query(
+            "query($a: HexEncoded!, $h: Int!) { contractAction(address: $a, \
+             offset: {blockOffset: {height: $h}}) { state transaction { hash block { height timestamp } } } }",
+            json!({ "a": address, "h": height }),
+        )?;
+        let Some(action) = data.get("contractAction").filter(|a| !a.is_null()) else {
+            return Ok(None);
+        };
+        Ok(Some(Action {
+            tx_hash: action
+                .pointer("/transaction/hash")
+                .and_then(Value::as_str)
+                .context("action transaction hash")?
+                .to_string(),
+            block_height: action
+                .pointer("/transaction/block/height")
+                .and_then(Value::as_i64)
+                .context("action block height")?,
+            block_time_ms: action
+                .pointer("/transaction/block/timestamp")
+                .and_then(Value::as_i64)
+                .context("action block timestamp")?,
+            state: from_hex(
+                action
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .context("action state")?,
+            )
+            .context("action state is not hex")?,
+        }))
     }
 
     /// The transaction with this hash, if the indexer has it in a block.
@@ -464,6 +509,73 @@ pub fn extrinsic(midnight_tx: &[u8]) -> Vec<u8> {
     out
 }
 
+/// The runtime the extrinsic layout above was checked against: the spec
+/// name, and the transaction version, which Substrate runtimes bump when
+/// call indices or extrinsic formats change (devnet node 2.1.101 and
+/// Preview on 2026-11-20: `midnight`, 4).
+const SPEC_NAME: &str = "midnight";
+const TRANSACTION_VERSION: u64 = 4;
+
+/// The node's `state_getRuntimeVersion`: spec name, spec version and
+/// transaction version.
+pub fn runtime_version(node_url: &str) -> Result<(String, u64, u64)> {
+    let v = rpc(node_url, "state_getRuntimeVersion", json!([]))?;
+    let field = |k: &str| {
+        v.get(k)
+            .with_context(|| format!("runtime version without {k}"))
+    };
+    Ok((
+        field("specName")?.as_str().context("specName")?.to_string(),
+        field("specVersion")?.as_u64().context("specVersion")?,
+        field("transactionVersion")?
+            .as_u64()
+            .context("transactionVersion")?,
+    ))
+}
+
+/// Refuse a node whose runtime may lay out `send_mn_transaction`
+/// differently from what Metis encodes by hand (pallet 5, call 0).
+pub fn check_runtime(node_url: &str) -> Result<()> {
+    let (name, spec, tx_version) = runtime_version(node_url)?;
+    runtime_matches(&name, spec, tx_version)
+}
+
+fn runtime_matches(name: &str, spec: u64, tx_version: u64) -> Result<()> {
+    if name != SPEC_NAME || tx_version != TRANSACTION_VERSION {
+        bail!(Failure::NodeChanged(format!(
+            "the node runs {name} {spec} with transaction version {tx_version}; this Metis \
+             submits for {SPEC_NAME} with transaction version {TRANSACTION_VERSION}"
+        )));
+    }
+    Ok(())
+}
+
+fn rpc(node_url: &str, method: &str, params: Value) -> Result<Value> {
+    let url = node_url
+        .replacen("ws://", "http://", 1)
+        .replacen("wss://", "https://", 1);
+    let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+    let mut response = crate::indexer::agent()
+        .post(&url)
+        .send_json(&body)
+        .map_err(|e| {
+            anyhow!(Failure::Network(format!(
+                "can't reach the node at {url}: {e}"
+            )))
+        })?;
+    let reply: Value = response
+        .body_mut()
+        .read_json()
+        .context("the node's reply is not JSON")?;
+    if let Some(err) = reply.get("error") {
+        bail!("the node refused {method}: {err}");
+    }
+    reply
+        .get("result")
+        .cloned()
+        .with_context(|| format!("the node's {method} reply has no result"))
+}
+
 /// Submit to the node over HTTP JSON-RPC. Returns the extrinsic hash.
 pub fn submit(node_url: &str, midnight_tx: &[u8]) -> Result<String> {
     let url = node_url
@@ -569,6 +681,25 @@ mod tests {
         assert!(unshielded_done(Some(31), Some(31), None));
         assert!(unshielded_done(Some(31), None, Some(32)));
         assert!(!unshielded_done(Some(31), None, Some(31)));
+    }
+
+    #[test]
+    fn runtime_guard() {
+        assert!(runtime_matches("midnight", 2_001_100, 4).is_ok());
+        let e = runtime_matches("midnight", 3_000_000, 5).unwrap_err();
+        assert!(matches!(
+            e.downcast_ref::<Failure>(),
+            Some(Failure::NodeChanged(_))
+        ));
+        assert!(runtime_matches("polkadot", 1, 4).is_err());
+    }
+
+    /// Live, read-only: Preview's node passes the guard over HTTPS.
+    /// `cargo test -- --ignored preview_runtime`.
+    #[test]
+    #[ignore = "needs the internet"]
+    fn preview_runtime() {
+        check_runtime("wss://rpc.preview.midnight.network").unwrap();
     }
 
     #[test]

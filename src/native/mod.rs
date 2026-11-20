@@ -22,6 +22,7 @@
 pub mod chain;
 pub mod keys;
 pub mod night;
+pub mod persist;
 pub mod prover;
 pub mod tx;
 
@@ -73,6 +74,10 @@ pub enum Failure {
     NightTooSmall { need: u128, cap: u128 },
     /// Not enough NIGHT for a transfer.
     NotEnoughNight { need: u128, balance: u128 },
+    /// The node's runtime isn't the one Metis encodes transactions for.
+    NodeChanged(String),
+    /// The chain's DUST history can't be replayed (older ledger events).
+    DustHistory(String),
 }
 
 impl std::fmt::Display for Failure {
@@ -117,6 +122,7 @@ impl std::fmt::Display for Failure {
                 f,
                 "not enough NIGHT: need {need} STAR, the wallet has {balance}"
             ),
+            Failure::NodeChanged(why) | Failure::DustHistory(why) => f.write_str(why),
         }
     }
 }
@@ -168,6 +174,8 @@ pub struct Config {
     pub endpoints: Endpoints,
     /// `None`: not given (enough for `--wallet`, `--deploy`…).
     pub contract: Option<[u8; 32]>,
+    /// Where the wallet's state is kept between runs (`None`: in memory).
+    pub state_dir: Option<std::path::PathBuf>,
     pub seed: [u8; 32],
 }
 
@@ -211,6 +219,7 @@ impl Config {
                 indexer_ws_url: None,
             },
             contract,
+            state_dir: None,
             seed: keys::parse_seed(field("seed")?)?,
         })
     }
@@ -245,6 +254,28 @@ pub struct Landed {
     pub fee: u128,
     pub fee_reported: Option<String>,
     pub timings: Timings,
+    /// `SUCCESS`, `PARTIAL_SUCCESS` or `FAILURE`, as the indexer says.
+    pub status: String,
+}
+
+impl Landed {
+    /// This, if it fully succeeded; else [`Failure::TxFailed`].
+    pub fn succeeded(self) -> Result<Self> {
+        if self.status == "SUCCESS" {
+            return Ok(self);
+        }
+        bail!(Failure::TxFailed(format!(
+            "transaction {} is in block {} but its result is {}",
+            self.tx_hash, self.block_height, self.status
+        )))
+    }
+}
+
+/// What a transaction reports while it runs: progress, and the moment the
+/// node took it (see [`Submission`]).
+pub struct Hooks<'a> {
+    pub report: &'a mut dyn FnMut(Progress<'_>),
+    pub on_submit: &'a mut dyn FnMut(&Submission<'_>) -> Result<()>,
 }
 
 /// A DUST registration that landed.
@@ -270,6 +301,17 @@ pub enum Outcome {
         timings: Timings,
     },
     AlreadyNotarized,
+    /// The same commitment landed first, from another transaction, after
+    /// the membership check: the notarization exists (in `winner_*`). Ours
+    /// failed on-chain (its fee was paid) or was refused by the node.
+    LostRace {
+        winner_tx: String,
+        block_height: i64,
+        block_time_ms: i64,
+        ours: Option<String>,
+        /// Our fee as the indexer reports it, if ours landed.
+        our_fee_reported: Option<String>,
+    },
 }
 
 /// Where a notarization is, after the sync. `Submitted` comes as soon as the
@@ -314,6 +356,10 @@ pub struct Wallet {
     last_event: Option<u64>,
     events: usize,
     night: night::NightUtxos,
+    /// Transactions in flight and the DUST they spend.
+    bookings: Vec<persist::Booking>,
+    /// Where the state is kept between runs (`None`: in memory only).
+    file: Option<persist::WalletFile>,
 }
 
 impl std::fmt::Debug for Wallet {
@@ -342,6 +388,10 @@ pub struct Snapshot {
     pub tip_height: u64,
     /// DUST events applied in all.
     pub events: usize,
+    /// Why the DUST couldn't be rebuilt, if it couldn't (the DUST is then
+    /// empty): a transaction that needs DUST fails with this; one that pays
+    /// for itself (a first DUST registration) still works.
+    pub dust_unavailable: Option<String>,
 }
 
 impl Snapshot {
@@ -351,7 +401,23 @@ impl Snapshot {
     }
 }
 
+/// Where wallets of `network_id` keep their state under Metis's data dir.
+pub fn state_dir(data_dir: &std::path::Path, network_id: &str) -> std::path::PathBuf {
+    data_dir.join("midnight").join(network_id)
+}
+
+/// What `send` hands back right after the node took a transaction, so its
+/// DUST can be marked as spent before the wallet's lock is released.
+pub struct Submission<'a> {
+    pub tx_hash: &'a str,
+    pub ttl: Timestamp,
+    pub spent: &'a [tx::Spent],
+    /// The ledger's `pending_until` for those outputs.
+    pub pending_until: Timestamp,
+}
+
 impl Wallet {
+    /// A wallet kept in memory only.
     pub fn new(seed: &[u8; 32], network_id: &str) -> Result<Self> {
         Ok(Self {
             keys: keys::Keys::derive(seed)?,
@@ -360,7 +426,25 @@ impl Wallet {
             last_event: None,
             events: 0,
             night: night::NightUtxos::default(),
+            bookings: vec![],
+            file: None,
         })
+    }
+
+    /// A wallet whose state is kept in `dir` between runs (see [`persist`]).
+    pub fn with_state_dir(
+        seed: &[u8; 32],
+        network_id: &str,
+        dir: &std::path::Path,
+    ) -> Result<Self> {
+        let mut w = Self::new(seed, network_id)?;
+        w.file = Some(persist::WalletFile::new(dir, &w.address()?));
+        Ok(w)
+    }
+
+    /// The state file, if kept.
+    pub fn file(&self) -> Option<&persist::WalletFile> {
+        self.file.as_ref()
     }
 
     /// The bech32m NIGHT address.
@@ -368,9 +452,70 @@ impl Wallet {
         self.keys.night_address(&self.network_id)
     }
 
-    /// Catch up with the chain: the tip, its ledger parameters, the NIGHT
-    /// transactions and the DUST events since the last sync.
+    fn identity(&self) -> Result<persist::Identity> {
+        let mut dust_public = Vec::new();
+        midnight_serialize::Serializable::serialize(&self.keys.dust_public(), &mut dust_public)?;
+        Ok(persist::Identity {
+            network_id: self.network_id.clone(),
+            address: self.address()?,
+            dust_public: to_hex(&dust_public),
+        })
+    }
+
+    /// Take the saved state (another process may have changed it). A file
+    /// that's missing or unusable leaves the state in memory as it is.
+    fn reload(&mut self) -> Result<()> {
+        let Some(file) = &self.file else {
+            return Ok(());
+        };
+        if let Some(saved) = file.load(&self.identity()?) {
+            self.dust = saved.dust.map(|state| tx::Dust {
+                secret: self.keys.dust_secret.clone(),
+                state,
+            });
+            self.last_event = saved.last_event;
+            self.events = saved.events;
+            self.night = saved.night;
+            self.bookings = saved.bookings;
+        }
+        Ok(())
+    }
+
+    fn save(&self) -> Result<()> {
+        let Some(file) = &self.file else {
+            return Ok(());
+        };
+        file.save(
+            &self.identity()?,
+            &persist::Saved {
+                dust: self.dust.as_ref().map(|d| d.state.clone()),
+                last_event: self.last_event,
+                events: self.events,
+                night: self.night.clone(),
+                bookings: self.bookings.clone(),
+            },
+        )
+    }
+
+    /// Wait for the wallet's lock (no-op in memory). Hold it across
+    /// [`Wallet::sync_locked`] and, for a transaction, until
+    /// [`Wallet::record_submission`].
+    pub fn lock(&self) -> Result<Option<persist::Held>> {
+        self.file.as_ref().map(|f| f.lock()).transpose()
+    }
+
+    /// Catch up with the chain under the wallet's lock: see [`Wallet::sync_locked`].
     pub fn sync(&mut self, indexer: &chain::Indexer) -> Result<Snapshot> {
+        let _held = self.lock()?;
+        self.sync_locked(indexer)
+    }
+
+    /// Catch up with the chain: the saved state, then the tip, its ledger
+    /// parameters, the NIGHT transactions and the DUST events since, and the
+    /// transactions in flight (a failed or expired one gives its DUST back).
+    /// Saves the result. The caller holds the lock.
+    pub fn sync_locked(&mut self, indexer: &chain::Indexer) -> Result<Snapshot> {
+        self.reload()?;
         let address = self.address()?;
         let mut night = self.night.clone();
         for event in indexer.unshielded_transactions(
@@ -392,16 +537,59 @@ impl Wallet {
         let mut events = indexer.dust_events(from, Duration::from_secs(5))?;
         // The subscription starts at `from` itself, which was applied already.
         events.retain(|(id, _)| self.last_event.is_none_or(|last| *id > last));
-        let dust = match &self.dust {
-            Some(d) => d.apply(&events, now)?,
-            None => tx::Dust::replay(self.keys.dust_secret.clone(), &params, &events, now)?,
+        let replayed = match &self.dust {
+            Some(d) => d.apply(&events, now),
+            None => tx::Dust::replay(self.keys.dust_secret.clone(), &params, &events, now),
         };
+        let (mut dust, dust_unavailable) = match replayed {
+            Ok(d) => (d, None),
+            Err(e) if matches!(failure(&e), Some(Failure::DustHistory(_))) => {
+                log::warn!("{e:#}");
+                // Nothing applied: keep no DUST state, so the next sync tries
+                // again from the start.
+                events.clear();
+                self.dust = None;
+                self.last_event = None;
+                self.events = 0;
+                let empty = tx::Dust::replay(self.keys.dust_secret.clone(), &params, &[], now)?;
+                (empty, Some(format!("{e:#}")))
+            }
+            Err(e) => return Err(e),
+        };
+        let mut kept = Vec::new();
+        for booking in std::mem::take(&mut self.bookings) {
+            let hash =
+                crate::notary::from_hex32(&booking.tx_hash).context("a booked transaction hash")?;
+            match indexer.transaction(&hash)? {
+                Some(found) if found.status == "FAILURE" => {
+                    let n = dust.put_back(&booking.spent)?;
+                    log::info!(
+                        "transaction {} failed: {n} DUST output(s) are spendable again",
+                        booking.tx_hash
+                    );
+                }
+                // Its DUST spends were applied: the replay removes them.
+                Some(_) => {}
+                None if now > booking.ttl => {
+                    let n = dust.put_back(&booking.spent)?;
+                    log::info!(
+                        "transaction {} expired unseen: {n} DUST output(s) are spendable again",
+                        booking.tx_hash
+                    );
+                }
+                None => kept.push(booking),
+            }
+        }
+        self.bookings = kept;
         if let Some((id, _)) = events.last() {
             self.last_event = Some(*id);
         }
         self.events += events.len();
-        self.dust = Some(dust.clone());
+        if dust_unavailable.is_none() {
+            self.dust = Some(dust.clone());
+        }
         self.night = night.clone();
+        self.save()?;
         Ok(Snapshot {
             address,
             dust,
@@ -413,14 +601,113 @@ impl Wallet {
             now,
             tip_height: tip.height,
             events: self.events,
+            dust_unavailable,
         })
     }
+
+    /// The node took a transaction: mark its DUST as spent and book it, then
+    /// save. The caller still holds the lock taken for the sync.
+    pub fn record_submission(&mut self, sub: &Submission<'_>) -> Result<()> {
+        self.reload()?;
+        if sub.spent.is_empty() {
+            return Ok(());
+        }
+        if let Some(dust) = &mut self.dust {
+            dust.mark_pending(sub.spent, sub.pending_until)?;
+        }
+        self.bookings.push(persist::Booking {
+            tx_hash: sub.tx_hash.to_string(),
+            ttl: sub.ttl,
+            spent: sub.spent.to_vec(),
+        });
+        self.save()
+    }
+}
+
+/// Run a transaction under the wallet's lock: sync, then `op` with the
+/// snapshot and a hook to call as soon as the node took the transaction
+/// (it books the DUST spent and releases the lock). If `op` lacks DUST
+/// while some of the wallet's DUST is booked by a transaction in flight
+/// (another process's, say), wait for that one and try again, for up to
+/// three minutes. If the node refused a call built on a contract state
+/// that changed meanwhile (no fee), build it again, twice at most.
+pub fn locked<R>(
+    wallet: &std::sync::Mutex<Wallet>,
+    indexer: &chain::Indexer,
+    mut op: impl FnMut(&Snapshot, &mut dyn FnMut(&Submission<'_>) -> Result<()>) -> Result<R>,
+) -> Result<R> {
+    fn guard(w: &std::sync::Mutex<Wallet>) -> std::sync::MutexGuard<'_, Wallet> {
+        w.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    let file = guard(wallet).file().cloned();
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let mut rebuilt = 0;
+    loop {
+        let mut held = file.as_ref().map(|f| f.lock()).transpose()?;
+        let snapshot = guard(wallet).sync_locked(indexer)?;
+        let mut on_submit = |sub: &Submission<'_>| {
+            let result = guard(wallet).record_submission(sub);
+            held = None;
+            result
+        };
+        let result = op(&snapshot, &mut on_submit);
+        let short = matches!(&result, Err(e) if matches!(failure(e), Some(Failure::NoDust { .. })))
+            && snapshot.dust.has_pending();
+        let stale = matches!(&result, Err(e) if stale_transcript(e));
+        if !(short || stale) || Instant::now() >= deadline || (stale && rebuilt == 2) {
+            return result;
+        }
+        drop(result);
+        if stale {
+            // Refused before landing, so no fee: build it again on the
+            // contract's new state.
+            rebuilt += 1;
+            log::info!("the contract changed while the call was built; building it again");
+        } else {
+            log::info!(
+                "the wallet's free DUST is short while a transaction of it is in flight; waiting for it"
+            );
+        }
+        std::thread::sleep(Duration::from_secs(if stale { 1 } else { 5 }));
+    }
+}
+
+/// The dev config's wallet, with its state kept if `state_dir` is set.
+fn config_wallet(config: &Config) -> Result<std::sync::Mutex<Wallet>> {
+    let w = match &config.state_dir {
+        Some(dir) => Wallet::with_state_dir(&config.seed, &config.endpoints.network_id, dir)?,
+        None => Wallet::new(&config.seed, &config.endpoints.network_id)?,
+    };
+    Ok(std::sync::Mutex::new(w))
+}
+
+/// Run `op` like [`locked`] for a dev-config command, with progress lines.
+fn config_send<R>(
+    config: &Config,
+    mut say: impl FnMut(&str),
+    mut op: impl FnMut(&Snapshot, &mut Hooks<'_>) -> Result<R>,
+) -> Result<R> {
+    let indexer = config.endpoints.indexer()?;
+    let wallet = config_wallet(config)?;
+    locked(&wallet, &indexer, |s, on_submit| {
+        let mut report = |p: Progress<'_>| say(p.line);
+        op(
+            s,
+            &mut Hooks {
+                report: &mut report,
+                on_submit,
+            },
+        )
+    })
 }
 
 /// Milestones 1 and 2: the address and the DUST balance, from the chain.
 pub fn wallet(config: &Config) -> Result<WalletView> {
     let indexer = config.endpoints.indexer()?;
-    let mut wallet = Wallet::new(&config.seed, &config.endpoints.network_id)?;
+    let wallet = config_wallet(config)?;
+    let mut wallet = wallet
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let s = wallet.sync(&indexer)?;
     let mut dust_public = Vec::new();
     midnight_serialize::Serializable::serialize(&wallet.keys.dust_public(), &mut dust_public)?;
@@ -438,19 +725,17 @@ pub fn wallet(config: &Config) -> Result<WalletView> {
 }
 
 /// Register the wallet's NIGHT for DUST, for `--native --register-dust`.
-pub fn register(config: &Config, mut say: impl FnMut(&str)) -> Result<Registered> {
-    let indexer = config.endpoints.indexer()?;
-    let mut wallet = Wallet::new(&config.seed, &config.endpoints.network_id)?;
-    let s = wallet.sync(&indexer)?;
-    register_synced(&s, &config.endpoints, |p| say(p.line))
+pub fn register(config: &Config, say: impl FnMut(&str)) -> Result<Registered> {
+    config_send(config, say, |s, hooks| {
+        register_synced(s, &config.endpoints, hooks)
+    })
 }
 
 /// Deploy a notary contract, for `--native --deploy`.
-pub fn deploy(config: &Config, mut say: impl FnMut(&str)) -> Result<Deployed> {
-    let indexer = config.endpoints.indexer()?;
-    let mut wallet = Wallet::new(&config.seed, &config.endpoints.network_id)?;
-    let s = wallet.sync(&indexer)?;
-    deploy_synced(&s, &config.endpoints, |p| say(p.line))
+pub fn deploy(config: &Config, say: impl FnMut(&str)) -> Result<Deployed> {
+    config_send(config, say, |s, hooks| {
+        deploy_synced(s, &config.endpoints, hooks)
+    })
 }
 
 /// A notary contract that landed.
@@ -468,14 +753,14 @@ pub struct Deployed {
 pub fn deploy_synced(
     s: &Snapshot,
     endpoints: &Endpoints,
-    mut report: impl FnMut(Progress<'_>),
+    hooks: &mut Hooks<'_>,
 ) -> Result<Deployed> {
     let t = Instant::now();
     let mut rng = StdRng::from_entropy();
     let ttl = s.now + s.params.global_ttl;
     let (stx, address) = tx::deploy(&mut rng, &endpoints.network_id, ttl)?;
     let address = to_hex(&address.0.0);
-    report(Progress {
+    (hooks.report)(Progress {
         step: None,
         line: &format!(
             "deploying a notary contract at {address} (immutable: no maintenance authority)"
@@ -489,15 +774,7 @@ pub fn deploy_synced(
     // The ledger's size estimate for an unproven deploy comes out slightly
     // low (by about 0.1% of the fee on the devnet), which cost a second
     // proof every time: pay 0.5% more up front.
-    let landed = send(
-        &stx,
-        s,
-        endpoints,
-        &mut tx::unsigned,
-        timings,
-        5,
-        &mut report,
-    )?;
+    let landed = send(&stx, s, endpoints, &mut tx::unsigned, timings, 5, hooks)?.succeeded()?;
     let indexer = endpoints.indexer()?;
     let deadline = Instant::now() + Duration::from_secs(30);
     let state = loop {
@@ -512,7 +789,7 @@ pub fn deploy_synced(
         std::thread::sleep(Duration::from_millis(500));
     };
     tx::notarize_operation(&tx::decode_contract_state(&state)?)?;
-    report(Progress {
+    (hooks.report)(Progress {
         step: None,
         line: &format!("the indexer knows the notary contract {address}"),
     });
@@ -523,12 +800,11 @@ pub fn deploy_synced(
 pub fn transfer(
     config: &Config,
     request: &TransferRequest,
-    mut say: impl FnMut(&str),
+    say: impl FnMut(&str),
 ) -> Result<Landed> {
-    let indexer = config.endpoints.indexer()?;
-    let mut wallet = Wallet::new(&config.seed, &config.endpoints.network_id)?;
-    let s = wallet.sync(&indexer)?;
-    transfer_synced(&s, &config.endpoints, request, |p| say(p.line))
+    config_send(config, say, |s, hooks| {
+        transfer_synced(s, &config.endpoints, request, hooks)
+    })
 }
 
 /// Register every unregistered NIGHT output of the wallet for DUST, to the
@@ -541,7 +817,7 @@ pub fn transfer(
 pub fn register_synced(
     s: &Snapshot,
     endpoints: &Endpoints,
-    mut report: impl FnMut(Progress<'_>),
+    hooks: &mut Hooks<'_>,
 ) -> Result<Registered> {
     let t = Instant::now();
     let dust_params = &s.params.dust;
@@ -579,7 +855,7 @@ pub fn register_synced(
             },
         );
     }
-    report(Progress {
+    (hooks.report)(Progress {
         step: None,
         line: &format!(
             "registering {utxos} NIGHT output(s) ({} STAR) for DUST; the fee may use {} SPECK of \
@@ -597,7 +873,7 @@ pub fn register_synced(
         build_ms: t.elapsed().as_millis(),
         ..Timings::default()
     };
-    let landed = send(&stx, s, endpoints, &mut sign, timings, 0, &mut report)?;
+    let landed = send(&stx, s, endpoints, &mut sign, timings, 0, hooks)?.succeeded()?;
     Ok(Registered {
         utxos,
         allow_fee_payment: plan.allow_fee_payment,
@@ -612,7 +888,7 @@ pub fn transfer_synced(
     s: &Snapshot,
     endpoints: &Endpoints,
     request: &TransferRequest,
-    mut report: impl FnMut(Progress<'_>),
+    hooks: &mut Hooks<'_>,
 ) -> Result<Landed> {
     let t = Instant::now();
     let to = keys::parse_address(&request.to, &endpoints.network_id)?;
@@ -630,7 +906,7 @@ pub fn transfer_synced(
     )?;
     let key = s.night_key.clone();
     let mut sign = |t: tx::Unproven| tx::sign(t, &key, &mut rng);
-    report(Progress {
+    (hooks.report)(Progress {
         step: None,
         line: &format!(
             "sending {} STAR to {} from {} NIGHT output(s)",
@@ -643,13 +919,15 @@ pub fn transfer_synced(
         build_ms: t.elapsed().as_millis(),
         ..Timings::default()
     };
-    send(&stx, s, endpoints, &mut sign, timings, 0, &mut report)
+    send(&stx, s, endpoints, &mut sign, timings, 0, hooks)?.succeeded()
 }
 
 /// Pay `stx`'s fee with DUST, sign it (`sign`, on every candidate), prove,
-/// seal, submit, and wait for its block. `timings` has the time spent so far.
-/// `pad_permille` pays that much more DUST than the estimate, for
-/// transactions whose estimate is known to come out short.
+/// seal, check the node's runtime, submit, book the DUST spent
+/// (`hooks.on_submit`), and wait for its block. `timings` has the time spent
+/// so far. `pad_permille` pays that much more DUST than the estimate, for
+/// transactions whose estimate is known to come out short. A transaction
+/// that lands without succeeding is returned too ([`Landed::status`]).
 fn send(
     stx: &tx::Stx,
     s: &Snapshot,
@@ -657,14 +935,22 @@ fn send(
     sign: tx::Signer<'_>,
     mut timings: Timings,
     pad_permille: u128,
-    report: &mut dyn FnMut(Progress<'_>),
+    hooks: &mut Hooks<'_>,
 ) -> Result<Landed> {
+    let report = &mut *hooks.report;
     let mut say = |step: Option<Step>, line: &str| report(Progress { step, line });
     let indexer = endpoints.indexer()?;
     let mut rng = StdRng::from_entropy();
 
     let t = Instant::now();
-    let mut paid = tx::pay_fees(stx, &s.dust, &s.params, s.now, 0, sign)?;
+    let mut paid = tx::pay_fees(stx, &s.dust, &s.params, s.now, 0, sign).map_err(|e| {
+        match (&s.dust_unavailable, failure(&e)) {
+            (Some(why), Some(Failure::NoDust { .. })) => anyhow!(Failure::DustHistory(format!(
+                "this transaction needs DUST, and the wallet's DUST can't be rebuilt: {why}"
+            ))),
+            _ => e,
+        }
+    })?;
     if pad_permille > 0 && paid.dust_spends > 0 {
         let extra = paid.dust_paid + paid.fee * pad_permille / 1000;
         paid = tx::pay_fees(stx, &s.dust, &s.params, s.now, extra, sign)?;
@@ -739,8 +1025,19 @@ fn send(
     );
 
     let t = Instant::now();
+    chain::check_runtime(&endpoints.node_url)?;
     let extrinsic = chain::submit(&endpoints.node_url, &bytes)?;
     timings.submit_ms = t.elapsed().as_millis();
+    // Book the DUST this spends before anything else can pick it (another
+    // process waits for the wallet's lock until this returns).
+    if let Err(e) = (hooks.on_submit)(&Submission {
+        tx_hash: &tx_hash,
+        ttl: s.now + s.params.global_ttl,
+        spent: &paid.spent,
+        pending_until: s.now + s.params.dust.dust_grace_period,
+    }) {
+        log::warn!("couldn't save the DUST spent by {tx_hash}: {e:#}");
+    }
     say(
         Some(Step::Submitted {
             tx_hash: tx_hash.clone(),
@@ -760,19 +1057,23 @@ fn send(
         std::thread::sleep(Duration::from_millis(500));
     };
     timings.inclusion_ms = t.elapsed().as_millis();
-    if included.status != "SUCCESS" {
-        bail!(Failure::TxFailed(format!(
-            "transaction {tx_hash} is in block {} but its result is {}",
-            included.block_height, included.status
-        )));
+    if included.status == "SUCCESS" {
+        say(
+            Some(Step::Included),
+            &format!(
+                "in block {} after {} ms",
+                included.block_height, timings.inclusion_ms
+            ),
+        );
+    } else {
+        say(
+            None,
+            &format!(
+                "in block {} after {} ms, but its result is {}",
+                included.block_height, timings.inclusion_ms, included.status
+            ),
+        );
     }
-    say(
-        Some(Step::Included),
-        &format!(
-            "in block {} after {} ms",
-            included.block_height, timings.inclusion_ms
-        ),
-    );
     Ok(Landed {
         tx_hash,
         block_height: included.block_height,
@@ -780,6 +1081,7 @@ fn send(
         fee,
         fee_reported: included.fee,
         timings,
+        status: included.status,
     })
 }
 
@@ -789,16 +1091,13 @@ pub fn notarize(
     commitment: [u8; 32],
     mut say: impl FnMut(&str),
 ) -> Result<Outcome> {
-    let t = Instant::now();
-    let indexer = config.endpoints.indexer()?;
-    let mut wallet = Wallet::new(&config.seed, &config.endpoints.network_id)?;
-    let s = wallet.sync(&indexer)?;
-    let sync_ms = t.elapsed().as_millis();
     let contract = config
         .contract
         .context("the dev config has no contractAddress")?;
-    notarize_synced(&s, &config.endpoints, contract, commitment, sync_ms, |p| {
-        say(p.line)
+    let t = Instant::now();
+    config_send(config, &mut say, |s, hooks| {
+        let sync_ms = t.elapsed().as_millis();
+        notarize_synced(s, &config.endpoints, contract, commitment, sync_ms, hooks)
     })
 }
 
@@ -811,8 +1110,9 @@ pub fn notarize_synced(
     contract: [u8; 32],
     commitment: [u8; 32],
     sync_ms: u128,
-    mut report: impl FnMut(Progress<'_>),
+    hooks: &mut Hooks<'_>,
 ) -> Result<Outcome> {
+    let report = &mut *hooks.report;
     let mut say = |step: Option<Step>, line: &str| report(Progress { step, line });
     let mut timings = Timings {
         sync_ms,
@@ -862,15 +1162,68 @@ pub fn notarize_synced(
     )?;
     timings.build_ms = t.elapsed().as_millis();
     // No NIGHT is spent and nothing is registered: nothing to sign.
-    let landed = send(
-        &call,
-        s,
-        endpoints,
-        &mut tx::unsigned,
-        timings,
-        0,
-        &mut report,
-    )?;
+    let sent = send(&call, s, endpoints, &mut tx::unsigned, timings, 0, hooks);
+    if let Err(e) = &sent
+        && stale_transcript(e)
+    {
+        // Built on a state another call changes (it may still be waiting
+        // for its block): wait until the contract's state moves on, so the
+        // race check below and a rebuild (by `locked`) see it.
+        let deadline = Instant::now() + Duration::from_secs(90);
+        while Instant::now() < deadline
+            && indexer.contract_state(&address)?.as_deref() == Some(&state_bytes[..])
+        {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+    // Lost a race? The same commitment may have landed from another
+    // transaction after the membership check above: ours then fails
+    // on-chain (fee paid) or is refused by the node (no fee).
+    let (ours, our_fee, upto) = match &sent {
+        Ok(l) if l.status == "SUCCESS" => (None, None, 0),
+        Ok(l) => (
+            Some(l.tx_hash.clone()),
+            l.fee_reported.clone(),
+            l.block_height,
+        ),
+        Err(e) if matches!(failure(e), Some(Failure::Rejected(_))) => {
+            (None, None, indexer.tip()?.height as i64)
+        }
+        Err(_) => (None, None, 0),
+    };
+    if upto > 0
+        && let Some((winner_tx, block_height, block_time_ms)) = race_winner(
+            &indexer,
+            &address,
+            &commitment,
+            s.tip_height as i64 + 1,
+            upto,
+        )?
+    {
+        (hooks.report)(Progress {
+            step: None,
+            line: &format!(
+                "the same commitment landed first, in transaction {winner_tx} (block \
+                 {block_height}){}",
+                match (&ours, &our_fee) {
+                    (Some(tx), fee) => format!(
+                        "; ours ({tx}) failed on-chain and its fee was still paid ({} SPECK by \
+                         the indexer)",
+                        fee.as_deref().unwrap_or("?")
+                    ),
+                    (None, _) => "; the node refused ours, so no fee was paid".into(),
+                }
+            ),
+        });
+        return Ok(Outcome::LostRace {
+            winner_tx,
+            block_height,
+            block_time_ms,
+            ours,
+            our_fee_reported: our_fee,
+        });
+    }
+    let landed = sent?.succeeded()?;
     Ok(Outcome::Included {
         tx_hash: landed.tx_hash,
         block_height: landed.block_height,
@@ -879,6 +1232,41 @@ pub fn notarize_synced(
         fee_reported: landed.fee_reported,
         timings: landed.timings,
     })
+}
+
+/// The node refused a call because its transcript no longer fits the
+/// contract's state (`Custom error: 104`): built on a state another call
+/// changed before ours was applied (see `tx::concurrent_budget`).
+fn stale_transcript(e: &anyhow::Error) -> bool {
+    matches!(failure(e), Some(Failure::Rejected(why)) if why.contains("Custom error: 104"))
+}
+
+/// The transaction that put `commitment` into the contract's state, found
+/// among its actions in blocks `from..=to`: the first one whose state (at
+/// the end of its block) holds it.
+fn race_winner(
+    indexer: &chain::Indexer,
+    address: &str,
+    commitment: &[u8; 32],
+    from: i64,
+    to: i64,
+) -> Result<Option<(String, i64, i64)>> {
+    // Keep it bounded: a race is a matter of a few blocks.
+    for height in from.max(to - 50)..=to {
+        let Some(action) = indexer.contract_action_at(address, height)? else {
+            continue;
+        };
+        let holds = crate::indexer::commitment_in_state(&action.state, commitment)
+            .map_err(|e| anyhow!("can't read the contract state: {e}"))?;
+        if holds {
+            return Ok(Some((
+                action.tx_hash,
+                action.block_height,
+                action.block_time_ms,
+            )));
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -894,6 +1282,72 @@ mod tests {
             "contractAddress": format!("0x{}", "AB".repeat(32)),
             "seed": "5e".repeat(32),
         })
+    }
+
+    /// Live, read-only (B3 groundwork): a full DUST sync of a Preview
+    /// wallet, the size of its saved state, then a resumed sync as a new
+    /// process would do it, and the node's runtime guard. Nothing is sent.
+    /// `METIS_PREVIEW_WALLET=<wallets file with key P> cargo test --release
+    /// -- --ignored preview_sync_timing --nocapture`. The seed isn't printed.
+    #[test]
+    #[ignore = "needs the internet and METIS_PREVIEW_WALLET"]
+    fn preview_sync_timing() {
+        let path = std::env::var("METIS_PREVIEW_WALLET").expect("METIS_PREVIEW_WALLET");
+        let file: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let seed = keys::parse_seed(file["P"]["seed"].as_str().unwrap()).unwrap();
+        let dir = std::env::temp_dir().join(format!("metis-preview-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let indexer =
+            chain::Indexer::new("https://indexer.preview.midnight.network/api/v4/graphql").unwrap();
+
+        let t = Instant::now();
+        chain::check_runtime("wss://rpc.preview.midnight.network").unwrap();
+        eprintln!("runtime guard: ok in {} ms", t.elapsed().as_millis());
+
+        let t = Instant::now();
+        let mut fresh = Wallet::with_state_dir(&seed, "preview", &dir).unwrap();
+        let s = match fresh.sync(&indexer) {
+            Ok(s) => s,
+            Err(e) => {
+                // Seen on 2026-11-20: Preview's DUST history starts with
+                // ledger 8 events, which ledger 9's crate can't decode.
+                eprintln!(
+                    "fresh sync stopped after {} ms: {e:#}",
+                    t.elapsed().as_millis()
+                );
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+        };
+        let fresh_ms = t.elapsed().as_millis();
+        let state = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .find(|e| e.file_name().to_string_lossy().ends_with(".json"))
+            .unwrap();
+        let size = state.metadata().unwrap().len();
+        eprintln!(
+            "fresh sync: {fresh_ms} ms, {} DUST events, tip {}, wallet {}, NIGHT {} STAR, DUST {} SPECK; \
+             saved state {size} bytes",
+            s.events,
+            s.tip_height,
+            s.address,
+            s.night.balance(),
+            s.dust_balance()
+        );
+
+        let t = Instant::now();
+        let mut resumed = Wallet::with_state_dir(&seed, "preview", &dir).unwrap();
+        let r = resumed.sync(&indexer).unwrap();
+        eprintln!(
+            "resumed sync (new wallet from the file): {} ms, {} DUST events in all, tip {}",
+            t.elapsed().as_millis(),
+            r.events,
+            r.tip_height
+        );
+        assert!(r.events >= s.events);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
