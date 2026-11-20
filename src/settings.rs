@@ -1,9 +1,8 @@
 //! User preferences.
 //!
-//! Mirrors Planify's GSettings schema (`io.github.alainm23.planify.gschema.xml`)
-//! and the pages of its Preferences dialog. Values persist as JSON in
+//! Follows the pages of the Preferences dialog. Values persist as JSON in
 //! `$XDG_CONFIG_HOME/metis/settings.json`; unknown or missing keys fall back to
-//! Planify's defaults.
+//! the defaults.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -55,7 +54,7 @@ pub enum NewTaskPosition {
     End,
 }
 
-/// Planify's "Automatic reminders" choices, in minutes before the due time.
+/// "Automatic reminders" choices, in minutes before the due time.
 pub const AUTO_REMINDER_CHOICES: [(&str, i64); 7] = [
     ("At due time", 0),
     ("10 minutes before", 10),
@@ -149,10 +148,10 @@ pub struct Settings {
 
     // Sidebar
     pub show_tasks_count: bool,
-    /// Sidebar width in px (Planify: `pane-position`).
+    /// Sidebar width in px.
     pub pane_position: f32,
     pub filters_list_view: bool,
-    /// Visible views, in display order (Planify: `views-order-visible`).
+    /// Visible views, in display order.
     pub views_order_visible: Vec<String>,
 
     // Appearance
@@ -177,7 +176,7 @@ pub struct Settings {
     pub backup_folder: Option<String>,
     pub backup_last_date: Option<String>,
 
-    // Summary & Productivity (Planify: daily/weekly-task-goal)
+    // Summary & Productivity: daily/weekly task goals
     pub daily_task_goal: u32,
     pub weekly_task_goal: u32,
 

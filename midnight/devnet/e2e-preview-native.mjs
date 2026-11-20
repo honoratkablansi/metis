@@ -102,9 +102,9 @@ function metis(bin, args, extra = {}) {
 }
 
 async function addTask(bin, content) {
-  const planify = join(tmp, `planify-${Date.now()}.json`);
+  const backupFile = join(tmp, `import-${Date.now()}.json`);
   writeFileSync(
-    planify,
+    backupFile,
     JSON.stringify({
       version: '2.0',
       date: new Date().toISOString(),
@@ -114,7 +114,7 @@ async function addTask(bin, content) {
       items: [{ id: `i${Date.now()}`, content, description: 'Notarized on Midnight Preview by the built-in wallet.', project_id: 'p1', priority: 1, child_order: 1 }],
     }),
   );
-  if (metis(bin, ['import-planify', '--skip-existing', planify]).code !== 0) die('import-planify failed');
+  if (metis(bin, ['import', '--skip-existing', backupFile]).code !== 0) die('import failed');
   const { DatabaseSync } = await import('node:sqlite');
   const db = new DatabaseSync(join(data, 'metis.db'), { readOnly: true });
   const row = db.prepare('SELECT id FROM items WHERE content = ?').get(content);

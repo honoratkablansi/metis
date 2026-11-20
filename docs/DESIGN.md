@@ -62,7 +62,7 @@ Items marked ✅ are built and were checked by hand in a headless session. ⏳ m
 ```
 src/
   main.rs          app init, assets + fonts, gpui-component init, Root window
-  cli.rs           command line: import-planify, restore, backup, verify-proof, notarize
+  cli.rs           command line: import, restore, backup, verify-proof, notarize
   notary.rs        Notarize: canonical snapshots, commitments, proof files, offline checks
   indexer.rs       Notarize: indexer GraphQL lookup, contract state decoding, on-chain checks
   sidecar.rs       Notarize: JSON-RPC client for the Node sidecar (overlapping calls, notifications)
@@ -158,7 +158,7 @@ Laid out like Planify's board. Per project (and Inbox), toggled with the header 
   - a footer with **Project → Section** (click to change), a ↳ marker naming the parent when adding a sub-task, and the blue **send** button (or Enter).
   
   Toolbar choices (`QuickDraft`) win over what's parsed from the typed text. Description, pin, deadline and reminder are applied after the task is created. With "Keep Task Properties", the draft survives "Keep Adding".
-- Other modals: **Quick Find**, **New Project/Section**, **Keyboard Shortcuts**, **About**, **Summary & Productivity**, **Restore Backup** and **Import from Planify** confirmations.
+- Other modals: **Quick Find**, **New Project/Section**, **Keyboard Shortcuts**, **About**, **Summary & Productivity**, **Restore Backup** and **Import from Another App** confirmations.
 - **Toasts:** completion (with Undo, if enabled), errors (8 s), reminders (15 s), others (4 s). Each toast has an id, so an older timer never closes a newer toast.
 - **Selection bar** while tasks are multi-selected (§4.6).
 
@@ -260,7 +260,7 @@ Opened from the status bar goal chip, the ☰/View menu, or ⋮. It shows **Toda
 - **Backups:** JSON, **format v2** (adds due times, reminders, view style, provenance, deadlines, attachments). Automatic daily on first launch, plus manual. Pruned to "Backups to Keep".
 - **Restore** replaces **all** tasks, so it always asks first. It accepts **Metis backups and Planify backups or databases** (`import::restore_from_planify`: clear everything, keep an empty Inbox, import the Planify data; on failure the previous data is put back from an in-memory snapshot). For a Planify file the dialog offers **Cancel**, **Import Instead** (keep current data and add the backup, with the replace/skip choice) and **Restore**. Restore is refused if the safety backup can't be written. In the app, a confirmation previews the backup's counts. On the command line, `metis restore` asks "This replaces all N existing tasks…? [y/N]" (`--yes` skips the question, and without a terminal `--yes` is required). Works from any listed backup or a file (v1 and v2). A **safety backup** of the current data is written first.
 - **Backup files never overwrite each other.** Names are `metis-backup-YYYYMMDD-HHMMSS[-N].json`, created exclusively, so two backups in the same second get `-2`, `-3`, and so on. Lists and pruning sort by modification time. One transaction with a foreign-key check, so a bad file changes nothing.
-- **Import from Planify** (`src/import.rs`). It only **adds** data, and a **safety backup** of the current data is written first (in the app and on the command line). Ways in:
+- **Import from Another App** (`src/import.rs`; the app is named only in `EXTERNAL_APP_ID`, which locates its data folder). It only **adds** data, and a **safety backup** of the current data is written first (in the app and on the command line). Ways in:
 
   | Route | Notes |
   |---|---|
@@ -268,7 +268,7 @@ Opened from the status bar goal chip, the ☰/View menu, or ⋮. It shows **Toda
   | Backups page: **Planify's backup files** | Listed automatically from Planify's `backups/` folder, newest first, with date and task/project counts. Empty ones are disabled. |
   | Backups page: **Choose File…** | Any Planify backup `.json` or `database.db` anywhere on disk (uses the desktop file-picker portal) |
   | **Drag & drop** onto the window | Planify file → import confirmation. Metis backup → restore confirmation. Anything else → a message. |
-  | **Command line** | `metis import-planify [--dry-run] [--replace\|--skip-existing] <file>...` (no window or portal needed). Refuses Metis backups and points to `metis restore`. |
+  | **Command line** | `metis import [--dry-run] [--replace\|--skip-existing] <file>...` (no window or portal needed). Refuses Metis backups and points to `metis restore`. |
 
   Every route previews first (`import::plan`): new tasks, projects and sections, and how many tasks **already exist** and how many of those **differ** from the backup. Empty backups are refused.
 
@@ -317,7 +317,7 @@ A 480×640 dialog with a list of pages and back/close buttons. Rows use gpui-com
 | | Use System Accent Color | ⏳ saved only |
 | **Calendar Events** | Show Calendar Events | placeholder |
 | **Quick Add** | Save Last Selected Project, Keep Adding, Keep Task Properties | ✅ |
-| **Backups** | Automatic Daily Backup, Backups to Keep, Location, Create Backup Now, **Restore** (per backup / from file), **Import from Planify** (detected database, Planify's backup files, any file, or drag & drop) | ✅ |
+| **Backups** | Automatic Daily Backup, Backups to Keep, Location, Create Backup Now, **Restore** (per backup / from file), **Import from Another App** (detected database, its backup files, any file, or drag & drop) | ✅ |
 
 Summary & Productivity goals (`daily_task_goal`, `weekly_task_goal`) are edited in that dialog, as in Planify.
 
@@ -354,7 +354,7 @@ Root (gpui-component) ── Workspace (single GPUI Entity, Render)
   - Parser: dates, weekdays, relative dates, times, smart dates off.
   - Notarize (N0): the §2 golden vector, canonical snapshots (exact bytes, sorted keys, dates as stored, no ids or colours), random salts, pending rows, proof export and parsing, offline verification and its errors (tampering, bad hex/base64, wrong versions, bad snapshots), notarizations kept when a task is deleted. Store: notarizations survive backup → restore (v3); v2 restores keep them; damaged ones are refused.
   - Notarize (N1): commitment lookup in contract states made by the compiled notary contract (members, non-members, a key ending in `0x00` and its `0x01` neighbour), a live Preview state that isn't a notary, unknown tags, future versions and damaged states. Indexer client against a local fake server: success (query in variables), not found, GraphQL errors, HTTP 500, non-JSON, bad timestamps, connection refused. Endpoints: preprod needs a token and never shows it. `verify-proof` end to end: valid, warnings when the file disagrees with the indexer, not on-chain, exit 3 on indexer trouble, `--offline`, files without a transaction, usage errors. An ignored test (`METIS_LIVE_INDEXER=1 cargo test live_preview -- --ignored`) queries the real Preview indexer for a known transaction.
-  - Planify import: a database using Planify's real schema, a backup JSON, rejection of Metis backups, detection of dropped file types, re-import detection with Skip adding nothing, Replace updating changed tasks without duplicates (subtasks stay linked), title matching for data without provenance, provenance surviving backup/restore, and the import summary text. Store: unique backup names. Restore from a Planify backup replaces everything. An ignored test (`METIS_PLANIFY_SAMPLES=<dir> cargo test real_planify_backups -- --ignored`) imports real Planify backups into a throwaway store and prints counts only.
+  - Planify import: a database using Planify's real schema, a backup JSON, rejection of Metis backups, detection of dropped file types, re-import detection with Skip adding nothing, Replace updating changed tasks without duplicates (subtasks stay linked), title matching for data without provenance, provenance surviving backup/restore, and the import summary text. Store: unique backup names. Restore from a Planify backup replaces everything. An ignored test (`METIS_IMPORT_SAMPLES=<dir> cargo test real_external_backups -- --ignored`) imports real Planify backups into a throwaway store and prints counts only.
 - `cargo clippy --all-targets` is clean.
 - **Manual UI check (headless sway + lavapipe + grim, virtual keyboard and pointer).**
   - v0.2: navigation, inline editing, Quick Add, Scheduled, Quick Find, all Preferences pages, themes, details panel, persistence.

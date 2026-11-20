@@ -2,7 +2,7 @@
 //! (and without a desktop file-picker portal).
 //!
 //! ```text
-//! metis import-planify [--dry-run] [--replace|--skip-existing] <file>...
+//! metis import [--dry-run] [--replace|--skip-existing] <file>...
 //! metis restore [--yes] <file>                 Metis backup (asks; current data backed up first)
 //! metis backup                                 write a backup now
 //! metis verify-proof [--offline] [--indexer <url>] <file>   check a .metis-proof.json file
@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, anyhow, bail};
 use serde_json::{Value, json};
 
-use crate::import::{FileKind, OnExisting, detect_file, read_planify_file};
+use crate::import::{FileKind, OnExisting, detect_file, read_external_file};
 use crate::indexer;
 use crate::notarize::{self, Event, Notary, NotaryConfig, Recorded, ResumeStep};
 use crate::notary::{self, ProofFile, Target};
@@ -39,12 +39,12 @@ Metis — your light private project management system
 
 Usage:
   metis                                       start the app
-  metis import-planify [options] <file>...    import Planify backup .json or database.db files
+  metis import [options] <file>...            import another app's backup .json or database.db files
         --dry-run         only show what would happen
         --replace         update tasks that already exist to match the backup
         --skip-existing   keep tasks that already exist, import only new ones
         (without --replace/--skip-existing you are asked when tasks already exist)
-  metis restore [--yes] <file>                replace all data with a Metis or Planify backup
+  metis restore [--yes] <file>                replace all data with a backup (Metis or another app)
                                               (asks first; current data is backed up first)
   metis backup                                write a Metis backup now
   metis verify-proof [options] <file>         check a .metis-proof.json notarization proof: the file,
@@ -104,7 +104,7 @@ pub fn run(args: &[String]) -> Option<i32> {
             println!("metis {}", env!("METIS_VERSION"));
             0
         }
-        "import-planify" => import_planify(rest),
+        "import" => import_external(rest),
         "restore" => restore(rest),
         "backup" => backup(),
         "verify-proof" => verify_proof(rest),
@@ -150,7 +150,7 @@ fn open_store() -> Result<Store, i32> {
     })
 }
 
-fn import_planify(args: &[String]) -> i32 {
+fn import_external(args: &[String]) -> i32 {
     let dry_run = args.iter().any(|a| a == "--dry-run" || a == "-n");
     let flag_mode = if args.iter().any(|a| a == "--replace") {
         Some(OnExisting::Replace)
@@ -165,7 +165,7 @@ fn import_planify(args: &[String]) -> i32 {
         .map(PathBuf::from)
         .collect();
     if files.is_empty() {
-        eprintln!("usage: metis import-planify [--dry-run] <file>...");
+        eprintln!("usage: metis import [--dry-run] <file>...");
         return 2;
     }
     let mut store = match open_store() {
@@ -177,19 +177,19 @@ fn import_planify(args: &[String]) -> i32 {
     for path in &files {
         let name = path.display();
         match detect_file(path) {
-            FileKind::Planify => {}
+            FileKind::External => {}
             FileKind::MetisBackup => {
                 eprintln!("{name}: this is a Metis backup — use `metis restore` instead");
                 failed += 1;
                 continue;
             }
             FileKind::Unknown => {
-                eprintln!("{name}: not a Planify backup or database");
+                eprintln!("{name}: not a supported backup or database");
                 failed += 1;
                 continue;
             }
         }
-        let data = match read_planify_file(path) {
+        let data = match read_external_file(path) {
             Ok(d) => d,
             Err(err) => {
                 eprintln!("{name}: {err:#}");
@@ -290,7 +290,7 @@ fn restore(args: &[String]) -> i32 {
     let path = PathBuf::from(file);
     let kind = detect_file(&path);
     if kind == FileKind::Unknown {
-        eprintln!("{file}: neither a Metis nor a Planify backup");
+        eprintln!("{file}: not a supported backup");
         return 1;
     }
     let mut store = match open_store() {
@@ -298,8 +298,8 @@ fn restore(args: &[String]) -> i32 {
         Err(code) => return code,
     };
     // Restoring replaces every existing task: confirm first.
-    let planify = if kind == FileKind::Planify {
-        match read_planify_file(&path) {
+    let external = if kind == FileKind::External {
+        match read_external_file(&path) {
             Ok(d) => Some(d),
             Err(err) => {
                 eprintln!("{file}: {err:#}");
@@ -309,7 +309,7 @@ fn restore(args: &[String]) -> i32 {
     } else {
         None
     };
-    let incoming = match &planify {
+    let incoming = match &external {
         Some(d) => Some(d.items.len()),
         None => std::fs::read_to_string(&path)
             .ok()
@@ -347,9 +347,9 @@ fn restore(args: &[String]) -> i32 {
             return 1;
         }
     }
-    let result = match &planify {
+    let result = match &external {
         Some(data) => {
-            crate::import::restore_from_planify(&mut store, data).map(|r| format!(" ({r})"))
+            crate::import::restore_from_external(&mut store, data).map(|r| format!(" ({r})"))
         }
         None => store.restore_from_file(&path).map(|()| String::new()),
     };

@@ -1,4 +1,4 @@
-//! Task details panel, laid out like Planify's `ItemSidebarView`:
+//! Task details panel:
 //! a top bar (pin · ⋮ · close), a boxed Title, a Properties grid of tiles
 //! (Status, Section, Date, Priority, Labels, Reminders, Deadline), a boxed
 //! Description (expandable), Sub-tasks and Attachments.
@@ -110,7 +110,7 @@ fn deadline_menu(id: Id) -> Vec<MenuItem> {
 }
 
 impl Workspace {
-    /// Planify-style section heading with an optional trailing button.
+    /// Section heading with an optional trailing button.
     fn panel_heading(
         &self,
         title: &'static str,
@@ -510,7 +510,7 @@ impl Workspace {
         // ----- sub-tasks
         let subtasks: Vec<Item> = self.store.children(id).into_iter().cloned().collect();
         // Each sub-task is its own card: checkbox, title, one-line
-        // description (full text in a tooltip), like Planify.
+        // description (full text in a tooltip).
         let subtask_rows: Vec<AnyElement> = subtasks
             .iter()
             .map(|sub| {

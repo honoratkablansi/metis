@@ -1,13 +1,13 @@
-//! Import from Planify.
+//! Import from another task app.
 //!
 //! Two sources are supported:
-//! - Planify's SQLite database (`~/.local/share/io.github.alainm23.planify/database.db`,
+//! - its SQLite database (see [`EXTERNAL_APP_ID`] for the location,
 //!   or the Flatpak equivalent), opened **read-only**;
-//! - a Planify backup file (JSON written by Planify's Backups page).
+//! - one of its backup files (JSON written by its Backups page).
 //!
-//! Both are normalised into [`PlanifyData`] and then inserted in one
-//! transaction. Planify ids are strings; Metis assigns new integer ids.
-//! Planify's Inbox merges into the Metis Inbox; every other project is added.
+//! Both are normalised into [`ExternalData`] and then inserted in one
+//! transaction. The other app's ids are strings; Metis assigns new integer ids.
+//! Its Inbox merges into the Metis Inbox; every other project is added.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -18,7 +18,7 @@ use rusqlite::{Connection, OpenFlags, params};
 use crate::store::{Id, Store, format_due, now_string, parse_due};
 
 #[derive(Debug, Default)]
-pub struct PlanifyData {
+pub struct ExternalData {
     pub labels: Vec<PLabel>,
     pub projects: Vec<PProject>,
     pub sections: Vec<PSection>,
@@ -66,9 +66,9 @@ pub struct PItem {
     pub parent_id: String,
     pub content: String,
     pub description: String,
-    /// Planify's stored priority: 4 = highest … 1 = none.
+    /// The other app's stored priority: 4 = highest … 1 = none.
     pub priority: i64,
-    /// Raw `due` value: Planify's DueDate JSON (or a bare date string).
+    /// Raw `due` value: the DueDate JSON (or a bare date string).
     pub due: String,
     pub added_at: String,
     pub completed_at: String,
@@ -77,7 +77,7 @@ pub struct PItem {
     pub pinned: bool,
     /// Label references: ids (database) or names (backup).
     pub labels: Vec<String>,
-    /// Planify's `deadline_date` (may be empty).
+    /// `deadline_date` (may be empty).
     pub deadline: String,
 }
 
@@ -136,42 +136,52 @@ impl std::fmt::Display for ImportReport {
     }
 }
 
-/// Default locations of Planify's database (native, then Flatpak).
-pub fn planify_db_candidates() -> Vec<PathBuf> {
+/// The other app's application ID. Its data lives in a folder of this name
+/// (`~/.local/share/<id>/`, or under `~/.var/app/<id>/` for the Flatpak), so
+/// the name has to appear here to find it.
+pub const EXTERNAL_APP_ID: &str = "io.github.alainm23.planify";
+
+/// Prefix of the provenance stored for imported rows (`<prefix><their id>`).
+/// Kept as first written: existing databases hold it, and re-imports match
+/// on it.
+pub const EXTERNAL_REF_PREFIX: &str = "planify:";
+
+/// Default locations of the other app's database (native, then Flatpak).
+pub fn external_db_candidates() -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Some(data) = dirs::data_dir() {
-        out.push(data.join("io.github.alainm23.planify").join("database.db"));
+        out.push(data.join(EXTERNAL_APP_ID).join("database.db"));
     }
     if let Some(home) = dirs::home_dir() {
-        out.push(home.join(
-            ".var/app/io.github.alainm23.planify/data/io.github.alainm23.planify/database.db",
-        ));
+        out.push(home.join(format!(
+            ".var/app/{EXTERNAL_APP_ID}/data/{EXTERNAL_APP_ID}/database.db"
+        )));
     }
     out
 }
 
-/// A Planify backup file found on disk.
+/// A backup file of the other app found on disk.
 #[derive(Clone, Debug)]
-pub struct PlanifyBackupFile {
+pub struct ExternalBackupFile {
     pub path: PathBuf,
-    /// Planify's own export date (`date` field), if present.
+    /// The other app's own export date (`date` field), if present.
     pub date: String,
     pub tasks: usize,
     pub projects: usize,
 }
 
-/// Planify's backup folders (native, then Flatpak).
-pub fn planify_backup_dirs() -> Vec<PathBuf> {
-    planify_db_candidates()
+/// The other app's backup folders (native, then Flatpak).
+pub fn external_backup_dirs() -> Vec<PathBuf> {
+    external_db_candidates()
         .into_iter()
         .filter_map(|db| db.parent().map(|d| d.join("backups")))
         .collect()
 }
 
-/// Every readable Planify backup, newest first.
-pub fn find_planify_backups() -> Vec<PlanifyBackupFile> {
-    let mut out: Vec<(std::time::SystemTime, PlanifyBackupFile)> = Vec::new();
-    for dir in planify_backup_dirs() {
+/// Every readable backup of the other app, newest first.
+pub fn find_external_backups() -> Vec<ExternalBackupFile> {
+    let mut out: Vec<(std::time::SystemTime, ExternalBackupFile)> = Vec::new();
+    for dir in external_backup_dirs() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
@@ -185,7 +195,7 @@ pub fn find_planify_backups() -> Vec<PlanifyBackupFile> {
             else {
                 continue;
             };
-            let Ok(data) = read_planify_backup(&json) else {
+            let Ok(data) = read_external_backup(&json) else {
                 continue;
             };
             let modified = std::fs::metadata(&path)
@@ -193,7 +203,7 @@ pub fn find_planify_backups() -> Vec<PlanifyBackupFile> {
                 .unwrap_or(std::time::UNIX_EPOCH);
             out.push((
                 modified,
-                PlanifyBackupFile {
+                ExternalBackupFile {
                     date: json
                         .get("date")
                         .and_then(|d| d.as_str())
@@ -214,7 +224,7 @@ pub fn find_planify_backups() -> Vec<PlanifyBackupFile> {
 #[derive(Debug, PartialEq, Eq)]
 pub enum FileKind {
     MetisBackup,
-    Planify,
+    External,
     Unknown,
 }
 
@@ -223,8 +233,8 @@ pub fn detect_file(path: &Path) -> FileKind {
         return FileKind::Unknown;
     };
     if bytes.starts_with(b"SQLite format 3\0") {
-        return if read_planify_db(path).is_ok() {
-            FileKind::Planify
+        return if read_external_db(path).is_ok() {
+            FileKind::External
         } else {
             FileKind::Unknown
         };
@@ -237,18 +247,18 @@ pub fn detect_file(path: &Path) -> FileKind {
             && json.get("projects").is_some())
     {
         FileKind::MetisBackup
-    } else if read_planify_backup(&json).is_ok() {
-        FileKind::Planify
+    } else if read_external_backup(&json).is_ok() {
+        FileKind::External
     } else {
         FileKind::Unknown
     }
 }
 
-pub fn find_planify_db() -> Option<PathBuf> {
-    planify_db_candidates().into_iter().find(|p| p.is_file())
+pub fn find_external_db() -> Option<PathBuf> {
+    external_db_candidates().into_iter().find(|p| p.is_file())
 }
 
-/// Extract the `date` field from Planify's DueDate JSON (or accept a bare date).
+/// Extract the `date` field from the DueDate JSON (or accept a bare date).
 fn due_date_string(raw: &str) -> String {
     let raw = raw.trim();
     if raw.starts_with('{') {
@@ -261,7 +271,7 @@ fn due_date_string(raw: &str) -> String {
     }
 }
 
-/// Planify writes midnight for date-only dues; treat 00:00 as "no time".
+/// The other app writes midnight for date-only dues; treat 00:00 as "no time".
 fn convert_due(raw: &str) -> Option<String> {
     let (date, time) = parse_due(&due_date_string(raw));
     let time = time.filter(|t| *t != chrono::NaiveTime::MIN);
@@ -292,8 +302,8 @@ fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
         .exists([column])?)
 }
 
-/// Read a Planify database without modifying it.
-pub fn read_planify_db(path: &Path) -> Result<PlanifyData> {
+/// Read the other app's database without modifying it.
+pub fn read_external_db(path: &Path) -> Result<ExternalData> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .with_context(|| format!("opening {}", path.display()))?;
     let tables: Vec<String> = conn
@@ -303,7 +313,7 @@ pub fn read_planify_db(path: &Path) -> Result<PlanifyData> {
     for t in ["Projects", "Items", "Labels", "Sections"] {
         if !tables.iter().any(|x| x == t) {
             bail!(
-                "{} is not a Planify database (missing table {t})",
+                "{} is not a supported database (missing table {t})",
                 path.display()
             );
         }
@@ -409,7 +419,7 @@ pub fn read_planify_db(path: &Path) -> Result<PlanifyData> {
     } else {
         Vec::new()
     };
-    Ok(PlanifyData {
+    Ok(ExternalData {
         labels,
         projects,
         sections,
@@ -418,10 +428,10 @@ pub fn read_planify_db(path: &Path) -> Result<PlanifyData> {
     })
 }
 
-/// Read a Planify backup (JSON).
-pub fn read_planify_backup(json: &serde_json::Value) -> Result<PlanifyData> {
+/// Read the other app's backup (JSON).
+pub fn read_external_backup(json: &serde_json::Value) -> Result<ExternalData> {
     if json.get("items").is_none() || json.get("projects").is_none() || json.get("app").is_some() {
-        bail!("not a Planify backup file");
+        bail!("not a supported backup file");
     }
     let arr = |key: &str| {
         json.get(key)
@@ -505,7 +515,7 @@ pub fn read_planify_backup(json: &serde_json::Value) -> Result<PlanifyData> {
             deadline: s(v, "deadline_date"),
         })
         .collect();
-    Ok(PlanifyData {
+    Ok(ExternalData {
         labels,
         projects,
         sections,
@@ -515,14 +525,14 @@ pub fn read_planify_backup(json: &serde_json::Value) -> Result<PlanifyData> {
 }
 
 /// Detect the format of `path` and read it.
-pub fn read_planify_file(path: &Path) -> Result<PlanifyData> {
+pub fn read_external_file(path: &Path) -> Result<ExternalData> {
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     if bytes.starts_with(b"SQLite format 3\0") {
-        read_planify_db(path)
+        read_external_db(path)
     } else {
         let json: serde_json::Value = serde_json::from_slice(&bytes)
-            .context("file is neither a Planify database nor JSON")?;
-        read_planify_backup(&json)
+            .context("file is neither a supported database nor JSON")?;
+        read_external_backup(&json)
     }
 }
 
@@ -537,8 +547,8 @@ pub enum OnExisting {
     Skip,
 }
 
-fn planify_ref(id: &str) -> String {
-    format!("planify:{id}")
+fn external_ref(id: &str) -> String {
+    format!("{EXTERNAL_REF_PREFIX}{id}")
 }
 
 /// How backup objects map onto rows that already exist in Metis.
@@ -553,7 +563,7 @@ struct Matches {
 /// (`source_ref`), then by name (projects, sections) or by title within the
 /// same project (tasks) — the latter covers data imported before provenance
 /// was recorded.
-fn find_matches(store: &Store, data: &PlanifyData) -> Result<Matches> {
+fn find_matches(store: &Store, data: &ExternalData) -> Result<Matches> {
     let refs = |table: &str| -> Result<HashMap<String, Id>> {
         let mut stmt = store.conn.prepare(&format!(
             "SELECT source_ref, id FROM {table} WHERE source_ref IS NOT NULL"
@@ -572,7 +582,7 @@ fn find_matches(store: &Store, data: &PlanifyData) -> Result<Matches> {
         let found = if p.inbox {
             Some(inbox)
         } else {
-            project_refs.get(&planify_ref(&p.id)).copied().or_else(|| {
+            project_refs.get(&external_ref(&p.id)).copied().or_else(|| {
                 store
                     .projects
                     .iter()
@@ -585,7 +595,7 @@ fn find_matches(store: &Store, data: &PlanifyData) -> Result<Matches> {
         }
     }
     for s in &data.sections {
-        let found = section_refs.get(&planify_ref(&s.id)).copied().or_else(|| {
+        let found = section_refs.get(&external_ref(&s.id)).copied().or_else(|| {
             let project = m.projects.get(&s.project_id)?;
             store
                 .sections
@@ -601,7 +611,7 @@ fn find_matches(store: &Store, data: &PlanifyData) -> Result<Matches> {
     }
     let mut taken: std::collections::HashSet<Id> = std::collections::HashSet::new();
     for it in &data.items {
-        let found = item_refs.get(&planify_ref(&it.id)).copied().or_else(|| {
+        let found = item_refs.get(&external_ref(&it.id)).copied().or_else(|| {
             let project = m.projects.get(&it.project_id)?;
             store
                 .items
@@ -648,7 +658,7 @@ fn convert_item(it: &PItem) -> Converted {
 }
 
 /// Labels of a backup task, as Metis label names (lower-cased for comparison).
-fn backup_label_names(data: &PlanifyData, it: &PItem) -> Vec<String> {
+fn backup_label_names(data: &ExternalData, it: &PItem) -> Vec<String> {
     let mut names: Vec<String> = it
         .labels
         .iter()
@@ -668,7 +678,7 @@ fn backup_label_names(data: &PlanifyData, it: &PItem) -> Vec<String> {
 }
 
 /// Does the existing task differ from the backup version?
-fn differs(store: &Store, data: &PlanifyData, it: &PItem, existing: &crate::store::Item) -> bool {
+fn differs(store: &Store, data: &ExternalData, it: &PItem, existing: &crate::store::Item) -> bool {
     let c = convert_item(it);
     let existing_due = crate::store::format_due(existing.due, existing.due_time);
     let mut existing_labels: Vec<String> = existing
@@ -715,7 +725,7 @@ impl ImportPlan {
     }
 }
 
-pub fn plan(store: &Store, data: &PlanifyData) -> Result<ImportPlan> {
+pub fn plan(store: &Store, data: &ExternalData) -> Result<ImportPlan> {
     let m = find_matches(store, data)?;
     let mut plan = ImportPlan {
         new_projects: data
@@ -757,7 +767,7 @@ pub fn plan(store: &Store, data: &PlanifyData) -> Result<ImportPlan> {
 /// exist are replaced or skipped according to `on_existing`.
 pub fn apply(
     store: &mut Store,
-    data: &PlanifyData,
+    data: &ExternalData,
     on_existing: OnExisting,
 ) -> Result<ImportReport> {
     let inbox = store.inbox_id();
@@ -789,7 +799,7 @@ pub fn apply(
         label_by_ref.insert(l.name.trim().to_string(), id);
     }
 
-    // Projects: reuse matches (Planify Inbox → Metis Inbox); append the rest.
+    // Projects: reuse matches (the other app's Inbox → Metis Inbox); append the rest.
     let mut project_map: HashMap<String, Id> = matches.projects.clone();
     let base_order: i64 = tx.query_row(
         "SELECT COALESCE(MAX(child_order),0) FROM projects",
@@ -803,7 +813,7 @@ pub fn apply(
             if !p.inbox {
                 tx.execute(
                     "UPDATE projects SET source_ref=?2 WHERE id=?1 AND source_ref IS NULL",
-                    params![id, planify_ref(&p.id)],
+                    params![id, external_ref(&p.id)],
                 )?;
             }
             continue;
@@ -821,7 +831,7 @@ pub fn apply(
                 p.archived,
                 p.collapsed,
                 if p.board { "board" } else { "list" },
-                planify_ref(&p.id)
+                external_ref(&p.id)
             ],
         )?;
         project_map.insert(p.id.clone(), tx.last_insert_rowid());
@@ -846,7 +856,7 @@ pub fn apply(
         if let Some(id) = section_map.get(&s.id) {
             tx.execute(
                 "UPDATE sections SET source_ref=?2 WHERE id=?1 AND source_ref IS NULL",
-                params![id, planify_ref(&s.id)],
+                params![id, external_ref(&s.id)],
             )?;
             continue;
         }
@@ -855,7 +865,7 @@ pub fn apply(
         };
         tx.execute(
             "INSERT INTO sections (project_id,name,section_order,collapsed,source_ref) VALUES (?1,?2,?3,?4,?5)",
-            params![project, s.name, s.order, s.collapsed, planify_ref(&s.id)],
+            params![project, s.name, s.order, s.collapsed, external_ref(&s.id)],
         )?;
         section_map.insert(s.id.clone(), tx.last_insert_rowid());
         report.sections += 1;
@@ -887,7 +897,7 @@ pub fn apply(
                     tx.execute(
                         "UPDATE items SET content=?2, description=?3, priority=?4, due=?5, pinned=?6, checked=?7,
                            completed_at=?8, project_id=?9, section_id=?10, source_ref=?11, deadline=?12 WHERE id=?1",
-                        params![id, it.content, it.description, c.priority, c.due, it.pinned, it.checked, c.completed_at, project, section, planify_ref(&it.id), c.deadline],
+                        params![id, it.content, it.description, c.priority, c.due, it.pinned, it.checked, c.completed_at, project, section, external_ref(&it.id), c.deadline],
                     )?;
                     set_labels(&tx, id, it)?;
                     report.replaced += 1;
@@ -895,7 +905,7 @@ pub fn apply(
                 OnExisting::Skip => {
                     tx.execute(
                         "UPDATE items SET source_ref=?2 WHERE id=?1 AND source_ref IS NULL",
-                        params![id, planify_ref(&it.id)],
+                        params![id, external_ref(&it.id)],
                     )?;
                     report.skipped += 1;
                 }
@@ -905,7 +915,7 @@ pub fn apply(
         tx.execute(
             "INSERT INTO items (project_id,section_id,content,description,priority,due,pinned,checked,completed_at,added_at,child_order,source_ref,deadline)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
-            params![project, section, it.content, it.description, c.priority, c.due, it.pinned, it.checked, c.completed_at, c.added_at, it.child_order, planify_ref(&it.id), c.deadline],
+            params![project, section, it.content, it.description, c.priority, c.due, it.pinned, it.checked, c.completed_at, c.added_at, it.child_order, external_ref(&it.id), c.deadline],
         )?;
         let id = tx.last_insert_rowid();
         item_map.insert(it.id.clone(), id);
@@ -965,10 +975,10 @@ pub fn apply(
     Ok(report)
 }
 
-/// Replace **all** Metis data with the contents of a Planify backup or
-/// database ("restore from a Planify backup"). If the import fails, the
+/// Replace **all** Metis data with the contents of another app's backup or
+/// database ("restore from another app's backup"). If the import fails, the
 /// previous data is put back.
-pub fn restore_from_planify(store: &mut Store, data: &PlanifyData) -> Result<ImportReport> {
+pub fn restore_from_external(store: &mut Store, data: &ExternalData) -> Result<ImportReport> {
     let snapshot = store.to_backup_json();
     store.clear_all()?;
     match apply(store, data, OnExisting::Replace) {
@@ -976,7 +986,7 @@ pub fn restore_from_planify(store: &mut Store, data: &PlanifyData) -> Result<Imp
         Err(err) => {
             store
                 .restore_from_json(&snapshot)
-                .context("restoring the previous data after a failed Planify restore")?;
+                .context("restoring the previous data after a failed restore")?;
             Err(err)
         }
     }
@@ -990,8 +1000,8 @@ mod tests {
         Store::open(Connection::open_in_memory().unwrap()).unwrap()
     }
 
-    /// A miniature Planify database using Planify's real column names.
-    fn planify_db(path: &Path) {
+    /// A miniature database using the other app's real column names.
+    fn external_db(path: &Path) {
         let c = Connection::open(path).unwrap();
         c.execute_batch(
             r#"
@@ -1027,16 +1037,16 @@ mod tests {
     }
 
     #[test]
-    fn imports_planify_database() {
+    fn imports_external_database() {
         let dir = std::env::temp_dir().join(format!("metis-import-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("database.db");
         let _ = std::fs::remove_file(&path);
-        planify_db(&path);
+        external_db(&path);
 
         let mut s = store();
         let inbox_before = s.open_count(s.inbox_id());
-        let data = read_planify_file(&path).unwrap();
+        let data = read_external_file(&path).unwrap();
         let report = apply(&mut s, &data, OnExisting::Skip).unwrap();
         assert_eq!(
             report,
@@ -1056,9 +1066,9 @@ mod tests {
         assert_eq!(
             milk.project_id,
             s.inbox_id(),
-            "Planify Inbox merges into Metis Inbox"
+            "the other app's Inbox merges into Metis Inbox"
         );
-        assert_eq!(milk.priority, 1, "Planify priority 4 is P1");
+        assert_eq!(milk.priority, 1, "stored priority 4 is P1");
         assert_eq!(milk.due.unwrap().to_string(), "2026-11-20");
         assert_eq!(milk.due_time, None, "midnight means no time");
         assert!(milk.pinned);
@@ -1087,7 +1097,7 @@ mod tests {
     }
 
     #[test]
-    fn imports_planify_backup_json() {
+    fn imports_external_backup_json() {
         let json = serde_json::json!({
             "version": "2.0", "date": "2026-11-18",
             "labels": [{"id": "l1", "name": "work", "color": "blue", "is_deleted": false}],
@@ -1105,7 +1115,7 @@ mod tests {
             ]
         });
         let mut s = store();
-        let data = read_planify_backup(&json).unwrap();
+        let data = read_external_backup(&json).unwrap();
         let report = apply(&mut s, &data, OnExisting::Skip).unwrap();
         assert_eq!(report.tasks, 2);
         let item = s.items.iter().find(|i| i.content == "Report").unwrap();
@@ -1153,11 +1163,11 @@ mod tests {
     }
 
     #[test]
-    fn restore_from_planify_replaces_everything() {
+    fn restore_from_external_replaces_everything() {
         let mut s = store();
         assert!(s.projects.iter().any(|p| p.name == "Meet Metis"));
-        let data = read_planify_backup(&backup(4, serde_json::json!(["focus"]), true)).unwrap();
-        let report = restore_from_planify(&mut s, &data).unwrap();
+        let data = read_external_backup(&backup(4, serde_json::json!(["focus"]), true)).unwrap();
+        let report = restore_from_external(&mut s, &data).unwrap();
         assert_eq!(report.tasks, 3);
         assert!(
             !s.projects.iter().any(|p| p.name == "Meet Metis"),
@@ -1187,7 +1197,7 @@ mod tests {
     #[test]
     fn reimport_detects_existing_and_skip_adds_nothing() {
         let mut s = store();
-        let data = read_planify_backup(&backup(4, serde_json::json!(["focus"]), false)).unwrap();
+        let data = read_external_backup(&backup(4, serde_json::json!(["focus"]), false)).unwrap();
         assert_eq!(plan(&s, &data).unwrap().existing_tasks, 0);
         apply(&mut s, &data, OnExisting::Skip).unwrap();
         let (items, projects, sections) = (s.items.len(), s.projects.len(), s.sections.len());
@@ -1218,12 +1228,12 @@ mod tests {
     #[test]
     fn replace_updates_changed_tasks_without_duplicating() {
         let mut s = store();
-        let first = read_planify_backup(&backup(4, serde_json::json!(["focus"]), false)).unwrap();
+        let first = read_external_backup(&backup(4, serde_json::json!(["focus"]), false)).unwrap();
         apply(&mut s, &first, OnExisting::Skip).unwrap();
         let count = s.items.len();
 
-        // Same task, now priority 2 (Planify 3) and no labels, plus one new task.
-        let second = read_planify_backup(&backup(3, serde_json::json!([]), true)).unwrap();
+        // Same task, now priority 2 (stored 3) and no labels, plus one new task.
+        let second = read_external_backup(&backup(3, serde_json::json!([]), true)).unwrap();
         let p = plan(&s, &second).unwrap();
         assert_eq!((p.new_tasks, p.existing_tasks, p.changed_tasks), (1, 2, 1));
 
@@ -1262,7 +1272,7 @@ mod tests {
                 ..crate::store::NewItem::new(work, "Report")
             })
             .unwrap();
-        let data = read_planify_backup(&backup(4, serde_json::json!([]), false)).unwrap();
+        let data = read_external_backup(&backup(4, serde_json::json!([]), false)).unwrap();
         let p = plan(&s, &data).unwrap();
         assert_eq!(
             (
@@ -1296,24 +1306,24 @@ mod tests {
             serde_json::to_vec(&store().to_backup_json()).unwrap(),
         )
         .unwrap();
-        let planify = dir.join("Planify backup.json");
+        let external = dir.join("Other app backup.json");
         std::fs::write(
-            &planify,
+            &external,
             br#"{"version":"2.0","date":"x","labels":[],"projects":[],"sections":[],"items":[]}"#,
         )
         .unwrap();
         let junk = dir.join("junk.json");
         std::fs::write(&junk, b"[1,2,3]").unwrap();
         assert_eq!(detect_file(&metis), FileKind::MetisBackup);
-        assert_eq!(detect_file(&planify), FileKind::Planify);
+        assert_eq!(detect_file(&external), FileKind::External);
         assert_eq!(detect_file(&junk), FileKind::Unknown);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn rejects_metis_backup_as_planify() {
+    fn rejects_metis_backup_as_external() {
         let s = store();
-        assert!(read_planify_backup(&s.to_backup_json()).is_err());
+        assert!(read_external_backup(&s.to_backup_json()).is_err());
     }
 }
 
@@ -1321,13 +1331,13 @@ mod tests {
 mod real_files {
     use super::*;
 
-    /// Manual check against real Planify backups (never runs in CI):
-    /// `METIS_PLANIFY_SAMPLES=<dir> cargo test real_planify_backups -- --ignored --nocapture`
+    /// Manual check against the other app's real backups (never runs in CI):
+    /// `METIS_IMPORT_SAMPLES=<dir> cargo test real_external_backups -- --ignored --nocapture`
     /// Imports each file into a throwaway in-memory store and prints counts only.
     #[test]
     #[ignore]
-    fn real_planify_backups() {
-        let Some(dir) = std::env::var_os("METIS_PLANIFY_SAMPLES") else {
+    fn real_external_backups() {
+        let Some(dir) = std::env::var_os("METIS_IMPORT_SAMPLES") else {
             return;
         };
         let mut files: Vec<_> = std::fs::read_dir(dir)
@@ -1343,7 +1353,7 @@ mod real_files {
             let before = store.items.len();
             let max_seed_id = store.items.iter().map(|i| i.id).max().unwrap_or(0);
             let result =
-                read_planify_file(path).and_then(|d| apply(&mut store, &d, OnExisting::Skip));
+                read_external_file(path).and_then(|d| apply(&mut store, &d, OnExisting::Skip));
             match result {
                 Ok(report) => {
                     let imported = store.items.len() - before;

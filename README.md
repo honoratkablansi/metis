@@ -136,7 +136,7 @@ it off and it stops.
 ## Command line
 
 ```sh
-metis import-planify <file>...   # import Planify backups
+metis import <file>...           # import another app's backups
 metis restore <file>             # replace all data with a backup
 metis backup                     # write a backup now
 metis verify-proof <file>        # check a .metis-proof.json notarization proof

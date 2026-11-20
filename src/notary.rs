@@ -727,7 +727,7 @@ mod tests {
         let n = s.notarization(id).unwrap();
         assert_eq!(n.item_id, None);
         assert!(verify_offline(&export_proof(n)).is_ok());
-        // "Delete everything" (also used by Planify restore) keeps them too.
+        // "Delete everything" (also used by restoring another app's backup) keeps them too.
         s.clear_all().unwrap();
         assert!(s.notarization(id).is_some());
     }

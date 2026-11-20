@@ -1,6 +1,6 @@
 //! Colour themes.
 //!
-//! Planify offers three styles (Light, Dark, Dark Blue) and a selectable accent
+//! Metis offers three styles (Light, Dark, Dark Blue) and a selectable accent
 //! colour. Metis keeps those choices but builds the palettes on Zed's
 //! One Light / One Dark so the chrome reads like Zed: flat surfaces, 1px
 //! borders, and muted secondary text.
@@ -46,7 +46,7 @@ impl Appearance {
     }
 }
 
-/// Accent colours offered by Planify (the GNOME accent set).
+/// Accent colours offered (the GNOME accent set).
 pub const ACCENTS: [(&str, u32); 9] = [
     ("Blue", 0x3584e4),
     ("Teal", 0x2190a4),
@@ -242,7 +242,7 @@ impl Theme {
         c.overlay = self.overlay;
     }
 
-    /// Colour for a priority checkbox ring (Planify convention).
+    /// Colour for a priority checkbox ring.
     pub fn priority_color(&self, priority: u8) -> Hsla {
         match priority {
             1 => c(0xff7066),
@@ -259,7 +259,7 @@ pub fn notarized_color() -> Hsla {
     c(0x6c5ce7)
 }
 
-/// Colours of the sidebar filter cards (Planify's palette).
+/// Colours of the sidebar filter cards.
 pub fn filter_color(view: &str) -> Hsla {
     c(match view {
         "inbox" => 0x3584e4,

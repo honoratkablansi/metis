@@ -1,6 +1,6 @@
 //! Metis — your light private project management system.
 //!
-//! Planify's layout and feature set, Zed's window chrome, built with GPUI and
+//! A task manager with Zed's window chrome, built with GPUI and
 //! gpui-component.
 
 // Release builds on Windows are GUI apps: no console window behind Metis.

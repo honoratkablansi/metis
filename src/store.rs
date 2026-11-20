@@ -1,6 +1,6 @@
 //! Local data store.
 //!
-//! Same object model as Planify (`core/Objects`): projects (nestable), sections,
+//! Object model: projects (nestable), sections,
 //! items (tasks, nestable as subtasks), labels and reminders. Everything lives
 //! in a single SQLite file; the whole dataset is cached in memory and every
 //! mutation is written through immediately.
@@ -72,7 +72,7 @@ pub struct Item {
     pub parent_id: Option<Id>,
     pub content: String,
     pub description: String,
-    /// 1 (highest) – 4 (none), like Planify's UI.
+    /// 1 (highest) – 4 (none).
     pub priority: u8,
     pub due: Option<NaiveDate>,
     /// Optional time of day for `due`.
@@ -83,7 +83,7 @@ pub struct Item {
     pub added_at: String,
     pub child_order: i64,
     pub labels: Vec<Id>,
-    /// Latest acceptable completion date (Planify's "Deadline").
+    /// Latest acceptable completion date ("Deadline").
     pub deadline: Option<NaiveDate>,
 }
 
@@ -404,7 +404,7 @@ impl Store {
             )?;
         }
 
-        // Provenance of imported rows ("planify:<id>"), used to recognise
+        // Provenance of imported rows (`import::EXTERNAL_REF_PREFIX` + id), used to recognise
         // tasks that already exist when the same backup is imported again.
         for table in ["projects", "sections", "items"] {
             let has: bool = conn
@@ -626,7 +626,7 @@ impl Store {
         Ok(())
     }
 
-    /// First-run content, the Metis counterpart of Planify's "Meet Planify".
+    /// First-run content ("Meet Metis").
     fn seed(&mut self) -> Result<()> {
         let tx = self.conn.transaction()?;
         tx.execute(

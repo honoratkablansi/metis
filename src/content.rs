@@ -1,5 +1,5 @@
 //! Main content area: header bar, the active view, task rows, the inline task
-//! editor (Planify's expanding card) and the optional details sidebar.
+//! editor (an expanding card) and the optional details sidebar.
 
 use chrono::{Datelike, Days, Duration, NaiveDate, NaiveTime, Timelike as _, Weekday};
 use gpui::{AnyElement, Context, FontWeight, Hsla, SharedString, Window, div, prelude::*, px};
@@ -326,7 +326,7 @@ impl Workspace {
             .child(header)
             .child(body)
             .child(
-                // Planify's floating "+" button.
+                // Floating "+" button.
                 div()
                     .id("fab")
                     .absolute()
@@ -1002,7 +1002,7 @@ impl Workspace {
             .when(selected, |d| d.bg(t.element_selected))
             .when(!selected, |d| d.hover(|s| s.bg(t.element_hover)))
             .child(self.checkbox(item, cx))
-            // One line: title, then its chips right next to it (Planify).
+            // One line: title, then its chips right next to it.
             // In a narrow window the title truncates and the chips clip.
             .child(
                 div()
@@ -1097,7 +1097,7 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// Planify's expanded task: title, description, then a toolbar.
+    /// Expanded task: title, description, then a toolbar.
     fn render_item_card(
         &mut self,
         item: &Item,
@@ -1561,7 +1561,7 @@ impl Workspace {
                 Err(err) => self.show_error(err, cx),
             }
         }
-        // Tasks added from Today default to today, like Planify.
+        // Tasks added from Today default to today.
         let due = draft.due.unwrap_or(parsed.due).or(match &self.view {
             View::Filter(v) if v == "today" => Some(today()),
             View::Filter(v) if v == "tomorrow" => Some(today() + Days::new(1)),

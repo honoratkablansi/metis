@@ -158,10 +158,10 @@ async function db(h, sql, ...params) {
 }
 
 async function addTasks(bin, h, tmp, names) {
-  const planify = join(tmp, `planify-${Date.now()}.json`);
+  const backupFile = join(tmp, `import-${Date.now()}.json`);
   const stampNow = Date.now();
   writeFileSync(
-    planify,
+    backupFile,
     JSON.stringify({
       version: '2.0',
       date: new Date().toISOString(),
@@ -171,8 +171,8 @@ async function addTasks(bin, h, tmp, names) {
       items: names.map((n, i) => ({ id: `i${stampNow}-${i}`, content: `${n} ${stampNow}`, description: '', project_id: 'p1', priority: 1, child_order: i + 1 })),
     }),
   );
-  const imp = metis(bin, h, ['import-planify', '--skip-existing', planify]);
-  if (imp.code !== 0) die(`import-planify: ${imp.err}`);
+  const imp = metis(bin, h, ['import', '--skip-existing', backupFile]);
+  if (imp.code !== 0) die(`import: ${imp.err}`);
   const ids = [];
   for (const n of names) ids.push((await db(h, 'SELECT id FROM items WHERE content = ?', `${n} ${stampNow}`))[0]?.id);
   return ids;

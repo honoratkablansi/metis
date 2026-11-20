@@ -1,4 +1,4 @@
-//! Planify's sidebar: filter cards and the
+//! The sidebar: filter cards and the
 //! "On This Computer" project list, drawn as a Zed side panel.
 
 use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div, prelude::*, px, relative};
@@ -28,7 +28,7 @@ impl Workspace {
                 .children(views.iter().map(|v| self.render_filter_row(v, cx)))
                 .into_any_element()
         } else {
-            // Two-column card grid, like Planify.
+            // Two-column card grid.
             let mut rows: Vec<AnyElement> = Vec::new();
             for pair in views.chunks(2) {
                 let mut row = div().flex().gap(px(8.));

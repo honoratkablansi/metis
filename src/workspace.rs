@@ -1,6 +1,6 @@
 //! Root view: owns the store, the navigation state and every overlay.
 //!
-//! Layout (Planify's, drawn with Zed's chrome):
+//! Layout (drawn with Zed's chrome):
 //!
 //! ```text
 //! ┌ sidebar header ─┬ content header ───────────── sort ⋮  ─ □ ✕ ┐
@@ -64,7 +64,7 @@ actions!(
     ]
 );
 
-/// Planify's keyboard shortcuts (see its `shortcuts.ui`), plus Zed's
+/// Keyboard shortcuts, plus Zed's
 /// `ctrl-k` for quick find. Single-letter keys only fire outside text inputs.
 pub fn bindings() -> Vec<KeyBinding> {
     let ws = Some("Workspace && !Input");
@@ -177,7 +177,7 @@ pub enum Modal {
     Productivity,
     /// Replace all data with a backup (destructive, so confirmed first).
     ConfirmRestore(PathBuf),
-    /// Add a Planify database/backup to the current data.
+    /// Add another app's database/backup to the current data.
     ConfirmImport(PathBuf),
     /// Confirm notarizing a task or project.
     Notarize(crate::notary::Target),
@@ -312,7 +312,7 @@ pub struct Workspace {
     pub board_scroll: gpui::ScrollHandle,
     /// Dragging the board scrollbar thumb: (mouse x, scroll offset x) at start.
     pub board_thumb_drag: Option<(Pixels, Pixels)>,
-    /// Tasks expanded inline (Planify's in-list editor).
+    /// Tasks expanded inline (in-list editor).
     pub expanded: HashSet<Id>,
     /// Task shown in the details sidebar.
     pub detail_item: Option<Id>,
@@ -322,8 +322,8 @@ pub struct Workspace {
     pub toast: Option<Toast>,
     pub resizing_sidebar: bool,
     pub backups: Vec<String>,
-    /// Planify backup files found on this computer (refreshed with `backups`).
-    pub planify_backups: Vec<crate::import::PlanifyBackupFile>,
+    /// The other app's backup files found on this computer (refreshed with `backups`).
+    pub external_backups: Vec<crate::import::ExternalBackupFile>,
     /// Cached preview for the import confirmation (path, plan or error).
     pub import_preview: Option<(PathBuf, Result<crate::import::ImportPlan, String>)>,
     /// Multi-selection (ctrl/cmd-click, shift-click), in click order.
@@ -486,7 +486,7 @@ impl Workspace {
             toast: None,
             resizing_sidebar: false,
             backups: vec![],
-            planify_backups: vec![],
+            external_backups: vec![],
             import_preview: None,
             selection: vec![],
             selection_anchor: None,
@@ -1249,7 +1249,7 @@ impl Workspace {
 
     /// Restore after confirmation. A safety backup of the current data is
     /// written first so a restore can itself be undone.
-    /// Restore after confirmation: a Metis backup, or a Planify backup /
+    /// Restore after confirmation: a Metis backup, or another app's backup /
     /// database (which then replaces all data). Refuses if the safety backup
     /// of the current data can't be written.
     pub fn restore_backup(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -1269,8 +1269,8 @@ impl Workspace {
                 .unwrap_or_default()
         };
         let result = match crate::import::detect_file(&path) {
-            crate::import::FileKind::Planify => crate::import::read_planify_file(&path)
-                .and_then(|data| crate::import::restore_from_planify(&mut self.store, &data))
+            crate::import::FileKind::External => crate::import::read_external_file(&path)
+                .and_then(|data| crate::import::restore_from_external(&mut self.store, &data))
                 .map(|report| format!(" ({report})")),
             _ => self.store.restore_from_file(&path).map(|()| String::new()),
         };
@@ -1297,7 +1297,7 @@ impl Workspace {
         }
     }
 
-    pub fn import_planify(
+    pub fn import_external(
         &mut self,
         path: PathBuf,
         on_existing: crate::import::OnExisting,
@@ -1317,7 +1317,7 @@ impl Workspace {
             }
         };
         self.refresh_backup_list(cx);
-        let result = crate::import::read_planify_file(&path)
+        let result = crate::import::read_external_file(&path)
             .and_then(|data| crate::import::apply(&mut self.store, &data, on_existing));
         match result {
             Ok(report) => {
@@ -1326,16 +1326,13 @@ impl Workspace {
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_default();
                 self.set_toast(
-                    format!("Imported from Planify: {report} — previous data saved as {name}"),
+                    format!("Imported: {report} — previous data saved as {name}"),
                     vec![],
                 );
                 self.schedule_toast_dismiss_after(Duration::from_secs(10), cx);
                 cx.notify();
             }
-            Err(err) => self.show_error(
-                err.context("Planify import failed; nothing was changed"),
-                cx,
-            ),
+            Err(err) => self.show_error(err.context("Import failed; nothing was changed"), cx),
         }
     }
 
@@ -1431,10 +1428,10 @@ impl Workspace {
             .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(String::from))
             .collect();
         self.backups = names;
-        self.planify_backups = crate::import::find_planify_backups();
+        self.external_backups = crate::import::find_external_backups();
     }
 
-    /// A file dropped from the file manager: Planify → import, Metis → restore.
+    /// A file dropped from the file manager: another app's → import, Metis → restore.
     fn open_dropped_file(
         &mut self,
         paths: &gpui::ExternalPaths,
@@ -1446,12 +1443,12 @@ impl Workspace {
         };
         self.commit_edit(window, cx);
         match crate::import::detect_file(&path) {
-            crate::import::FileKind::Planify => self.modal = Some(Modal::ConfirmImport(path)),
+            crate::import::FileKind::External => self.modal = Some(Modal::ConfirmImport(path)),
             crate::import::FileKind::MetisBackup => self.modal = Some(Modal::ConfirmRestore(path)),
             crate::import::FileKind::Unknown => {
                 self.show_message(
                     format!(
-                        "{} is not a Planify or Metis backup",
+                        "{} is not a supported backup",
                         path.file_name()
                             .map(|n| n.to_string_lossy().to_string())
                             .unwrap_or_default()
@@ -1841,7 +1838,7 @@ impl Render for Workspace {
                 self.detail_panel_visible(cx) && settings.always_show_details_sidebar,
                 |d| d.child(self.render_detail_panel(window, cx)),
             );
-        // Otherwise the panel slides over the dimmed content (Planify).
+        // Otherwise the panel slides over the dimmed content.
         let details_overlay =
             (self.detail_panel_visible(cx) && !settings.always_show_details_sidebar).then(|| {
                 let panel = self.render_detail_panel(window, cx);
@@ -1991,7 +1988,7 @@ impl Render for Workspace {
                 this.cycle_project(-1, window, cx)
             }))
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| this.dismiss(window, cx)))
-            // Drop a Planify (or Metis) backup file anywhere on the window.
+            // Drop a backup file (Metis or another app) anywhere on the window.
             .on_drop(
                 cx.listener(|this, paths: &gpui::ExternalPaths, window, cx| {
                     this.open_dropped_file(paths, window, cx)

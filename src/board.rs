@@ -1,4 +1,4 @@
-//! Board (kanban) view, laid out like Planify's `Views/Project/Board.vala`:
+//! Board (kanban) view:
 //! one column per section (plus "No Section" when it has tasks), a header with
 //! an accent bar, count and menu, and cards that fit their content: the full
 //! title, a one-line description cut off where it doesn't fit, then pills for
@@ -46,7 +46,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut columns: Vec<(Option<Id>, String)> = Vec::new();
-        // Like Planify, "No Section" only appears when it has tasks.
+        // "No Section" only appears when it has tasks.
         if !self
             .store
             .root_items(project, None, self.show_completed)

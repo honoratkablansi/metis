@@ -1,4 +1,4 @@
-//! "Summary & Productivity" (Planify's `Dialogs/ProductivityReport`):
+//! "Summary & Productivity":
 //! daily and weekly goals, streak, a completion chart and a per-project
 //! breakdown. Uses gpui-component's `BarChart` and `Progress`.
 

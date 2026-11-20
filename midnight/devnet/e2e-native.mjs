@@ -140,9 +140,9 @@ try {
 
   // 2. Notarize a task.
   const content = `Ship v1 (native e2e ${new Date().toISOString()})`;
-  const planify = join(tmp, 'planify.json');
+  const backupFile = join(tmp, 'import.json');
   writeFileSync(
-    planify,
+    backupFile,
     JSON.stringify({
       version: '2.0',
       date: new Date().toISOString(),
@@ -152,8 +152,8 @@ try {
       items: [{ id: 'i1', content, description: 'An in-process notarization.', project_id: 'p1', priority: 1, child_order: 1 }],
     }),
   );
-  const imp = metis(bin, dataDir, ['import-planify', planify]);
-  check(imp.code === 0, 'metis import-planify', imp.out.trim() || imp.err.trim());
+  const imp = metis(bin, dataDir, ['import', backupFile]);
+  check(imp.code === 0, 'metis import', imp.out.trim() || imp.err.trim());
   const { DatabaseSync } = await import('node:sqlite');
   const db = new DatabaseSync(join(dataDir, 'metis.db'), { readOnly: true });
   const id = db.prepare('SELECT id FROM items WHERE content = ?').get(content)?.id;

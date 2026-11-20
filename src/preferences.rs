@@ -1,4 +1,4 @@
-//! Preferences dialog: the same pages and options as Planify's.
+//! Preferences dialog.
 
 use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div, prelude::*, px};
 
@@ -298,7 +298,7 @@ impl Workspace {
                         "p-backups",
                         "hard-drive-download",
                         "Backups",
-                        Some("Backup, restore, import from Planify".into()),
+                        Some("Backup, restore, import from another app".into()),
                         PrefPage::Backups,
                         cx,
                     ),
@@ -947,9 +947,9 @@ impl Workspace {
                 })
                 .collect()
         };
-        let planify_db = crate::import::find_planify_db();
-        let planify_rows: Vec<AnyElement> = self
-            .planify_backups
+        let external_db = crate::import::find_external_db();
+        let external_rows: Vec<AnyElement> = self
+            .external_backups
             .iter()
             .take(8)
             .enumerate()
@@ -962,7 +962,7 @@ impl Workspace {
                         .map(|n| n.to_string_lossy().to_string())
                         .unwrap_or_default()
                 } else {
-                    format!("Planify backup · {}", b.date)
+                    format!("Backup from another app · {}", b.date)
                 };
                 let subtitle = if empty {
                     "Empty backup".to_string()
@@ -970,10 +970,10 @@ impl Workspace {
                     format!("{} tasks · {} projects", b.tasks, b.projects)
                 };
                 pref_row(
-                    ("planify-backup", ix),
+                    ("external-backup", ix),
                     title,
                     Some(subtitle.as_str()),
-                    Button::new(("planify-backup-import", ix))
+                    Button::new(("external-backup-import", ix))
                         .label("Import")
                         .small()
                         .outline()
@@ -1053,25 +1053,25 @@ impl Workspace {
                 )
                 .into_any_element(),
             group(
-                Some("Import from Planify"),
+                Some("Import from Another App"),
                 vec![
                     pref_row(
-                        "planify-db",
-                        "Planify on this computer",
+                        "external-db",
+                        "Database on this computer",
                         Some(
-                            planify_db
+                            external_db
                                 .as_ref()
                                 .map(|p| p.display().to_string())
-                                .unwrap_or_else(|| "No Planify database found".into())
+                                .unwrap_or_else(|| "No database found".into())
                                 .as_str(),
                         ),
-                        Button::new("planify-import-db")
+                        Button::new("external-import-db")
                             .label("Import")
                             .small()
                             .primary()
-                            .disabled(planify_db.is_none())
+                            .disabled(external_db.is_none())
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(path) = planify_db.clone() {
+                                if let Some(path) = external_db.clone() {
                                     this.modal = Some(Modal::ConfirmImport(path));
                                     cx.notify();
                                 }
@@ -1079,17 +1079,17 @@ impl Workspace {
                         cx,
                     )
                     .into_any_element(),
-                    // Planify's own backups, newest first.
+                    // The other app's own backups, newest first.
                 ]
                 .into_iter()
-                .chain(planify_rows)
+                .chain(external_rows)
                 .chain([pref_row(
-                    "planify-file",
-                    "Other Planify backup or database file",
+                    "external-file",
+                    "Other backup or database file",
                     Some(
                         "Choose a .json backup or database.db — or drop the file onto this window",
                     ),
-                    Button::new("planify-import-file")
+                    Button::new("external-import-file")
                         .label("Choose File…")
                         .small()
                         .outline()
@@ -1212,7 +1212,7 @@ impl Workspace {
             )
     }
 
-    /// Add dialog (Planify's Quick Add): name, description, a toolbar for
+    /// Add dialog (Quick Add): name, description, a toolbar for
     /// date · labels · priority · reminders · deadline · pin, and a footer with
     /// the target "Project → Section" and the send button.
     fn render_quick_add(
@@ -1963,7 +1963,7 @@ impl Workspace {
                     .pt(px(8.))
                     .text_xs()
                     .text_color(t.text_placeholder)
-                    .child("Layout after Planify · chrome after Zed · built with GPUI"),
+                    .child("Chrome after Zed · built with GPUI"),
             )
             .child(self.render_update_section(cx))
             .child(
@@ -2152,7 +2152,7 @@ impl Workspace {
         use crate::import::FileKind;
         let t = theme(cx).clone();
         // Preview what's in the file before touching anything. Both Metis
-        // backups and Planify backups/databases can be restored.
+        // backups and other apps' backups/databases can be restored.
         let kind = crate::import::detect_file(&path);
         let (summary, valid) = match kind {
             FileKind::MetisBackup => {
@@ -2178,14 +2178,14 @@ impl Workspace {
                     true,
                 )
             }
-            FileKind::Planify => match crate::import::read_planify_file(&path) {
+            FileKind::External => match crate::import::read_external_file(&path) {
                 Ok(d) if d.items.is_empty() && d.projects.iter().all(|p| p.inbox) => (
-                    "This Planify backup is empty — there is nothing to restore.".to_string(),
+                    "This backup is empty — there is nothing to restore.".to_string(),
                     false,
                 ),
                 Ok(d) => (
                     format!(
-                        "Planify backup · {} projects · {} sections · {} tasks · {} labels",
+                        "Backup from another app · {} projects · {} sections · {} tasks · {} labels",
                         d.projects.iter().filter(|p| !p.inbox).count(),
                         d.sections.len(),
                         d.items.len(),
@@ -2195,10 +2195,7 @@ impl Workspace {
                 ),
                 Err(err) => (format!("{err:#}"), false),
             },
-            FileKind::Unknown => (
-                "This file is neither a Metis nor a Planify backup.".to_string(),
-                false,
-            ),
+            FileKind::Unknown => ("This file is not a supported backup.".to_string(), false),
         };
         let current = self.store.items.len();
         let name = path
@@ -2215,7 +2212,7 @@ impl Workspace {
                     .ghost()
                     .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx))),
             );
-            if kind == FileKind::Planify {
+            if kind == FileKind::External {
                 // Keep current data and add the backup instead.
                 row = row.child(
                     Button::new("restore-import-instead")
@@ -2285,9 +2282,9 @@ impl Workspace {
                                         .child(div().text_color(t.text_muted).child(
                                             "A backup of your current data is saved first, so you can restore it again from the list.",
                                         ))
-                                        .when(kind == FileKind::Planify, |d| {
+                                        .when(kind == FileKind::External, |d| {
                                             d.child(div().text_color(t.text_muted).child(
-                                                "To keep your current data and add this Planify backup to it, choose Import Instead.",
+                                                "To keep your current data and add this backup to it, choose Import Instead.",
                                             ))
                                         }),
                                 ),
@@ -2307,7 +2304,7 @@ impl Workspace {
         let t = theme(cx).clone();
         // Compute the preview once per file (reading + matching), not every frame.
         if self.import_preview.as_ref().is_none_or(|(p, _)| p != &path) {
-            let result = crate::import::read_planify_file(&path)
+            let result = crate::import::read_external_file(&path)
                 .and_then(|data| crate::import::plan(&self.store, &data))
                 .map_err(|err| format!("{err:#}"));
             self.import_preview = Some((path.clone(), result));
@@ -2399,7 +2396,7 @@ impl Workspace {
                         )
                     })
                     .child(div().text_xs().text_color(t.text_muted).child(
-                        "Planify's Inbox tasks go to your Inbox; matching projects and sections are reused, others are added. Your current data is backed up first, and the Planify file is only read.",
+                        "Inbox tasks go to your Inbox; matching projects and sections are reused, others are added. Your current data is backed up first, and the file is only read.",
                     ));
                 let p1 = path.clone();
                 let p2 = path.clone();
@@ -2421,7 +2418,7 @@ impl Workspace {
                                 .outline()
                                 .disabled(plan.new_tasks == 0 && plan.new_projects == 0)
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.import_planify(p1.clone(), OnExisting::Skip, window, cx)
+                                    this.import_external(p1.clone(), OnExisting::Skip, window, cx)
                                 })),
                         )
                         .child(
@@ -2429,13 +2426,18 @@ impl Workspace {
                                 .label("Replace Existing")
                                 .danger()
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.import_planify(p2.clone(), OnExisting::Replace, window, cx)
+                                    this.import_external(
+                                        p2.clone(),
+                                        OnExisting::Replace,
+                                        window,
+                                        cx,
+                                    )
                                 })),
                         )
                 } else {
                     buttons.child(Button::new("import-ok").label("Import").primary().on_click(
                         cx.listener(move |this, _, window, cx| {
-                            this.import_planify(p1.clone(), OnExisting::Skip, window, cx)
+                            this.import_external(p1.clone(), OnExisting::Skip, window, cx)
                         }),
                     ))
                 };
@@ -2443,7 +2445,7 @@ impl Workspace {
             }
         };
         self.dialog_frame("confirm-import", 500., cx)
-            .child(self.dialog_header("Import from Planify", "import-close", cx))
+            .child(self.dialog_header("Import from Another App", "import-close", cx))
             .child(body)
             .child(buttons)
             .into_any_element()

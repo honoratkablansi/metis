@@ -232,9 +232,9 @@ function taskId(dataDir, content) {
 async function metisLeg(bin, seed, contract, tmp) {
   const dataDir = join(tmp, 'metis-data');
   const content = `Ship v1 (e2e ${new Date().toISOString()})`;
-  const planify = join(tmp, 'planify.json');
+  const backupFile = join(tmp, 'import.json');
   writeFileSync(
-    planify,
+    backupFile,
     JSON.stringify({
       version: '2.0',
       date: new Date().toISOString(),
@@ -244,8 +244,8 @@ async function metisLeg(bin, seed, contract, tmp) {
       items: [{ id: 'i1', content, description: 'An end-to-end notarization.', project_id: 'p1', priority: 1, child_order: 1 }],
     }),
   );
-  const imp = metis(bin, dataDir, ['import-planify', planify]);
-  check(imp.code === 0, 'metis import-planify', imp.out.trim() || imp.err.trim());
+  const imp = metis(bin, dataDir, ['import', backupFile]);
+  check(imp.code === 0, 'metis import', imp.out.trim() || imp.err.trim());
   const id = await taskId(dataDir, content);
   if (!check(Number.isInteger(id), 'task in the throwaway store', `id ${id}`)) throw new Error('no task');
 

@@ -208,9 +208,9 @@ function walletView(bin, h) {
 }
 
 async function addTask(bin, h, tmp, content) {
-  const planify = join(tmp, `planify-${Date.now()}.json`);
+  const backupFile = join(tmp, `import-${Date.now()}.json`);
   writeFileSync(
-    planify,
+    backupFile,
     JSON.stringify({
       version: '2.0',
       date: new Date().toISOString(),
@@ -220,8 +220,8 @@ async function addTask(bin, h, tmp, content) {
       items: [{ id: `i${Date.now()}`, content, description: 'A fresh wallet, funded, registered and notarizing natively.', project_id: 'p1', priority: 1, child_order: 1 }],
     }),
   );
-  const imp = metis(bin, h, ['import-planify', '--skip-existing', planify]);
-  if (imp.code !== 0) die(`import-planify: ${imp.err}`);
+  const imp = metis(bin, h, ['import', '--skip-existing', backupFile]);
+  if (imp.code !== 0) die(`import: ${imp.err}`);
   const { DatabaseSync } = await import('node:sqlite');
   const db = new DatabaseSync(join(h.data, 'metis.db'), { readOnly: true });
   const row = db.prepare('SELECT id FROM items WHERE content = ?').get(content);
