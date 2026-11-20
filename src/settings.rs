@@ -183,6 +183,9 @@ pub struct Settings {
 
     // Status bar (Zed-style info bar, Metis-specific)
     pub show_status_bar: bool,
+    // Title bar across the top (Zed-style, Metis-specific). Always shown on
+    // macOS, where it holds the traffic lights.
+    pub show_title_bar: bool,
 
     // Notarize on Midnight (Metis-specific, docs/NOTARIZE.md). Off by default:
     // while it's off Metis makes no network calls.
@@ -394,6 +397,7 @@ impl Default for Settings {
             weekly_task_goal: 25,
             show_status_bar: true,
             notarize: NotarizeSettings::default(),
+            show_title_bar: true,
         }
     }
 }

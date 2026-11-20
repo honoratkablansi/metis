@@ -131,7 +131,7 @@ fn main() {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     titlebar: Some(platform::titlebar_options()),
                     window_decorations: platform::window_decorations(),
-                    window_min_size: Some(size(px(640.), px(420.))),
+                    window_min_size: Some(size(px(360.), px(420.))),
                     app_id: Some("dev.metis.Metis".into()),
                     ..Default::default()
                 },

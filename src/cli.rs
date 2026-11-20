@@ -101,7 +101,7 @@ pub fn run(args: &[String]) -> Option<i32> {
             0
         }
         "-V" | "--version" => {
-            println!("metis {}", env!("CARGO_PKG_VERSION"));
+            println!("metis {}", env!("METIS_VERSION"));
             0
         }
         "import-planify" => import_planify(rest),

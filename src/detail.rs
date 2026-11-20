@@ -224,7 +224,6 @@ impl Workspace {
         self.commit_edit(window, cx);
         self.detail_item = None;
         self.editing = None;
-        self.description_expanded = false;
         cx.notify();
     }
 
@@ -296,6 +295,12 @@ impl Workspace {
                         );
                         this.open_menu_below("panel-more", true, items, window, cx);
                     })),
+            )
+            // Pinned column with the title bar hidden: the window buttons sit
+            // at the far right, here.
+            .when(
+                settings.always_show_details_sidebar && !crate::title_bar::visible(&settings),
+                |d| d.children(self.window_controls(window, cx)),
             )
             .when(!settings.always_show_details_sidebar, |d| {
                 d.child(
@@ -487,10 +492,20 @@ impl Workspace {
             ));
 
         // ----- description
-        let expanded = self.description_expanded;
-        let description = Input::new(&self.description_input)
-            .appearance(false)
-            .when(expanded, |i| i.h(px(360.)));
+        // While the large editor is open it owns the input; show the text here.
+        let in_dialog = matches!(self.modal, Some(Modal::Description(_)));
+        let description: AnyElement = if in_dialog {
+            div()
+                .px(px(12.))
+                .py(px(4.))
+                .whitespace_normal()
+                .child(self.description_input.read(cx).value().to_string())
+                .into_any_element()
+        } else {
+            Input::new(&self.description_input)
+                .appearance(false)
+                .into_any_element()
+        };
 
         // ----- sub-tasks
         let subtasks: Vec<Item> = self.store.children(id).into_iter().cloned().collect();
@@ -667,25 +682,26 @@ impl Workspace {
                         self.panel_heading(
                             "Description",
                             Some(
-                                ui::icon_button(
-                                    "panel-expand",
-                                    if expanded { "minimize-2" } else { "maximize-2" },
-                                    cx,
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.description_expanded = !this.description_expanded;
-                                    cx.notify();
-                                }))
-                                .into_any_element(),
+                                ui::icon_button("panel-expand", "maximize-2", cx)
+                                    .tooltip(|w, cx| crate::sidebar::tooltip("Expand", w, cx))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_modal(Modal::Description(id), window, cx)
+                                    }))
+                                    .into_any_element(),
                             ),
                             cx,
                         ),
                     )
                     .child(
+                        // Grows to about five lines, then crops; expand to read
+                        // or edit the rest.
                         self.panel_box(cx)
+                            .flex_shrink_0()
                             .px(px(2.))
                             .py(px(8.))
                             .min_h(px(72.))
+                            .max_h(px(136.))
+                            .overflow_hidden()
                             .text_base()
                             .child(description),
                     )

@@ -86,3 +86,70 @@ pub fn install_menus(cx: &mut App) {
         },
     ]);
 }
+
+/// Start moving the window with the mouse (title bar / header drag).
+///
+/// Windows: GPUI has no `start_window_move` there, so ask Windows for its
+/// own move loop (which also gives Aero Snap). Posted, not sent, so the modal
+/// loop runs after the current GPUI event handler has returned.
+pub fn start_window_move(window: &gpui::Window) {
+    #[cfg(windows)]
+    win32::post_syscommand(window, win32::SC_DRAGMOVE);
+    #[cfg(not(windows))]
+    window.start_window_move();
+}
+
+/// Maximise, or restore when already maximised.
+///
+/// Windows: GPUI's `zoom_window` only ever maximises there.
+pub fn toggle_maximize(window: &gpui::Window) {
+    #[cfg(windows)]
+    win32::toggle_maximize(window);
+    #[cfg(not(windows))]
+    window.zoom_window();
+}
+
+#[cfg(windows)]
+mod win32 {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IsZoomed, PostMessageW, SW_MAXIMIZE, SW_RESTORE, ShowWindowAsync, WM_SYSCOMMAND,
+    };
+
+    /// `SC_MOVE | HTCAPTION`: move with the mouse, as if the caption was dragged.
+    pub const SC_DRAGMOVE: usize = 0xF012;
+
+    fn hwnd(window: &gpui::Window) -> Option<HWND> {
+        // `Window::window_handle` (GPUI) shadows the raw-window-handle trait.
+        match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+            RawWindowHandle::Win32(h) => Some(h.hwnd.get() as HWND),
+            _ => None,
+        }
+    }
+
+    pub fn post_syscommand(window: &gpui::Window, command: usize) {
+        if let Some(hwnd) = hwnd(window) {
+            // SAFETY: valid HWND of our own window; plain Win32 calls.
+            unsafe {
+                ReleaseCapture();
+                PostMessageW(hwnd, WM_SYSCOMMAND, command, 0);
+            }
+        }
+    }
+
+    pub fn toggle_maximize(window: &gpui::Window) {
+        if let Some(hwnd) = hwnd(window) {
+            // SAFETY: valid HWND of our own window; plain Win32 calls.
+            unsafe {
+                let cmd = if IsZoomed(hwnd) != 0 {
+                    SW_RESTORE
+                } else {
+                    SW_MAXIMIZE
+                };
+                ShowWindowAsync(hwnd, cmd);
+            }
+        }
+    }
+}

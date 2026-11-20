@@ -16,9 +16,7 @@ jobs:
       matrix:
         include:
           - os: ubuntu-22.04
-            suffix: x86_64.AppImage
           - os: windows-latest
-            suffix: x86_64.exe
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -38,8 +36,22 @@ jobs:
             libvulkan-dev libgl1-mesa-dev libfontconfig1-dev libfreetype6-dev \
             libssl-dev libzstd-dev libdbus-1-dev
 
+      # Tag name for releases; branch names (manual runs) may contain "/".
+      # VERSION is what About and `metis --version` show (see build.rs).
+      - name: Version and asset names
+        shell: bash
+        run: |
+          echo "NAME=metis-${GITHUB_REF_NAME//\//-}" >> "$GITHUB_ENV"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+          else
+            echo "VERSION=0.0.0-dev+${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+          fi
+          mkdir -p dist
+
       - name: Build
         env:
+          METIS_VERSION: ${{ env.VERSION }}
           # aws-lc-sys (pulled in by the Midnight crates) needs NASM on Windows
           # x86_64. Without it, use the prebuilt NASM objects the crate ships
           # (checked against source builds in aws-lc-rs CI). Ignored elsewhere.
@@ -49,17 +61,12 @@ jobs:
         # the ZK parameters are downloaded on first use, not bundled.
         run: cargo build --release --locked
 
-      # Tag name for releases; branch names (manual runs) may contain "/".
-      - name: Asset name
-        shell: bash
-        run: echo "ASSET=metis-${GITHUB_REF_NAME//\//-}-${{ matrix.suffix }}" >> "$GITHUB_ENV"
-
       - name: Package AppImage (Linux)
         if: runner.os == 'Linux'
         env:
           # No FUSE on the runner: linuxdeploy runs extracted.
           APPIMAGE_EXTRACT_AND_RUN: "1"
-          OUTPUT: ${{ env.ASSET }}
+          OUTPUT: dist/${{ env.NAME }}-x86_64.AppImage
         run: |
           curl -fsSL -o linuxdeploy \
             https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
@@ -71,15 +78,26 @@ jobs:
             --output appimage
           test -f "$OUTPUT"
 
-      - name: Package .exe (Windows)
+      - name: Package .exe and installer (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: Copy-Item target/release/metis.exe "$env:ASSET"
+        run: |
+          Copy-Item target/release/metis.exe "dist/$env:NAME-x86_64.exe"
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          & $iscc "/DAppVersion=$env:VERSION" `
+            "/DSourceExe=$PWD\target\release\metis.exe" `
+            "/DOutputName=$env:NAME-setup-x86_64" `
+            packaging\metis.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem dist
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ env.ASSET }}
-          path: ${{ env.ASSET }}
+          name: metis-${{ matrix.os }}
+          path: dist/*
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
