@@ -15,7 +15,7 @@
 //!   outputs don't generate DUST yet. Register for DUST signs and sends the
 //!   registration in-process, one transaction at a time with notarizations.
 
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::native::{self, Failure};
@@ -42,7 +42,9 @@ pub struct NativeNotary {
     seeds: Box<dyn SeedStore>,
     on_event: OnEvent,
     state: Mutex<State>,
-    wallet: Mutex<Option<native::Wallet>>,
+    /// Shared with [`native::locked`], which takes it briefly; the file
+    /// lock (across processes) is always taken before it.
+    wallet: Mutex<Option<Arc<Mutex<native::Wallet>>>>,
     sending: Mutex<()>,
 }
 
@@ -120,34 +122,68 @@ impl NativeNotary {
         st.failed.clone().map_or(Ok(()), Err)
     }
 
-    /// Run `f` on the wallet, made from the seed on first use.
-    fn with_wallet<R>(
-        &self,
-        f: impl FnOnce(&mut native::Wallet) -> Result<R, NotaryError>,
-    ) -> Result<R, NotaryError> {
+    /// The wallet, made from the seed on first use. Its state is kept in
+    /// the network's data dir (`native::persist`).
+    fn wallet(&self) -> Result<Arc<Mutex<native::Wallet>>, NotaryError> {
         self.check_running()?;
         let mut guard = lock(&self.wallet);
-        let wallet = match &mut *guard {
-            Some(w) => w,
-            empty => {
-                let seed = self.seed().inspect_err(|e| {
-                    if e.is_permanent() {
-                        lock(&self.state).failed = Some(e.clone());
-                    }
-                })?;
-                let w = native::Wallet::new(seed.expose_bytes(), self.config.network.id())
-                    .map_err(native_error)?;
-                drop(seed);
-                lock(&self.state).address = w.address().ok();
-                empty.insert(w)
+        if let Some(w) = &*guard {
+            return Ok(w.clone());
+        }
+        let seed = self.seed().inspect_err(|e| {
+            if e.is_permanent() {
+                lock(&self.state).failed = Some(e.clone());
             }
-        };
-        f(wallet)
+        })?;
+        let w = native::Wallet::with_state_dir(
+            seed.expose_bytes(),
+            self.config.network.id(),
+            &self.config.data_dir,
+        )
+        .map_err(native_error)?;
+        drop(seed);
+        lock(&self.state).address = w.address().ok();
+        let w = Arc::new(Mutex::new(w));
+        *guard = Some(w.clone());
+        Ok(w)
     }
 
     fn sync(&self) -> Result<native::Snapshot, NotaryError> {
         let indexer = self.endpoints.indexer().map_err(native_error)?;
-        self.with_wallet(|w| w.sync(&indexer).map_err(native_error))
+        let wallet = self.wallet()?;
+        // The file lock first, then the wallet (as `native::locked`).
+        let file = lock(&wallet).file().cloned();
+        let _held = file
+            .as_ref()
+            .map(|f| f.lock())
+            .transpose()
+            .map_err(native_error)?;
+        lock(&wallet).sync_locked(&indexer).map_err(native_error)
+    }
+
+    /// Run a transaction under the wallet's lock (see `native::locked`).
+    fn send<R>(
+        &self,
+        what: &'static str,
+        mut op: impl FnMut(&native::Snapshot, &mut native::Hooks<'_>) -> anyhow::Result<R>,
+        mut on_progress: impl FnMut(&native::Progress<'_>),
+    ) -> Result<R, NotaryError> {
+        let indexer = self.endpoints.indexer().map_err(native_error)?;
+        let wallet = self.wallet()?;
+        native::locked(&wallet, &indexer, |s, on_submit| {
+            let mut report = |p: native::Progress<'_>| {
+                log::info!("{what}: {}", p.line);
+                on_progress(&p);
+            };
+            op(
+                s,
+                &mut native::Hooks {
+                    report: &mut report,
+                    on_submit,
+                },
+            )
+        })
+        .map_err(native_error)
     }
 
     /// The address, NIGHT and DUST, synced with the chain. No proof server
@@ -167,7 +203,8 @@ impl NativeNotary {
     }
 
     pub fn funding_info(&self) -> Result<FundingInfo, NotaryError> {
-        let address = self.with_wallet(|w| w.address().map_err(native_error))?;
+        let wallet = self.wallet()?;
+        let address = lock(&wallet).address().map_err(native_error)?;
         Ok(FundingInfo {
             address,
             faucet_url: faucet_url(self.config.network).map(str::to_string),
@@ -180,28 +217,30 @@ impl NativeNotary {
     pub fn register_dust(&self) -> Result<u64, NotaryError> {
         // A registration may spend DUST too: one transaction at a time.
         let _one_at_a_time = lock(&self.sending);
-        let snapshot = self.sync()?;
-        match native::register_synced(&snapshot, &self.endpoints, |p| {
-            log::info!("register for DUST: {}", p.line)
-        }) {
-            Ok(r) => Ok(r.utxos as u64),
-            Err(e) if matches!(native::failure(&e), Some(Failure::AlreadyRegistered { .. })) => {
-                Ok(0)
-            }
-            Err(e) => Err(native_error(e)),
-        }
+        self.send(
+            "register for DUST",
+            |s, hooks| match native::register_synced(s, &self.endpoints, hooks) {
+                Ok(r) => Ok(r.utxos as u64),
+                Err(e)
+                    if matches!(native::failure(&e), Some(Failure::AlreadyRegistered { .. })) =>
+                {
+                    Ok(0)
+                }
+                Err(e) => Err(e),
+            },
+            |_| {},
+        )
     }
 
     /// Deploy a notary contract (immutable, the compiled-in circuit) and
     /// wait until the indexer knows it. Returns its address.
     pub fn deploy(&self) -> Result<String, NotaryError> {
         let _one_at_a_time = lock(&self.sending);
-        let snapshot = self.sync()?;
-        native::deploy_synced(&snapshot, &self.endpoints, |p| {
-            log::info!("deploy: {}", p.line)
-        })
-        .map(|d| d.address)
-        .map_err(native_error)
+        self.send(
+            "deploy",
+            |s, hooks| native::deploy_synced(s, &self.endpoints, hooks).map(|d| d.address),
+            |_| {},
+        )
     }
 
     pub fn notarize(&self, commitment: &[u8; 32]) -> Result<NotarizeOutcome, NotaryError> {
@@ -220,31 +259,25 @@ impl NativeNotary {
         let emit = |step| (self.on_event)(Event::Progress { commitment, step });
         emit(Step::Syncing);
         let started = Instant::now();
-        let snapshot = self.sync()?;
-        let sync_ms = started.elapsed().as_millis();
-        let outcome = native::notarize_synced(
-            &snapshot,
-            &self.endpoints,
-            contract,
-            commitment,
-            sync_ms,
-            |p| {
-                log::info!("notarize: {}", p.line);
-                match p.step {
-                    Some(native::Step::Proving) => emit(Step::Proving),
-                    Some(native::Step::Submitted { tx_hash }) => {
-                        (self.on_event)(Event::Submitted(Submitted {
-                            commitment,
-                            tx_hash,
-                        }));
-                        emit(Step::Submitted);
-                    }
-                    Some(native::Step::Included) => emit(Step::Included),
-                    None => {}
-                }
+        let outcome = self.send(
+            "notarize",
+            |s, hooks| {
+                let sync_ms = started.elapsed().as_millis();
+                native::notarize_synced(s, &self.endpoints, contract, commitment, sync_ms, hooks)
             },
-        )
-        .map_err(native_error)?;
+            |p| match &p.step {
+                Some(native::Step::Proving) => emit(Step::Proving),
+                Some(native::Step::Submitted { tx_hash }) => {
+                    (self.on_event)(Event::Submitted(Submitted {
+                        commitment,
+                        tx_hash: tx_hash.clone(),
+                    }));
+                    emit(Step::Submitted);
+                }
+                Some(native::Step::Included) => emit(Step::Included),
+                None => {}
+            },
+        )?;
         Ok(match outcome {
             native::Outcome::Included {
                 tx_hash,
@@ -257,6 +290,26 @@ impl NativeNotary {
                 block_time_ms: Some(block_time_ms),
             }),
             native::Outcome::AlreadyNotarized => NotarizeOutcome::AlreadyNotarized,
+            // The notarization exists: the other transaction made it. Ours
+            // failed (its fee, if it landed, is logged by `notarize_synced`).
+            native::Outcome::LostRace {
+                winner_tx,
+                block_height,
+                block_time_ms,
+                ours,
+                our_fee_reported,
+            } => {
+                log::warn!(
+                    "notarize: the same commitment landed first in {winner_tx}; ours {} (fee {})",
+                    ours.as_deref().unwrap_or("was refused by the node"),
+                    our_fee_reported.as_deref().unwrap_or("none")
+                );
+                NotarizeOutcome::Recorded(NotarizationTx {
+                    tx_hash: Some(winner_tx),
+                    block_height: Some(block_height),
+                    block_time_ms: Some(block_time_ms),
+                })
+            }
         })
     }
 
@@ -293,6 +346,8 @@ fn native_error(e: anyhow::Error) -> NotaryError {
         Some(f @ (Failure::AlreadyRegistered { .. } | Failure::NotEnoughNight { .. })) => {
             NativeError::Other(f.to_string())
         }
+        Some(Failure::NodeChanged(why)) => NativeError::NodeChanged(why),
+        Some(Failure::DustHistory(why)) => NativeError::Other(why),
         None => NativeError::Other(format!("{e:#}")),
     })
 }

@@ -130,6 +130,8 @@ pub enum NativeError {
         need: u128,
         cap: u128,
     },
+    /// The node's runtime isn't the one this Metis submits for.
+    NodeChanged(String),
     Other(String),
 }
 
@@ -160,6 +162,7 @@ impl NotaryError {
                 NativeError::NoNight => "NO_FUNDS",
                 NativeError::DustNotYet { .. } => "DUST_NOT_YET",
                 NativeError::NightTooSmall { .. } => "NIGHT_TOO_SMALL",
+                NativeError::NodeChanged(_) => "NODE_CHANGED",
                 NativeError::Other(_) => "NATIVE",
             },
         }
@@ -331,6 +334,10 @@ fn native_message(e: &NativeError) -> String {
              DUST, and the fee is about {}. Send more tNIGHT to this wallet, then try again.",
             format_amount(*cap, 15),
             format_amount(*need, 15)
+        ),
+        NativeError::NodeChanged(why) => format!(
+            "The Midnight node runs a newer runtime than this version of Metis knows how to submit to \
+             ({why}). Nothing was sent. Update Metis."
         ),
         NativeError::Other(why) => format!("Notarize failed: {why}"),
     }

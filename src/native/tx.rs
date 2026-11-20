@@ -15,8 +15,8 @@ use midnight_coin_structure::coin::{NIGHT, UserAddress};
 use midnight_coin_structure::contract::ContractAddress;
 use midnight_ledger_v9::construct::{PrePartitionContractCall, PreTranscript, SegmentSpecifier};
 use midnight_ledger_v9::dust::{
-    DustActions, DustLocalState, DustOutput, DustPublicKey, DustRegistration, DustSecretKey,
-    DustSpend,
+    DustActions, DustLocalState, DustNullifier, DustOutput, DustPublicKey, DustRegistration,
+    DustSecretKey, DustSpend, QualifiedDustOutput,
 };
 use midnight_ledger_v9::events::Event;
 use midnight_ledger_v9::structure::{
@@ -202,13 +202,38 @@ pub fn notarize_call(
     commitment: [u8; 32],
     ttl: Timestamp,
 ) -> Result<Stx> {
+    call_with_program(
+        rng,
+        network_id,
+        params,
+        address,
+        state,
+        commitment,
+        notarize_program(commitment)?,
+        ttl,
+    )
+}
+
+/// [`notarize_call`] with a given Impact program (the drift test feeds it a
+/// wrong one).
+#[allow(clippy::too_many_arguments)]
+fn call_with_program(
+    rng: &mut StdRng,
+    network_id: &str,
+    params: &LedgerParameters,
+    address: ContractAddress,
+    state: &ContractState<Db>,
+    commitment: [u8; 32],
+    program: Vec<Op<ResultModeVerify, Db>>,
+    ttl: Timestamp,
+) -> Result<Stx> {
     let call = PrePartitionContractCall {
         address,
         entry_point: EntryPointBuf(ENTRY_POINT.to_vec()),
         op: notarize_operation(state)?,
         pre_transcript: PreTranscript {
             context: QueryContext::new(state.data.clone(), address),
-            program: notarize_program(commitment)?,
+            program,
             comm_comm: None,
         },
         private_transcript_outputs: vec![],
@@ -275,13 +300,50 @@ impl Dust {
         self.state.wallet_balance(now)
     }
 
+    /// Whether some outputs are marked as spent by a transaction not seen
+    /// on-chain yet (`pending_until`).
+    pub fn has_pending(&self) -> bool {
+        self.state
+            .dust_utxos
+            .values()
+            .any(|u| u.pending_until.is_some())
+    }
+
+    /// Mark `spent` as spent by a transaction in flight, until `until` (the
+    /// ledger's own `pending_until`): `utxos()` and the balance skip them.
+    pub fn mark_pending(&mut self, spent: &[Spent], until: Timestamp) -> Result<()> {
+        for (nullifier, utxo) in spent {
+            if self.state.dust_utxos.contains_key(nullifier) {
+                self.state = self
+                    .state
+                    .add_utxo(nullifier, utxo, Some(until))
+                    .map_err(|e| anyhow!("marking DUST pending: {e}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Put back outputs of a transaction that failed or expired: those still
+    /// in the state (not spent after all) become spendable again.
+    pub fn put_back(&mut self, spent: &[Spent]) -> Result<usize> {
+        let mut n = 0;
+        for (nullifier, utxo) in spent {
+            if self.state.dust_utxos.contains_key(nullifier) {
+                self.state = self
+                    .state
+                    .add_utxo(nullifier, utxo, None)
+                    .map_err(|e| anyhow!("putting DUST back: {e}"))?;
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
     /// Spends worth `amount` in total from the wallet's outputs, as
-    /// midnight-node's toolkit (`DustWallet::speculative_spend`).
-    fn spends(
-        &self,
-        amount: u128,
-        now: Timestamp,
-    ) -> Result<Vec<DustSpend<ProofPreimageMarker, Db>>> {
+    /// midnight-node's toolkit (`DustWallet::speculative_spend`), and the
+    /// outputs they spend.
+    fn spends(&self, amount: u128, now: Timestamp) -> Result<(Vec<UnprovenDustSpend>, Vec<Spent>)> {
+        let mut spent = Vec::new();
         let mut spends = Vec::new();
         let mut remaining = amount;
         let mut state = self.state.clone();
@@ -301,6 +363,7 @@ impl Dust {
                 .spend(&self.secret, &qdo, v_fee, now)
                 .map_err(|e| anyhow!("spending DUST: {e:?}"))?;
             state = next;
+            spent.push((qdo.nullifier(&self.secret), qdo));
             spends.push(spend);
             remaining -= v_fee;
         }
@@ -310,16 +373,32 @@ impl Dust {
                 balance: self.balance(now),
             });
         }
-        Ok(spends)
+        Ok((spends, spent))
     }
 }
+
+type UnprovenDustSpend = DustSpend<ProofPreimageMarker, Db>;
+
+/// A DUST output spent by a transaction: its nullifier and the output.
+pub type Spent = (DustNullifier, QualifiedDustOutput);
 
 fn decode_events(events: &[(u64, Vec<u8>)]) -> Result<Vec<Event<Db>>> {
     events
         .iter()
         .map(|(id, raw)| {
-            tagged_deserialize::<Event<Db>>(&raw[..])
-                .map_err(|e| anyhow!("can't decode DUST event {id}: {e}"))
+            tagged_deserialize::<Event<Db>>(&raw[..]).map_err(|e| {
+                // Preview's first DUST events (before its upgrade to ledger
+                // 9) are ledger 8's `event[v9]`, which this ledger crate
+                // can't read.
+                if raw.starts_with(b"midnight:event[v9]:") {
+                    anyhow!(Failure::DustHistory(format!(
+                        "DUST event {id} is from an older ledger (ledger 8, `event[v9]`); this \
+                         Metis can only replay DUST history written by ledger 9"
+                    )))
+                } else {
+                    anyhow!("can't decode DUST event {id}: {e}")
+                }
+            })
         })
         .collect()
 }
@@ -388,6 +467,8 @@ pub struct Paid {
     pub dust_spends: usize,
     /// SPECK those spends pay in all.
     pub dust_paid: u128,
+    /// The outputs those spends spend.
+    pub spent: Vec<Spent>,
 }
 
 /// Signs a candidate transaction: called on every fee-paid candidate, so
@@ -413,8 +494,8 @@ pub fn pay_fees(
 ) -> Result<Paid> {
     let mut amount = extra;
     for _ in 0..10 {
-        let spends = if amount == 0 {
-            vec![]
+        let (spends, spent) = if amount == 0 {
+            (vec![], vec![])
         } else {
             dust.spends(amount, now)?
         };
@@ -427,6 +508,7 @@ pub fn pay_fees(
                 fee,
                 dust_spends,
                 dust_paid: amount,
+                spent,
             });
         }
         amount += missing;
@@ -669,6 +751,65 @@ mod tests {
             )
             .map_err(|e| anyhow!("{e:?}"))?;
         Ok(res.context.state.get_ref().clone())
+    }
+
+    /// The proof preimage of the notarize call in `stx`.
+    fn call_preimage(stx: &Stx) -> std::sync::Arc<ProofPreimage> {
+        use midnight_ledger_v9::structure::{ContractAction, ProofPreimageVersioned};
+        let intent = stx.intents.get(&SEGMENT).unwrap();
+        for action in intent.actions.iter_deref() {
+            if let ContractAction::Call(call) = action {
+                return match &call.proof {
+                    ProofPreimageVersioned::V2(p) => p.clone(),
+                    _ => panic!("a newer proof preimage version"),
+                };
+            }
+        }
+        panic!("no call in the intent")
+    }
+
+    /// Drift guard: the hand-written Impact program, run through the ledger
+    /// into a proof preimage, satisfies the compiled `notarize` circuit
+    /// (`notarize.bzkir`, the same check the prover runs before proving). A
+    /// change to `notary.compact` that isn't copied into `notarize_program`
+    /// fails here, without keys or a network. A wrong program fails too.
+    #[test]
+    fn program_matches_the_compiled_circuit() {
+        use rand::SeedableRng as _;
+
+        let ir: zkir_v3::IrSource = tagged_deserialize(prover::NOTARIZE_IR).unwrap();
+        let state = notary_contract().unwrap();
+        let params = midnight_ledger_v9::structure::INITIAL_PARAMETERS;
+        let ttl = Timestamp::from_secs(1_795_106_400);
+        let address = ContractAddress::default();
+        for c in [[7u8; 32], [0u8; 32], [0xff; 32]] {
+            let mut rng = StdRng::seed_from_u64(3);
+            let stx =
+                notarize_call(&mut rng, "undeployed", &params, address, &state, c, ttl).unwrap();
+            let checked = call_preimage(&stx).check(&ir);
+            assert!(checked.is_ok(), "{checked:?}");
+        }
+        // Counting by 2 instead of 1: the circuit refuses the transcript.
+        let c = [7u8; 32];
+        let mut program = notarize_program(c).unwrap();
+        let at = program
+            .iter()
+            .position(|op| matches!(op, Op::Addi { .. }))
+            .unwrap();
+        program[at] = Op::Addi { immediate: 2 };
+        let mut rng = StdRng::seed_from_u64(3);
+        let bad = call_with_program(
+            &mut rng,
+            "undeployed",
+            &params,
+            address,
+            &state,
+            c,
+            program,
+            ttl,
+        )
+        .unwrap();
+        assert!(call_preimage(&bad).check(&ir).is_err());
     }
 
     #[test]
@@ -1001,5 +1142,68 @@ mod tests {
         assert!(intent.guaranteed_unshielded_offer.is_none());
         assert_eq!(intent.fallible_unshielded_offer.unwrap().inputs.len(), 3);
         assert!(transfer(&mut rng(), "undeployed", vk, &[night(3, 1)], other, 4, ttl).is_err());
+    }
+}
+
+/// Why two notarizations built on the same contract state can't both land
+/// while the contract is young: the ledger declares a call's gas from its
+/// cost at build time plus 20% of the net bytes written, and checks it when
+/// the call is applied. While the `commitments` set has fewer than about 9
+/// members, one more member (another notarization landing first) raises the
+/// bytes written beyond that, and the node refuses the second call
+/// ("Custom error: 104", a transcript error). From about 9 members on, the
+/// cost no longer changes with each insert.
+#[cfg(test)]
+mod concurrent_budget {
+    use super::*;
+    use midnight_base_crypto::cost_model::RunningCost;
+    use midnight_onchain_runtime::state::ChargedState;
+
+    fn cost(n: u32) -> RunningCost {
+        let mut map = midnight_storage::storage::HashMap::new();
+        for i in 0..n {
+            let mut k = [0u8; 32];
+            k[..4].copy_from_slice(&i.to_le_bytes());
+            k[31] = 1;
+            map = map.insert(AlignedValue::from(k), StateValue::Null);
+        }
+        let state: StateValue<Db> = StateValue::Array(
+            vec![
+                StateValue::Map(map),
+                StateValue::Cell(Sp::new(AlignedValue::from(u64::from(n)))),
+            ]
+            .into(),
+        );
+        QueryContext::new(ChargedState::new(state), ContractAddress::default())
+            .query(
+                &notarize_program([9; 32]).unwrap(),
+                None,
+                &midnight_ledger_v9::structure::INITIAL_PARAMETERS
+                    .cost_model
+                    .runtime_cost_model,
+            )
+            .unwrap()
+            .gas_cost
+    }
+
+    /// The ledger's declared bytes (`construct.rs`, `gas_heuristic`) for a
+    /// call built with `n` members, against what it costs with `n + 1`.
+    fn fits_after_one_more(n: u32) -> bool {
+        let (built, applied) = (cost(n), cost(n + 1));
+        let churned = built.bytes_written.min(built.bytes_deleted);
+        let net = built.bytes_written - churned;
+        let declared_written = churned + (net as f64 * 1.2).ceil() as u64;
+        let declared_deleted = (built.bytes_deleted as f64 * 0.95).floor() as u64;
+        applied.bytes_written <= declared_written && applied.bytes_deleted >= declared_deleted
+    }
+
+    #[test]
+    fn young_contracts_refuse_a_concurrent_second_call() {
+        for n in 0..6 {
+            assert!(!fits_after_one_more(n), "{n}");
+        }
+        for n in [10, 20, 50, 100] {
+            assert!(fits_after_one_more(n), "{n}");
+        }
     }
 }
