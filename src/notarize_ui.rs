@@ -30,8 +30,8 @@ use crate::notary::{self, Target};
 use crate::seed::{self, Seed};
 use crate::settings::{MidnightNetwork, NotaryBackend, Settings};
 use crate::store::{Id, Notarization, NotarizationStatus, Store};
-use crate::ui::{self, MenuItem, combo_value, group, icon, pref_row, switch, theme};
-use crate::workspace::{Modal, PrefPage, Workspace, click_point};
+use crate::ui::{self, MenuItem, group, icon, pref_row, switch, theme};
+use crate::workspace::{Modal, PrefPage, Workspace};
 
 /// How often the wallet status is refreshed while Notarize is on.
 const STATUS_EVERY: Duration = Duration::from_secs(20);
@@ -816,12 +816,11 @@ impl Workspace {
             "mn-network",
             "Network",
             Some("Test networks only; their tokens have no value"),
-            combo_value(network.label(), cx),
+            crate::preferences::anchored_combo(&self.anchors, "mn-network", network.label(), cx),
             cx,
         )
         .cursor_pointer()
         .on_click(cx.listener(move |this, _, window, cx| {
-            let pos = click_point(window);
             let items = MidnightNetwork::ALL
                 .into_iter()
                 .map(|n| {
@@ -833,7 +832,7 @@ impl Workspace {
                     .checked(n == network)
                 })
                 .collect();
-            this.open_menu(pos, items, cx);
+            this.open_menu_below("mn-network", true, items, window, cx);
         }))
         .into_any_element();
         body.push(

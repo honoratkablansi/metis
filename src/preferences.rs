@@ -9,7 +9,7 @@ use crate::settings::{
 use crate::store::{Id, Store};
 use crate::theme::{ACCENTS, Appearance, accent_hex, filter_color, item_color};
 use crate::ui::{self, MenuItem, combo_value, group, icon, pref_row, stepper, switch, theme};
-use crate::workspace::{Modal, PrefPage, Workspace, click_point};
+use crate::workspace::{Anchors, Modal, PrefPage, Workspace, track_anchor_in};
 use gpui_component::Disableable as _;
 use gpui_component::Sizable as _;
 use gpui_component::button::{Button, ButtonVariants as _};
@@ -46,21 +46,30 @@ fn switch_row(
     .into_any_element()
 }
 
-/// A combo row: shows the current choice, opens a menu of all choices.
-fn combo_row(
-    id: &'static str,
-    title: &'static str,
-    subtitle: Option<&'static str>,
-    choices: Vec<&'static str>,
-    selected: usize,
-    set: fn(&mut Settings, usize),
-    cx: &mut Context<W>,
-) -> AnyElement {
-    let value = choices.get(selected).copied().unwrap_or("");
-    pref_row(id, title, subtitle, combo_value(value, cx), cx)
+impl Workspace {
+    /// A combo row: shows the current choice, opens a menu of all choices right
+    /// under it (the same place wherever the row is clicked).
+    #[allow(clippy::too_many_arguments)]
+    fn combo_row(
+        &self,
+        id: &'static str,
+        title: &'static str,
+        subtitle: Option<&'static str>,
+        choices: Vec<&'static str>,
+        selected: usize,
+        set: fn(&mut Settings, usize),
+        cx: &mut Context<W>,
+    ) -> AnyElement {
+        let value = choices.get(selected).copied().unwrap_or("");
+        pref_row(
+            id,
+            title,
+            subtitle,
+            anchored_combo(&self.anchors, id, value, cx),
+            cx,
+        )
         .cursor_pointer()
         .on_click(cx.listener(move |this, _, window, cx| {
-            let pos = click_point(window);
             let items = choices
                 .iter()
                 .enumerate()
@@ -71,9 +80,24 @@ fn combo_row(
                     .checked(ix == selected)
                 })
                 .collect();
-            this.open_menu(pos, items, cx);
+            this.open_menu_below(id, true, items, window, cx);
         }))
         .into_any_element()
+    }
+}
+
+/// The current choice of a combo row, tracked as `key` so its menu opens
+/// right-aligned under it.
+pub fn anchored_combo(
+    anchors: &Anchors,
+    key: &'static str,
+    value: impl Into<SharedString>,
+    cx: &gpui::App,
+) -> gpui::Div {
+    div()
+        .relative()
+        .child(combo_value(value, cx))
+        .child(track_anchor_in(anchors, key))
 }
 
 fn nav_row(
@@ -384,7 +408,7 @@ impl Workspace {
             group(
                 Some("Projects"),
                 vec![
-                    combo_row(
+                    self.combo_row(
                         "sort-projects",
                         "Sort by",
                         None,
@@ -393,7 +417,7 @@ impl Workspace {
                         |s, ix| s.projects_sort_by = if ix == 0 { ProjectsSortBy::Custom } else { ProjectsSortBy::Alphabetically },
                         cx,
                     ),
-                    combo_row(
+                    self.combo_row(
                         "order-projects",
                         "Ordered",
                         None,
@@ -418,7 +442,7 @@ impl Workspace {
             group(
                 Some("Date and Time"),
                 vec![
-                    combo_row(
+                    self.combo_row(
                         "clock-format",
                         "Clock Format",
                         None,
@@ -427,7 +451,7 @@ impl Workspace {
                         |s, ix| s.clock_format = if ix == 0 { ClockFormat::H24 } else { ClockFormat::H12 },
                         cx,
                     ),
-                    combo_row(
+                    self.combo_row(
                         "start-week",
                         "Start of the Week",
                         None,
@@ -450,7 +474,7 @@ impl Workspace {
             group(
                 Some("General"),
                 vec![
-                    combo_row(
+                    self.combo_row(
                         "complete-task",
                         "Task Completion",
                         Some("Choose how tasks behave when marked as complete"),
@@ -459,7 +483,7 @@ impl Workspace {
                         |s, ix| s.complete_task = if ix == 0 { CompleteTask::Instantly } else { CompleteTask::WithUndo },
                         cx,
                     ),
-                    combo_row(
+                    self.combo_row(
                         "default-priority",
                         "Default Priority",
                         None,
@@ -469,7 +493,7 @@ impl Workspace {
                         cx,
                     ),
                     switch_row("cross-out", "Cross Out Completed Tasks", None, |s| s.underline_completed_tasks, |s, v| s.underline_completed_tasks = v, cx),
-                    combo_row(
+                    self.combo_row(
                         "new-task-position",
                         "New Task Position",
                         None,
@@ -493,7 +517,7 @@ impl Workspace {
                 Some("Reminders"),
                 vec![
                     switch_row("auto-reminders", "Enabled", None, |s| s.automatic_reminders_enabled, |s, v| s.automatic_reminders_enabled = v, cx),
-                    combo_row(
+                    self.combo_row(
                         "auto-reminders-when",
                         "Automatic reminders",
                         Some("When to remind you about tasks that have a due time"),

@@ -333,9 +333,7 @@ pub struct Workspace {
     pub visible_order: Vec<Id>,
     pub productivity_range: u64,
     /// Element bounds recorded during paint, keyed by name (menu anchoring).
-    pub anchors: std::rc::Rc<
-        std::cell::RefCell<std::collections::HashMap<SharedString, gpui::Bounds<Pixels>>>,
-    >,
+    pub anchors: Anchors,
     /// Description box in the details panel shown tall.
     /// Notarize on Midnight (`notarize_ui.rs`).
     pub notarize: crate::notarize_ui::NotarizeUi,
@@ -1093,16 +1091,7 @@ impl Workspace {
     /// Invisible element that records where its parent was laid out, so a
     /// menu can open right under it (see [`Workspace::open_menu_below`]).
     pub fn track_anchor(&self, key: impl Into<SharedString>) -> impl IntoElement {
-        let key = key.into();
-        let anchors = self.anchors.clone();
-        gpui::canvas(
-            move |bounds, _, _| {
-                anchors.borrow_mut().insert(key, bounds);
-            },
-            |_, _, _, _| {},
-        )
-        .absolute()
-        .inset_0()
+        track_anchor_in(&self.anchors, key)
     }
 
     /// Open a menu under the element tracked as `key`: left-aligned, or
@@ -2124,6 +2113,25 @@ impl Workspace {
                 window.show_window_menu(ev.position);
             })
     }
+}
+
+/// Element bounds recorded during paint, keyed by name (menu anchoring).
+pub type Anchors =
+    std::rc::Rc<std::cell::RefCell<std::collections::HashMap<SharedString, gpui::Bounds<Pixels>>>>;
+
+/// [`Workspace::track_anchor`] for code that has the anchors but not the
+/// workspace (free render helpers).
+pub fn track_anchor_in(anchors: &Anchors, key: impl Into<SharedString>) -> impl IntoElement {
+    let key = key.into();
+    let anchors = anchors.clone();
+    gpui::canvas(
+        move |bounds, _, _| {
+            anchors.borrow_mut().insert(key, bounds);
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0()
 }
 
 pub fn click_point(window: &Window) -> Point<Pixels> {
