@@ -13,7 +13,8 @@
 //    never-submitted commitment and an unknown transaction must fail.
 //
 // The notary contract comes from CONTRACT (hex address), or is deployed first
-// with the sidecar (that one step needs Node and the proof server).
+// in Rust (`metis notarize --native --deploy`, phase B4): no Node and no proof
+// server anywhere.
 //
 // Environment (all optional):
 //   WALLETS           wallets file (default midnight/devnet/wallets.json)
@@ -23,26 +24,22 @@
 //                     default: `cargo build --features native`, then the binary it reports
 //   NODE_URL          default ws://127.0.0.1:19944
 //   INDEXER_URL       default http://127.0.0.1:18088/api/v4/graphql
-//   PROOF_SERVER_URL  default http://127.0.0.1:16300 (deploy only)
 //   KEEP_TMP=1        keep the temporary directory
 
-import { spawn, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { chmodSync, copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, '..', '..');
-const sidecarDir = join(repo, 'midnight', 'sidecar');
 const env = {
   wallets: process.env.WALLETS ?? join(here, 'wallets.json'),
   wallet: process.env.WALLET ?? 'B',
   node: process.env.NODE_URL ?? 'ws://127.0.0.1:19944',
   indexer: process.env.INDEXER_URL ?? 'http://127.0.0.1:18088/api/v4/graphql',
-  proofServer: process.env.PROOF_SERVER_URL ?? 'http://127.0.0.1:16300',
 };
 
 const t0 = Date.now();
@@ -84,46 +81,22 @@ function wallet() {
   return w;
 }
 
-/** Deploy a notary contract with the sidecar (the only Node step). */
-async function deploy(seed, tmp) {
-  if (!existsSync(join(sidecarDir, 'node_modules'))) {
-    if (spawnSync('npm', ['ci', '--no-fund', '--no-audit'], { cwd: sidecarDir, stdio: 'inherit' }).status !== 0) die('npm ci failed');
-  }
-  if (spawnSync('npm', ['run', 'build', '--silent'], { cwd: sidecarDir, stdio: ['ignore', 'ignore', 'inherit'] }).status !== 0) {
-    die('sidecar build failed');
-  }
-  const child = spawn('node', [join(sidecarDir, 'dist', 'main.js')], { stdio: ['pipe', 'pipe', 'ignore'] });
-  const waiting = new Map();
-  let next = 1;
-  createInterface({ input: child.stdout }).on('line', (line) => {
-    const msg = JSON.parse(line);
-    waiting.get(msg.id)?.(msg);
-  });
-  const call = (method, params = {}) =>
-    new Promise((r) => {
-      const id = next++;
-      waiting.set(id, r);
-      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
-    });
-  const init = await call('init', {
-    networkId: 'undeployed',
-    nodeUrl: env.node,
-    indexerUrl: env.indexer,
-    proofServerUrl: env.proofServer,
-    dataDir: join(tmp, 'sidecar-data'),
-    seed,
-  });
-  if (init.error) die(`sidecar init: ${JSON.stringify(init.error)}`);
-  for (;;) {
-    const s = await call('status');
-    if (s.error) die(`sidecar status: ${JSON.stringify(s.error)}`);
-    if (s.result.synced) break;
-    await new Promise((r) => setTimeout(r, 500));
-  }
-  const dep = await call('deploy');
-  await call('shutdown');
-  if (dep.error) die(`deploy: ${JSON.stringify(dep.error)}`);
-  return dep.result.contractAddress;
+/** Deploy a notary contract in Rust (B4); checks the address is announced and confirmed. */
+function deploy(bin, dataDir, tmp, seed) {
+  const config = join(tmp, 'deploy-config.json');
+  writeFileSync(config, JSON.stringify({ networkId: 'undeployed', nodeUrl: env.node, indexerUrl: env.indexer, seed }), { mode: 0o600 });
+  const t = Date.now();
+  const r = metis(bin, dataDir, ['notarize', '--native', '--dev-config', config, '--deploy']);
+  console.log(r.out.trim().replace(/^/gm, '      '));
+  const announced = /deploying a notary contract at ([0-9a-f]{64})/.exec(r.out)?.[1];
+  const deployed = /✔ deployed notary contract ([0-9a-f]{64})/.exec(r.out)?.[1];
+  check(
+    r.code === 0 && deployed && deployed === announced && r.out.includes(`the indexer knows the notary contract ${deployed}`),
+    'Rust deploy: the address known before submitting is the one the indexer confirms',
+    `${Date.now() - t} ms${r.code === 0 ? '' : `; ${r.err.trim()}`}`,
+  );
+  if (!deployed) die('deploy failed');
+  return deployed;
 }
 
 function metis(bin, dataDir, args) {
@@ -143,8 +116,8 @@ try {
 
   let contract = process.env.CONTRACT?.replace(/^0x/, '').toLowerCase();
   if (!contract) {
-    say('deploying a notary contract with the sidecar');
-    contract = await deploy(seed, tmp);
+    say('deploying a notary contract in Rust');
+    contract = deploy(bin, join(tmp, 'metis-data'), tmp, seed);
   }
   say(`contract ${contract}`);
 

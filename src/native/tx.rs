@@ -20,21 +20,22 @@ use midnight_ledger_v9::dust::{
 };
 use midnight_ledger_v9::events::Event;
 use midnight_ledger_v9::structure::{
-    Intent, LedgerParameters, ProofMarker, ProofPreimageMarker, Signature, SignatureVerifyingKey,
-    SigningKey as LedgerSigningKey, StandardTransaction, Transaction, UnshieldedOffer, UtxoOutput,
-    UtxoSpend,
+    ContractDeploy, Intent, LedgerParameters, ProofMarker, ProofPreimageMarker, Signature,
+    SignatureVerifyingKey, SigningKey as LedgerSigningKey, StandardTransaction, Transaction,
+    UnshieldedOffer, UtxoOutput, UtxoSpend,
 };
 use midnight_onchain_runtime::context::QueryContext;
 use midnight_onchain_runtime::ops::{Key, Op};
 use midnight_onchain_runtime::result_mode::ResultModeVerify;
 use midnight_onchain_runtime::state::{
-    AlignedValueChecked, ContractOperation, ContractState, EntryPointBuf, StateValue,
+    AlignedValueChecked, ContractMaintenanceAuthority, ContractOperation, ContractState,
+    EntryPointBuf, StateValue,
 };
 use midnight_serialize::{Serializable as _, tagged_deserialize, tagged_serialize};
 use midnight_storage::arena::Sp;
 use midnight_storage::db::InMemoryDB;
 use midnight_transient_crypto::commitment::{PedersenRandomness, PureGeneratorPedersen};
-use midnight_transient_crypto::proofs::{KeyLocation, ProofPreimage};
+use midnight_transient_crypto::proofs::{KeyLocation, ProofPreimage, VerifierKey};
 use rand::Rng as _;
 use rand::rngs::StdRng;
 
@@ -135,6 +136,56 @@ pub fn notarize_operation(state: &ContractState<Db>) -> Result<ContractOperation
         bail!(Failure::WrongVerifierKey);
     }
     Ok((*op).clone())
+}
+
+// ----- deploy ----------------------------------------------------------------------
+
+/// The notary's initial ledger state, as its compiled constructor builds it
+/// (`index.js`, `initialState`): field 0 the `commitments` set (an empty
+/// map), field 1 the `count` counter (a cell holding 0 as a `u64`).
+pub fn notary_initial_state() -> StateValue<Db> {
+    StateValue::Array(
+        vec![
+            StateValue::Map(midnight_storage::storage::HashMap::new()),
+            StateValue::Cell(Sp::new(AlignedValue::from(0u64))),
+        ]
+        .into(),
+    )
+}
+
+/// The notary contract as deployed by Metis: the initial state, one
+/// operation `notarize` with the compiled-in ZKIR v3 verifier key (no IR,
+/// as midnight-js deploys), and an empty maintenance authority.
+///
+/// The empty authority (no committee, threshold 1) makes the contract
+/// immutable: a maintenance update needs at least one signature from a
+/// committee member, and there are none, so nobody can ever replace the
+/// verifier key or the authority. A notary's rules should never change.
+pub fn notary_contract() -> Result<ContractState<Db>> {
+    let vk: VerifierKey = tagged_deserialize(NOTARIZE_VERIFIER)
+        .map_err(|e| anyhow!("the compiled-in notarize verifier key doesn't decode: {e}"))?;
+    let operations = midnight_storage::storage::HashMap::new().insert(
+        EntryPointBuf(ENTRY_POINT.to_vec()),
+        ContractOperation::new(Some(vk), None),
+    );
+    Ok(ContractState::new(
+        notary_initial_state(),
+        operations,
+        ContractMaintenanceAuthority::new(),
+    ))
+}
+
+/// A deploy of a fresh notary (random nonce), alone in the segment-1
+/// intent, fees unpaid. Its address is known now: the hash of the deploy.
+pub fn deploy(
+    rng: &mut StdRng,
+    network_id: &str,
+    ttl: Timestamp,
+) -> Result<(Stx, ContractAddress)> {
+    let deploy = ContractDeploy::new(rng, notary_contract()?);
+    let address = deploy.address();
+    let intent = Intent::new(rng, None, None, vec![], vec![], vec![deploy], None, ttl);
+    Ok((standard(network_id, intent), address))
 }
 
 pub fn decode_contract_state(bytes: &[u8]) -> Result<ContractState<Db>> {
@@ -335,6 +386,8 @@ pub struct Paid {
     pub fee: u128,
     /// DUST spends added (each needs a proof).
     pub dust_spends: usize,
+    /// SPECK those spends pay in all.
+    pub dust_paid: u128,
 }
 
 /// Signs a candidate transaction: called on every fee-paid candidate, so
@@ -373,6 +426,7 @@ pub fn pay_fees(
                 tx: candidate,
                 fee,
                 dust_spends,
+                dust_paid: amount,
             });
         }
         amount += missing;
@@ -615,6 +669,57 @@ mod tests {
             )
             .map_err(|e| anyhow!("{e:?}"))?;
         Ok(res.context.state.get_ref().clone())
+    }
+
+    #[test]
+    fn initial_state_is_the_test_helpers() {
+        assert!(notary_initial_state() == notary_state(&[]));
+    }
+
+    /// The deploy: the notary's initial state, `notarize` with the
+    /// compiled-in verifier key (accepted by the same check as an on-chain
+    /// notary), an empty authority, no balance; the address is the hash of
+    /// the deploy, so a new nonce gives a new address.
+    #[test]
+    fn deploy_shape_and_address() {
+        use midnight_ledger_v9::structure::ContractAction;
+        use rand::SeedableRng as _;
+
+        let ttl = Timestamp::from_secs(1_795_106_400);
+        let (stx, address) = deploy(&mut StdRng::seed_from_u64(1), "undeployed", ttl).unwrap();
+        let intent = stx.intents.get(&SEGMENT).unwrap();
+        assert!(intent.guaranteed_unshielded_offer.is_none());
+        assert!(intent.fallible_unshielded_offer.is_none());
+        assert!(intent.dust_actions.is_none());
+        assert_eq!(intent.ttl, ttl);
+        let actions: Vec<_> = intent.actions.iter_deref().cloned().collect();
+        assert_eq!(actions.len(), 1);
+        let ContractAction::Deploy(d) = &actions[0] else {
+            panic!("not a deploy")
+        };
+        assert_eq!(d.address(), address);
+        let state = &d.initial_state;
+        assert!(state.data.get_ref().clone() == notary_state(&[]));
+        assert!(notarize_operation(state).is_ok());
+        assert_eq!(state.operations.iter().count(), 1);
+        let auth = &state.maintenance_authority;
+        assert!(auth.committee.is_empty());
+        assert_eq!((auth.threshold, auth.counter), (1, 0));
+        assert!(state.balance.iter().next().is_none());
+        // The address is SHA-256 of the tagged deploy.
+        let mut bytes = Vec::new();
+        tagged_serialize(&**d, &mut bytes).unwrap();
+        let digest: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&bytes).into();
+        assert_eq!(address.0.0, digest);
+        // Same seed, same address; another nonce, another address.
+        let (_, again) = deploy(&mut StdRng::seed_from_u64(1), "undeployed", ttl).unwrap();
+        assert_eq!(again, address);
+        let (_, other) = deploy(&mut StdRng::seed_from_u64(2), "undeployed", ttl).unwrap();
+        assert_ne!(other, address);
+        // Unbalanced only in DUST (the fee), nothing else.
+        let tx = Transaction::Standard(stx);
+        let balance = tx.balance(None).unwrap();
+        assert!(balance.values().all(|v| *v >= 0), "{balance:?}");
     }
 
     /// The program runs on the notary's state: inserts the commitment and

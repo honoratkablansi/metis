@@ -1064,6 +1064,13 @@ impl SidecarNotary {
         Ok(v.get("registered").and_then(Value::as_u64).unwrap_or(0))
     }
 
+    /// Deploy a notary contract with the sidecar (it refuses unless the
+    /// network is `undeployed`). Returns its address.
+    pub fn deploy(&self) -> Result<String, NotaryError> {
+        let v = self.call("deploy", json!({}))?;
+        str_field(&v, "contractAddress")
+    }
+
     /// Record `commitment` on-chain and wait for its block. Not retried
     /// after a crash: the transaction may be in flight; the resume logic
     /// looks it up instead.
@@ -1138,6 +1145,19 @@ pub enum Event {
 }
 
 pub type OnEvent = Arc<dyn Fn(Event) + Send + Sync>;
+
+/// Why a deploy on `network` is refused, if it is: anywhere but the local
+/// devnet, unless the user asked explicitly (`public`).
+pub fn deploy_refusal(network: MidnightNetwork, public: bool) -> Option<NotaryError> {
+    (network != MidnightNetwork::Undeployed && !public).then(|| {
+        NotaryError::Config(format!(
+            "Deploying a notary contract on {} is refused by default: a contract there is permanent and \
+             public, and costs DUST. Use the network's shared notary contract, or pass \
+             --on-public-network to deploy anyway.",
+            network.label()
+        ))
+    })
+}
 
 /// The faucet page of a test network.
 #[cfg_attr(not(feature = "native"), allow(dead_code))] // made by the native backend
@@ -1243,6 +1263,17 @@ impl Notary {
     /// looks it up instead.
     pub fn notarize(&self, commitment: &[u8; 32]) -> Result<NotarizeOutcome, NotaryError> {
         each!(self, n => n.notarize(commitment))
+    }
+
+    /// Deploy a new notary contract for this network and wait for its block.
+    /// Returns its address (hex); the caller stores it in the settings.
+    /// Refused on a public network unless `public` says the user asked for
+    /// it explicitly: a contract there is permanent and costs real DUST.
+    pub fn deploy(&self, public: bool) -> Result<String, NotaryError> {
+        if let Some(why) = deploy_refusal(self.config().network, public) {
+            return Err(why);
+        }
+        each!(self, n => n.deploy())
     }
 
     /// Stop (the sidecar is asked politely, killed after `grace`). Later
@@ -2071,6 +2102,16 @@ done
         let small = e(NativeError::NightTooSmall { need: 2, cap: 1 });
         assert_eq!(small.code(), "NIGHT_TOO_SMALL");
         assert!(small.to_string().contains("Send more tNIGHT"), "{small}");
+    }
+
+    #[test]
+    fn deploys_are_local_unless_asked() {
+        assert!(deploy_refusal(MidnightNetwork::Undeployed, false).is_none());
+        let why = deploy_refusal(MidnightNetwork::Preview, false).unwrap();
+        assert_eq!(why.code(), "CONFIG");
+        assert!(why.to_string().contains("--on-public-network"), "{why}");
+        assert!(deploy_refusal(MidnightNetwork::Preprod, false).is_some());
+        assert!(deploy_refusal(MidnightNetwork::Preview, true).is_none());
     }
 
     #[test]

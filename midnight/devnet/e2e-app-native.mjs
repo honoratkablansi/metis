@@ -10,8 +10,9 @@
 // (src/notarize_native.rs over src/native), and the notarization records.
 // This script drives it in a throwaway METIS_CONFIG_DIR / METIS_DATA_DIR:
 //
-// 1. Use CONTRACT, or deploy a notary contract with the sidecar (the only
-//    step that needs Node and a proof server).
+// 1. Use CONTRACT, or deploy a notary contract through the app path
+//    (`metis notarize --deploy`, phase B4, in Rust): it must store the new
+//    address in settings.json for the devnet. No Node anywhere.
 // 2. Notarize a task with the proof server URL set to a closed port and the
 //    Node binary set to a path that doesn't exist: neither may be used.
 //    Check the confirmed row, that the `submitted` hash is the one that
@@ -31,7 +32,7 @@
 //
 // Environment (all optional): WALLETS, WALLET (default B), METIS_BIN (a
 // default-features build; default: `cargo build`), CONTRACT (skip the
-// deploy), NODE_URL, INDEXER_URL, PROOF_SERVER_URL (deploy only), KEEP_TMP=1.
+// deploy), NODE_URL, INDEXER_URL, KEEP_TMP=1.
 
 import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -42,13 +43,11 @@ import { fileURLToPath } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, '..', '..');
-const sidecarDir = join(repo, 'midnight', 'sidecar');
 const env = {
   wallets: process.env.WALLETS ?? join(here, 'wallets.json'),
   wallet: process.env.WALLET ?? 'B',
   node: process.env.NODE_URL ?? 'ws://127.0.0.1:19944',
   indexer: process.env.INDEXER_URL ?? 'http://127.0.0.1:18088/api/v4/graphql',
-  proofServer: process.env.PROOF_SERVER_URL ?? 'http://127.0.0.1:16300',
 };
 // Nothing listens on port 9 (discard): any use of these fails at once.
 const CLOSED_PROOF_SERVER = 'http://127.0.0.1:9';
@@ -107,48 +106,6 @@ function wallet() {
   const w = JSON.parse(readFileSync(env.wallets, 'utf8'))[env.wallet];
   if (!w?.seed) die(`wallet ${env.wallet} is not in ${env.wallets}`);
   return w;
-}
-
-/** Deploy a notary contract with the sidecar (the app never deploys). */
-async function deploy(seed, tmp) {
-  if (!existsSync(join(sidecarDir, 'node_modules'))) {
-    if (spawnSync('npm', ['ci', '--no-fund', '--no-audit'], { cwd: sidecarDir, stdio: 'inherit' }).status !== 0) die('npm ci failed');
-  }
-  if (spawnSync('npm', ['run', 'build', '--silent'], { cwd: sidecarDir, stdio: ['ignore', 'ignore', 'inherit'] }).status !== 0) {
-    die('sidecar build failed');
-  }
-  const child = spawn('node', [join(sidecarDir, 'dist', 'main.js')], { stdio: ['pipe', 'pipe', 'ignore'] });
-  const waiting = new Map();
-  let next = 1;
-  createInterface({ input: child.stdout }).on('line', (line) => {
-    const msg = JSON.parse(line);
-    if (msg.id !== undefined) {
-      waiting.get(msg.id)?.(msg);
-      waiting.delete(msg.id);
-    }
-  });
-  const call = (method, params = {}) =>
-    new Promise((r) => {
-      const id = next++;
-      waiting.set(id, r);
-      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
-    });
-  const exited = new Promise((r) => child.on('exit', r));
-  const init = await call('init', {
-    networkId: 'undeployed',
-    nodeUrl: env.node,
-    indexerUrl: env.indexer,
-    proofServerUrl: env.proofServer,
-    dataDir: join(tmp, 'deploy-data'),
-    seed,
-  });
-  if (init.error) die(`sidecar init: ${JSON.stringify(init.error)}`);
-  say('deploying a notary contract with the sidecar');
-  const dep = await call('deploy');
-  await call('shutdown');
-  await exited;
-  if (dep.error) die(`deploy: ${JSON.stringify(dep.error)}`);
-  return dep.result.contractAddress;
 }
 
 // ----- Metis -------------------------------------------------------------------
@@ -246,6 +203,24 @@ const lastLines = (s, n = 3) => s.trim().split('\n').slice(-n).join(' / ');
 const indent = (s) => s.trim().replace(/^/gm, '      ');
 
 // ----- tests ---------------------------------------------------------------------
+
+/** Deploy through the app path; the address must land in settings.json. */
+function deploy(bin, tmp, seed) {
+  const h = home(tmp, 'deploy', seed);
+  const s = devnetNotarize('');
+  delete s.networks.undeployed.contract_address;
+  writeSettings(h, s);
+  say('metis notarize --deploy (app path, Rust)');
+  const t = Date.now();
+  const r = metis(bin, h, ['notarize', '--deploy']);
+  console.log(indent(r.out));
+  const address = r.out.match(/✔ deployed notary contract ([0-9a-f]{64})/)?.[1];
+  const saved = JSON.parse(readFileSync(join(h.config, 'settings.json'), 'utf8')).notarize?.networks?.undeployed?.contract_address;
+  check(r.code === 0 && address && saved === address, 'deploy through the app path stores the contract in settings.json', `${Date.now() - t} ms${r.code === 0 ? '' : `; ${lastLines(r.err)}`}`);
+  check(!/sidecar|node\.js|proof server/i.test(r.out + r.err), 'the deploy used no sidecar, Node.js or proof server');
+  if (!address) die('deploy failed');
+  return address;
+}
 
 async function happyPath(bin, h, tmp) {
   const id = await addTask(bin, h, tmp, `Ship v1 (app native e2e ${new Date().toISOString()})`);
@@ -365,6 +340,9 @@ async function refusals(bin, tmp, seed, contract) {
   const id5 = await addTask(bin, pv, tmp, 'Preview');
   const r5 = metis(bin, pv, ['notarize', '--task', String(id5)]);
   check(r5.code === 1 && r5.err.includes('only honoured on the local devnet'), 'dev seed file refused on Preview', lastLines(r5.err, 1));
+  // Deploying on Preview needs an explicit flag; refused before anything starts.
+  const r5d = metis(bin, pv, ['notarize', '--deploy'], { seedFile: false });
+  check(r5d.code === 1 && r5d.err.includes('--on-public-network') && !r5d.err.includes('keyring'), 'deploy on Preview refused without --on-public-network', lastLines(r5d.err, 1));
 
   // ZK parameters that can't be downloaded: an empty cache, an unreachable source.
   const pp = home(tmp, 'params', seed);
@@ -396,7 +374,7 @@ try {
   chmodSync(bin, 0o755);
   const { seed, address } = wallet();
   say(`wallet ${env.wallet}: ${address}`);
-  const contract = process.env.CONTRACT ?? (await deploy(seed, tmp));
+  const contract = process.env.CONTRACT ?? deploy(bin, tmp, seed);
   say(`contract ${contract}`);
 
   const h = home(tmp, 'main', seed);

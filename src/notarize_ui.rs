@@ -73,6 +73,9 @@ pub struct NotarizeUi {
     generation: u64,
     ticking: bool,
     pub inputs: NotarizeInputs,
+    /// Refill the Advanced inputs at the next render (a deploy changed the
+    /// contract address; filling them needs the window).
+    pub reload_inputs: bool,
 }
 
 impl NotarizeUi {
@@ -108,6 +111,7 @@ impl NotarizeUi {
             progress: vec![],
             phrase: None,
             generation: 0,
+            reload_inputs: false,
             ticking: false,
             inputs,
         }
@@ -640,6 +644,41 @@ impl Workspace {
         );
     }
 
+    /// Deploy a notary contract (local devnet only) and set it as this
+    /// network's contract.
+    fn notarize_deploy(&mut self, cx: &mut Context<Self>) {
+        let Some(notary) = self.notarize.notary.clone() else {
+            return;
+        };
+        self.notarize.action = Some("Deploying…");
+        self.show_message(
+            "Deploying a notary contract… This takes about a minute.",
+            cx,
+        );
+        self.notarize_bg(
+            cx,
+            move || notary.deploy(false),
+            |this, result, cx| {
+                this.notarize.action = None;
+                match result {
+                    Ok(address) => {
+                        let mut settings = cx.global::<Settings>().clone();
+                        settings.notarize.current_mut().contract_address = Some(address.clone());
+                        settings.save();
+                        cx.set_global(settings);
+                        this.notarize.reload_inputs = true;
+                        this.notarize_sync(cx);
+                        this.show_message(
+                            format!("Deployed notary contract {address}. It's now this network's contract."),
+                            cx,
+                        );
+                    }
+                    Err(e) => this.show_error(anyhow::anyhow!(e), cx),
+                }
+            },
+        );
+    }
+
     fn notarize_reveal_phrase(&mut self, cx: &mut Context<Self>) {
         let network = cx.global::<Settings>().notarize.network;
         let notary = self.notarize.notary.clone();
@@ -1155,6 +1194,29 @@ impl Workspace {
         }
         if preprod {
             rows.push(field("Blockfrost project token", &inputs.blockfrost));
+        }
+        // Local devnet only: on public networks a contract is permanent and
+        // Metis uses a shared one (the command line has a flag for it).
+        let devnet = cx.global::<Settings>().notarize.network == MidnightNetwork::Undeployed;
+        if devnet && self.notarize.notary.is_some() {
+            let busy = self.notarize.action.is_some();
+            rows.push(
+                pref_row(
+                    "mn-deploy",
+                    "Deploy a Notary Contract",
+                    Some(
+                        "Local devnet: deploys one from this wallet (pays DUST) and sets it above",
+                    ),
+                    Button::new("mn-deploy-button")
+                        .label(self.notarize.action.unwrap_or("Deploy"))
+                        .small()
+                        .outline()
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, _, cx| this.notarize_deploy(cx))),
+                    cx,
+                )
+                .into_any_element(),
+            );
         }
         rows.push(
             div()
