@@ -7,6 +7,13 @@ here fails the release. See "Releases" in the README.
 
 ## Unreleased
 
+## v0.1.7
+
+- **Dropdowns in Preferences open in a fixed place.** The Network menu on
+  the Midnight page, and every other dropdown in Preferences (General,
+  Sidebar, Appearance and so on), now opens right under its current value,
+  wherever you click on the row. Before, it opened at the mouse pointer.
+
 ## v0.1.6
 
 ### Updates
