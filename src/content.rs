@@ -983,6 +983,7 @@ impl Workspace {
             (item.project_id, item.section_id, item.parent_id.is_none());
         let accent = t.accent;
         let due_chip = self.due_chip(item, cx);
+        let notarized = self.notarized_mark(id).map(|m| m.look(t.text_muted));
 
         div()
             .id(SharedString::from(format!("item-{id}")))
@@ -1021,6 +1022,24 @@ impl Workspace {
                             .when(strike, |d| d.line_through())
                             .child(item.content.clone()),
                     )
+                    // Right after the title, so it's the last chip to clip.
+                    .when_some(notarized, |d, (text, color)| {
+                        d.child(
+                            div()
+                                .id(SharedString::from(format!("notarized-{id}")))
+                                .flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap(px(3.))
+                                .px(px(5.))
+                                .rounded(px(4.))
+                                .bg(color.opacity(0.14))
+                                .text_xs()
+                                .text_color(color)
+                                .child(icon("stamp", px(11.), color))
+                                .child(text),
+                        )
+                    })
                     .when(!item.description.is_empty(), |d| {
                         d.child(icon("file-text", px(12.), t.text_muted))
                     })

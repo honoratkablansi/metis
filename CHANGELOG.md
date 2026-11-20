@@ -14,6 +14,9 @@ here fails the release. See "Releases" in the README.
   The task itself is not published. Use **Notarize…** in a task's or
   project's menu. The details panel then shows a **Notarized** tile with the
   date and block.
+- **Notarized tasks stand out.** In list and board views, a notarized task
+  shows a violet **Notarized** chip, and on the board its card gets a violet
+  border. A task being notarized shows **Notarizing…**.
 - **Proof files anyone can check.** **Export proof…** writes a
   `.metis-proof.json` file. `metis verify-proof <file>` checks the file and
   asks a public Midnight indexer whether the fingerprint is on-chain and

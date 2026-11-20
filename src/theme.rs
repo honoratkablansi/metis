@@ -253,6 +253,12 @@ impl Theme {
     }
 }
 
+/// Colour of the Notarized mark on list rows and board cards. No view,
+/// project or label colour uses it, so notarized tasks stand out.
+pub fn notarized_color() -> Hsla {
+    c(0x6c5ce7)
+}
+
 /// Colours of the sidebar filter cards (Planify's palette).
 pub fn filter_color(view: &str) -> Hsla {
     c(match view {

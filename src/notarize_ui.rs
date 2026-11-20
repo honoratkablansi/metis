@@ -1580,6 +1580,29 @@ impl Workspace {
         )
     }
 
+    /// What a task's list row and board card show: `Confirmed` once any of
+    /// its notarizations is on-chain, else `InProgress` while one is being
+    /// sent; nothing for tasks never notarized (or only failed attempts).
+    pub fn notarized_mark(&self, id: Id) -> Option<NotarizedMark> {
+        let all = self.store.notarizations_of_item(id);
+        if all
+            .iter()
+            .any(|n| n.status == NotarizationStatus::Confirmed)
+        {
+            Some(NotarizedMark::Confirmed)
+        } else if all.iter().any(|n| {
+            self.notarize.busy.contains(&n.id)
+                || matches!(
+                    n.status,
+                    NotarizationStatus::Pending | NotarizationStatus::Submitted
+                )
+        }) {
+            Some(NotarizedMark::InProgress)
+        } else {
+            None
+        }
+    }
+
     /// The details panel's Notarized tile; `None` when Notarize is off and
     /// the task was never notarized.
     pub fn notarize_tile(&self, id: Id, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1775,4 +1798,21 @@ fn titled_group_owned(
         )
         .child(group(None, rows, cx))
         .into_any_element()
+}
+
+/// See [`Workspace::notarized_mark`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotarizedMark {
+    Confirmed,
+    InProgress,
+}
+
+impl NotarizedMark {
+    /// Text and colour of the mark.
+    pub fn look(self, muted: gpui::Hsla) -> (&'static str, gpui::Hsla) {
+        match self {
+            NotarizedMark::Confirmed => ("Notarized", crate::theme::notarized_color()),
+            NotarizedMark::InProgress => ("Notarizing…", muted),
+        }
+    }
 }

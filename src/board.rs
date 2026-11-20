@@ -431,6 +431,7 @@ impl Workspace {
         // First label as a pill, the rest as "+N" (tinted like the next label).
         let first_label = labels.first().cloned();
         let more = labels.get(1).map(|(_, color)| (labels.len() - 1, *color));
+        let notarized = self.notarized_mark(id).map(|m| m.look(t.text_muted));
 
         div()
             .id(SharedString::from(format!("card-{id}")))
@@ -449,6 +450,8 @@ impl Workspace {
             .border_1()
             .border_color(if selected {
                 t.accent.opacity(0.6)
+            } else if let Some((_, color)) = notarized {
+                color.opacity(0.55)
             } else {
                 t.border_variant
             })
@@ -501,6 +504,14 @@ impl Workspace {
                             .items_center()
                             .gap(px(6.))
                             .overflow_hidden()
+                            // First, so a crowded card never hides it.
+                            .when_some(notarized, |d, (text, color)| {
+                                d.child(pill(text, color, color.opacity(0.14)).child(icon(
+                                    "stamp",
+                                    px(11.),
+                                    color,
+                                )))
+                            })
                             .children(date)
                             .when_some(first_label, |d, (name, color)| {
                                 d.child(pill(name, color, color.opacity(0.14)))

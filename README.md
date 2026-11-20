@@ -71,8 +71,9 @@ secret random salt and records only the resulting 32-byte fingerprint on
 export a small proof file; anyone can check it with `metis verify-proof`.
 
 It's off by default. Turn it on in **Preferences → Accounts → Midnight**.
-Then use **Notarize…** in a task's menu (or a project's menu). The task's
-details show a **Notarized** tile with the date and block, and **Export
+Then use **Notarize…** in a task's menu (or a project's menu). Notarized
+tasks carry a violet **Notarized** chip in list and board views, and the
+task's details show a **Notarized** tile with the date and block, and **Export
 proof…**.
 
 Metis builds, proves and sends the transaction itself, in the app. It needs
