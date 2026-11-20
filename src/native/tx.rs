@@ -382,6 +382,17 @@ type UnprovenDustSpend = DustSpend<ProofPreimageMarker, Db>;
 /// A DUST output spent by a transaction: its nullifier and the output.
 pub type Spent = (DustNullifier, QualifiedDustOutput);
 
+/// Whether a DUST event was written by ledger 8 (tag `event[v9]`). On a
+/// chain that forked from ledger 8 to 9 (Preview, 2026-11), the indexer
+/// first lists the ledger-8 events, then replays the whole DUST history
+/// again as ledger-9 events, numbered on from the fork: a ledger-9 wallet
+/// skips the first part and starts from an empty state at the second (the
+/// TS wallet SDK does the same: `dust-wallet` v2, `makeCrossLedgerMigration`
+/// and `findDustTimelineStart`).
+pub fn is_ledger8_event(raw: &[u8]) -> bool {
+    raw.starts_with(b"midnight:event[v9]:")
+}
+
 fn decode_events(events: &[(u64, Vec<u8>)]) -> Result<Vec<Event<Db>>> {
     events
         .iter()
@@ -390,7 +401,7 @@ fn decode_events(events: &[(u64, Vec<u8>)]) -> Result<Vec<Event<Db>>> {
                 // Preview's first DUST events (before its upgrade to ledger
                 // 9) are ledger 8's `event[v9]`, which this ledger crate
                 // can't read.
-                if raw.starts_with(b"midnight:event[v9]:") {
+                if is_ledger8_event(raw) {
                     anyhow!(Failure::DustHistory(format!(
                         "DUST event {id} is from an older ledger (ledger 8, `event[v9]`); this \
                          Metis can only replay DUST history written by ledger 9"
@@ -888,6 +899,50 @@ mod tests {
     fn program_rejects_a_repeat() {
         let c = [9u8; 32];
         assert!(run(notary_state(&[c]), c).is_err());
+    }
+
+    /// Preview's DUST events around its fork from ledger 8 to 9 (captured
+    /// 2026-11-20): ids 1 and 2873–2875 are ledger 8's, 2876–2915 the first
+    /// ledger-9 ones. The ledger-8 ones don't decode; from 2876 on, the
+    /// history replays into an empty state (the trees fill from index 0), so
+    /// the ledger-9 part is a complete history on its own.
+    #[test]
+    fn preview_fork_boundary() {
+        let fixture: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("fixtures/preview-dust-events.json")).unwrap();
+        let events: Vec<(u64, Vec<u8>, u64)> = fixture
+            .iter()
+            .map(|e| {
+                (
+                    e["id"].as_u64().unwrap(),
+                    crate::notary::from_hex(e["raw"].as_str().unwrap()).unwrap(),
+                    e["protocolVersion"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        let (old, new): (Vec<_>, Vec<_>) = events.iter().partition(|e| is_ledger8_event(&e.1));
+        assert_eq!(
+            old.iter().map(|e| e.0).collect::<Vec<_>>(),
+            [1, 2873, 2874, 2875]
+        );
+        assert!(old.iter().all(|e| e.2 == 1_000_000));
+        assert!(new.iter().all(|e| e.2 == 2_001_100 && e.0 >= 2876));
+        let err = decode_events(&[(old[0].0, old[0].1.clone())]).unwrap_err();
+        assert!(matches!(err.downcast_ref(), Some(Failure::DustHistory(_))));
+        let new: Vec<(u64, Vec<u8>)> = new.iter().map(|e| (e.0, e.1.clone())).collect();
+        let params = midnight_ledger_v9::structure::INITIAL_PARAMETERS;
+        let secret = crate::native::keys::Keys::derive(&[1; 32])
+            .unwrap()
+            .dust_secret;
+        let now = Timestamp::from_secs(1_795_150_000);
+        let dust = Dust::replay(secret, &params, &new, now).unwrap();
+        assert!(dust.state.commitment_tree_first_free + dust.state.generating_tree_first_free > 0);
+        // Out of order (the second half first) is refused: the trees must
+        // fill linearly, so skipping the start of the ledger-9 part fails.
+        let secret = crate::native::keys::Keys::derive(&[1; 32])
+            .unwrap()
+            .dust_secret;
+        assert!(Dust::replay(secret, &params, &new[20..], now).is_err());
     }
 
     // ----- NIGHT: registration, transfer, signing -----------------------------

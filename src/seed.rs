@@ -27,6 +27,10 @@ const ACCOUNT: &str = "midnight-wallet-seed";
 /// 64 hex digits. Used instead of the keyring, and only on the `undeployed`
 /// network (a local devnet). On Unix the file must not be readable by others.
 pub const DEV_SEED_FILE_VAR: &str = "METIS_DEV_SEED_FILE";
+/// Test-only: names one public network (`preview` or `preprod`) on which
+/// [`DEV_SEED_FILE_VAR`] is honoured too, for end-to-end tests with a test
+/// wallet. Unset (the default), the seed file stays refused off the devnet.
+pub const DEV_SEED_PUBLIC_VAR: &str = "METIS_DEV_SEED_FILE_ON_PUBLIC_NETWORK";
 
 /// The wallet's master seed. `Debug` doesn't show it; the bytes are wiped
 /// (best effort) when it's dropped.
@@ -163,15 +167,23 @@ pub fn load_or_create(store: &dyn SeedStore) -> Result<Seed, SeedError> {
 /// file when [`DEV_SEED_FILE_VAR`] is set and the network is `undeployed`.
 /// The variable is refused on any other network.
 pub fn store_for(network: &str) -> Result<Box<dyn SeedStore>, SeedError> {
-    store_for_with(network, std::env::var_os(DEV_SEED_FILE_VAR))
+    store_for_with(
+        network,
+        std::env::var_os(DEV_SEED_FILE_VAR),
+        std::env::var(DEV_SEED_PUBLIC_VAR).ok(),
+    )
 }
 
 fn store_for_with(
     network: &str,
     dev_seed_file: Option<std::ffi::OsString>,
+    public_test_network: Option<String>,
 ) -> Result<Box<dyn SeedStore>, SeedError> {
+    let allowed = network == "undeployed"
+        || (public_test_network.as_deref() == Some(network)
+            && matches!(network, "preview" | "preprod"));
     match dev_seed_file {
-        Some(path) if network == "undeployed" => Ok(Box::new(FileSeedStore {
+        Some(path) if allowed => Ok(Box::new(FileSeedStore {
             path: PathBuf::from(path),
         })),
         Some(_) => Err(SeedError::Other(format!(
@@ -420,18 +432,26 @@ mod tests {
         assert!(store.save(&Seed::from_bytes([0; 32])).is_err());
 
         let file = Some(path.clone().into_os_string());
-        let dev = store_for_with("undeployed", file.clone()).unwrap();
+        let dev = store_for_with("undeployed", file.clone(), None).unwrap();
         assert_eq!(dev.describe(), "development seed file");
-        let refused = store_for_with("preview", file).err().unwrap();
+        let refused = store_for_with("preview", file.clone(), None).err().unwrap();
         assert!(
             refused
                 .to_string()
                 .contains("only honoured on the local devnet")
         );
         assert_eq!(
-            store_for_with("preview", None).ok().unwrap().describe(),
+            store_for_with("preview", None, None)
+                .ok()
+                .unwrap()
+                .describe(),
             "OS keyring"
         );
+        // The test-only override names the one public network allowed.
+        let preview = store_for_with("preview", file.clone(), Some("preview".into()));
+        assert_eq!(preview.ok().unwrap().describe(), "development seed file");
+        assert!(store_for_with("preprod", file.clone(), Some("preview".into())).is_err());
+        assert!(store_for_with("mainnet", file.clone(), Some("mainnet".into())).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

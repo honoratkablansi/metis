@@ -578,27 +578,14 @@ fn rpc(node_url: &str, method: &str, params: Value) -> Result<Value> {
 
 /// Submit to the node over HTTP JSON-RPC. Returns the extrinsic hash.
 pub fn submit(node_url: &str, midnight_tx: &[u8]) -> Result<String> {
-    let url = node_url
-        .replacen("ws://", "http://", 1)
-        .replacen("wss://", "https://", 1);
-    let body = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "author_submitExtrinsic",
-        "params": [format!("0x{}", to_hex(&extrinsic(midnight_tx)))],
-    });
-    let mut response = crate::indexer::agent()
-        .post(&url)
-        .send_json(&body)
-        .map_err(|e| {
-            anyhow!(Failure::Network(format!(
-                "can't reach the node at {url}: {e}"
-            )))
-        })?;
-    let reply: Value = response
-        .body_mut()
-        .read_json()
-        .context("the node's reply is not JSON")?;
+    // Over the node's WebSocket, not HTTP: Preview's RPC proxy answers
+    // HTTP 403 to request bodies above about 8 KB (seen 2026-11-20), and a
+    // notarization or deploy is 5–8 KB of transaction, twice that in hex.
+    let reply = rpc_ws(
+        node_url,
+        "author_submitExtrinsic",
+        json!([format!("0x{}", to_hex(&extrinsic(midnight_tx)))]),
+    )?;
     if let Some(err) = reply.get("error") {
         bail!(Failure::Rejected(err.to_string()));
     }
@@ -607,6 +594,64 @@ pub fn submit(node_url: &str, midnight_tx: &[u8]) -> Result<String> {
         .and_then(Value::as_str)
         .map(str::to_string)
         .context("the node's reply has no result")
+}
+
+/// The node's WebSocket URL for `node_url` (`ws(s)://` as given, or the
+/// `http(s)://` form turned into it).
+fn ws_url(node_url: &str) -> String {
+    node_url
+        .replacen("http://", "ws://", 1)
+        .replacen("https://", "wss://", 1)
+}
+
+/// One JSON-RPC call over the node's WebSocket; the whole reply (with its
+/// `result` or `error`).
+fn rpc_ws(node_url: &str, method: &str, params: Value) -> Result<Value> {
+    let url = ws_url(node_url);
+    // See `GraphqlWs::connect`: tungstenite's wss:// needs a process-wide
+    // rustls provider.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let (mut socket, _) = tungstenite::connect(url.as_str()).map_err(|e| {
+        anyhow!(Failure::Network(format!(
+            "can't open the node's WebSocket at {url}: {e}"
+        )))
+    })?;
+    let tcp = match socket.get_ref() {
+        MaybeTlsStream::Plain(tcp) => tcp,
+        MaybeTlsStream::Rustls(tls) => tls.get_ref(),
+        _ => bail!("unsupported WebSocket stream for {url}"),
+    };
+    tcp.set_read_timeout(Some(Duration::from_secs(60)))
+        .context("setting the WebSocket read timeout")?;
+    let request = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+    socket
+        .send(Message::text(request.to_string()))
+        .context("writing to the node's WebSocket")?;
+    let reply = loop {
+        match socket.read() {
+            Ok(Message::Text(text)) => {
+                let v: Value = serde_json::from_str(text.as_str())
+                    .context("the node's WebSocket reply is not JSON")?;
+                if v.get("id").and_then(Value::as_u64) == Some(1) {
+                    break v;
+                }
+            }
+            Ok(Message::Ping(data)) => {
+                let _ = socket.send(Message::Pong(data));
+            }
+            Ok(Message::Close(_)) => bail!(Failure::Network(format!(
+                "the node closed its WebSocket at {url} before answering {method}"
+            ))),
+            Ok(_) => {}
+            Err(e) => {
+                return Err(anyhow!(Failure::Network(format!(
+                    "no answer to {method} from the node at {url}: {e}"
+                ))));
+            }
+        }
+    };
+    let _ = socket.close(None);
+    Ok(reply)
 }
 
 #[cfg(test)]
@@ -681,6 +726,16 @@ mod tests {
         assert!(unshielded_done(Some(31), Some(31), None));
         assert!(unshielded_done(Some(31), None, Some(32)));
         assert!(!unshielded_done(Some(31), None, Some(31)));
+    }
+
+    #[test]
+    fn node_ws_urls() {
+        assert_eq!(
+            ws_url("https://rpc.preview.midnight.network"),
+            "wss://rpc.preview.midnight.network"
+        );
+        assert_eq!(ws_url("http://127.0.0.1:19944"), "ws://127.0.0.1:19944");
+        assert_eq!(ws_url("wss://x"), "wss://x");
     }
 
     #[test]
