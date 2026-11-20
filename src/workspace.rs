@@ -1756,6 +1756,9 @@ fn resize_edge(pos: Point<Pixels>, size: Size<Pixels>) -> Option<ResizeEdge> {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.notarize.reload_inputs) {
+            self.notarize_load_inputs(window, cx);
+        }
         let t = theme(cx).clone();
         let settings = cx.global::<Settings>().clone();
         let decorations = window.window_decorations();

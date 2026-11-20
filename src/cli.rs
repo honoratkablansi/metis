@@ -14,7 +14,9 @@
 //! metis notarize --native --dev-config <file> --wallet
 //! metis notarize --native --dev-config <file> --register-dust
 //! metis notarize --native --dev-config <file> --transfer <tNIGHT> --to <address>
+//! metis notarize --native --dev-config <file> --deploy
 //! metis notarize --register-dust
+//! metis notarize --deploy [--on-public-network]
 //! ```
 
 use std::io::{BufRead as _, IsTerminal as _, Write as _};
@@ -63,6 +65,10 @@ Usage:
   metis notarize --resume                     look up or resend unfinished notarizations
   metis notarize --register-dust              register the Notarize wallet's NIGHT for DUST
                                               (with the app's Notarize settings, like the button)
+  metis notarize --deploy [--on-public-network]
+                                              deploy a new notary contract from the Notarize wallet
+                                              and set it for the current network (local devnet only
+                                              unless --on-public-network)
   metis --help | --version
 
 Development (local Midnight devnet only, see docs/NOTARIZE.md):
@@ -80,6 +86,8 @@ Development (local Midnight devnet only, see docs/NOTARIZE.md):
                                               register the wallet's NIGHT for DUST
   metis notarize --native --dev-config <file> --transfer <tNIGHT> --to <address>
                                               send tNIGHT to another address (fee paid with DUST)
+  metis notarize --native --dev-config <file> --deploy
+                                              deploy a new notary contract (contractAddress not needed)
 ";
 
 /// Handle CLI arguments. `None` means "no command: start the GUI".
@@ -538,7 +546,9 @@ fn notarize(args: &[String]) -> i32 {
                          metis notarize --native --dev-config <file> --wallet\n       \
                          metis notarize --native --dev-config <file> --register-dust\n       \
                          metis notarize --native --dev-config <file> --transfer <tNIGHT> --to <address>\n       \
-                         metis notarize --register-dust";
+                         metis notarize --native --dev-config <file> --deploy\n       \
+                         metis notarize --register-dust\n       \
+                         metis notarize --deploy [--on-public-network]";
     if args.iter().any(|a| a == "--resume") {
         return report(app_resume());
     }
@@ -547,6 +557,9 @@ fn notarize(args: &[String]) -> i32 {
     }
     if args.iter().any(|a| a == "--register-dust") {
         return report(app_register_dust());
+    }
+    if args.iter().any(|a| a == "--deploy") {
+        return report(app_deploy(args.iter().any(|a| a == "--on-public-network")));
     }
     let Some(target) = parse_target(args) else {
         eprintln!("{USAGE}");
@@ -794,6 +807,42 @@ fn app_register_dust() -> anyhow::Result<i32> {
     }
 }
 
+/// `metis notarize --deploy`: deploy a notary contract from the Notarize
+/// wallet and set it as the current network's contract in settings.json.
+fn app_deploy(public: bool) -> anyhow::Result<i32> {
+    // Refused before anything starts (no keyring, no network) on a public
+    // network without the flag.
+    let network = Settings::load().notarize.network;
+    if let Some(why) = notarize::deploy_refusal(network, public) {
+        bail!("{why}");
+    }
+    let (notary, _events) = app_notary()?;
+    let status = synced_status(&notary)?;
+    println!(
+        "wallet {} on {} ({} backend): {} DUST",
+        status.address,
+        status.network,
+        notary.kind().id(),
+        notarize::format_amount(status.dust, 15)
+    );
+    if let Some(old) = &notary.config().contract_address {
+        println!("replacing the contract set for {}: {old}", network.id());
+    }
+    let started = Instant::now();
+    let result = notary.deploy(public);
+    notary.shutdown(Duration::from_secs(30));
+    let address = result?;
+    let mut settings = Settings::load();
+    settings.notarize.current_mut().contract_address = Some(address.clone());
+    settings.save();
+    println!(
+        "\u{2714} deployed notary contract {address} on {} ({:.1} s); set as this network's contract in settings.json",
+        network.id(),
+        started.elapsed().as_secs_f64()
+    );
+    Ok(0)
+}
+
 /// `metis notarize --resume`: what the app does at start for unfinished
 /// rows: look up submitted transactions, resend the others (when ready).
 fn app_resume() -> anyhow::Result<i32> {
@@ -1033,6 +1082,35 @@ fn native_command(args: &[String], usage: &str) -> i32 {
     if args.iter().any(|a| a == "--register-dust") {
         return native_register(&config);
     }
+    if args.iter().any(|a| a == "--deploy") {
+        let started = Instant::now();
+        return match crate::native::deploy(&config, |line| println!("{line}")) {
+            Ok(d) => {
+                let t = &d.landed.timings;
+                println!(
+                    "\u{2714} deployed notary contract {} in block {}, transaction {} ({:.1} s from start)",
+                    d.address,
+                    d.landed.block_height,
+                    d.landed.tx_hash,
+                    started.elapsed().as_secs_f64()
+                );
+                println!(
+                    "timings ms: build {}, prove {}, submit {}, inclusion {}; fee {} SPECK (indexer: {})",
+                    t.build_ms,
+                    t.prove_ms,
+                    t.submit_ms,
+                    t.inclusion_ms,
+                    d.landed.fee,
+                    d.landed.fee_reported.as_deref().unwrap_or("?")
+                );
+                0
+            }
+            Err(err) => {
+                eprintln!("metis: {err:#}");
+                1
+            }
+        };
+    }
     if let Some(amount) = flag_value(args, "--transfer") {
         let (Some(amount), Some(Some(to))) = (amount, flag_value(args, "--to")) else {
             eprintln!("{usage}");
@@ -1181,7 +1259,11 @@ fn dev_notarize_native(
 ) -> anyhow::Result<i32> {
     use crate::native::Outcome;
 
-    let contract = notary::to_hex(&config.contract);
+    let contract = notary::to_hex(
+        &config
+            .contract
+            .context("the dev config has no contractAddress")?,
+    );
     let mut store =
         Store::open_default().with_context(|| format!("opening {}", Store::db_path().display()))?;
     let network = &config.endpoints.network_id;

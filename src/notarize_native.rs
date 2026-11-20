@@ -192,6 +192,18 @@ impl NativeNotary {
         }
     }
 
+    /// Deploy a notary contract (immutable, the compiled-in circuit) and
+    /// wait until the indexer knows it. Returns its address.
+    pub fn deploy(&self) -> Result<String, NotaryError> {
+        let _one_at_a_time = lock(&self.sending);
+        let snapshot = self.sync()?;
+        native::deploy_synced(&snapshot, &self.endpoints, |p| {
+            log::info!("deploy: {}", p.line)
+        })
+        .map(|d| d.address)
+        .map_err(native_error)
+    }
+
     pub fn notarize(&self, commitment: &[u8; 32]) -> Result<NotarizeOutcome, NotaryError> {
         let _one_at_a_time = lock(&self.sending);
         let contract = self.config.contract_address.as_deref().ok_or_else(|| {

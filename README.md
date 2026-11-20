@@ -108,6 +108,7 @@ metis backup                     # write a backup now
 metis verify-proof <file>        # check a .metis-proof.json notarization proof
 metis notarize --task <id>       # notarize with the app's Notarize settings
 metis notarize --register-dust   # register the Notarize wallet's NIGHT for DUST
+metis notarize --deploy          # deploy a notary contract (local devnet; see --help)
 ```
 
 `metis verify-proof` checks the proof file itself, then asks the public
@@ -125,11 +126,13 @@ backend is `src/notarize_native.rs` over `src/native/` (cargo feature
 `native`, on by default). Its Midnight side lives in `midnight/`: the notary
 contract (`midnight/contract`), a local devnet with test wallets and
 end-to-end tests (`midnight/devnet`), and the Node sidecar
-(`midnight/sidecar`). The sidecar is a developer option: it still deploys
-notary contracts, and `METIS_NOTARIZE_BACKEND=sidecar` makes the app notarize
-through it (it then needs Node.js 22 and a proof server in Docker; see
-NOTARIZE.md §4). NOTARIZE.md §9 ("What N2 does", "What N3 does", "What B1
-does", "What B2 does") explains how to run the tests. In development Metis finds the sidecar
+(`midnight/sidecar`). Metis deploys notary contracts itself
+(`metis notarize --deploy`), so developing needs no Node.js either. The
+sidecar is kept as a reference on Midnight's TypeScript SDK and a fallback:
+`METIS_NOTARIZE_BACKEND=sidecar` makes the app notarize through it (it then
+needs Node.js 22 and a proof server in Docker; see NOTARIZE.md §4).
+NOTARIZE.md §9 ("What N2 does" … "What B4 does") explains how to run the
+tests. In development Metis finds the sidecar
 at `midnight/sidecar/dist/main.js` (`npm ci && npm run build` there);
 `METIS_SIDECAR` and `METIS_NODE` override it and the `node` binary.
 

@@ -166,7 +166,8 @@ impl Endpoints {
 /// What `--native` needs, from the dev config file.
 pub struct Config {
     pub endpoints: Endpoints,
-    pub contract: [u8; 32],
+    /// `None`: not given (enough for `--wallet`, `--deploy`…).
+    pub contract: Option<[u8; 32]>,
     pub seed: [u8; 32],
 }
 
@@ -176,14 +177,15 @@ impl std::fmt::Debug for Config {
             .field("network_id", &self.endpoints.network_id)
             .field("node_url", &self.endpoints.node_url)
             .field("indexer_url", &self.endpoints.indexer_url)
-            .field("contract", &to_hex(&self.contract))
+            .field("contract", &self.contract.map(|c| to_hex(&c)))
             .finish_non_exhaustive()
     }
 }
 
 impl Config {
     /// Read the dev config JSON (the same file as `--dev-sidecar`'s:
-    /// `networkId`, `nodeUrl`, `indexerUrl`, `contractAddress`, `seed`).
+    /// `networkId`, `nodeUrl`, `indexerUrl`, `contractAddress` (optional
+    /// since B4: a deploy doesn't need one), `seed`).
     pub fn from_json(config: &serde_json::Value) -> Result<Self> {
         let field = |key: &str| {
             config
@@ -191,7 +193,16 @@ impl Config {
                 .and_then(serde_json::Value::as_str)
                 .with_context(|| format!("the dev config has no {key}"))
         };
-        let contract = field("contractAddress")?.trim_start_matches("0x");
+        let contract = match config
+            .get("contractAddress")
+            .and_then(serde_json::Value::as_str)
+        {
+            Some(c) if !c.trim().is_empty() => Some(
+                from_hex32(c.trim().trim_start_matches("0x"))
+                    .context("contractAddress is not 32 bytes of hex")?,
+            ),
+            _ => None,
+        };
         Ok(Self {
             endpoints: Endpoints {
                 network_id: field("networkId")?.to_string(),
@@ -199,7 +210,7 @@ impl Config {
                 indexer_url: field("indexerUrl")?.to_string(),
                 indexer_ws_url: None,
             },
-            contract: from_hex32(contract).context("contractAddress is not 32 bytes of hex")?,
+            contract,
             seed: keys::parse_seed(field("seed")?)?,
         })
     }
@@ -434,6 +445,80 @@ pub fn register(config: &Config, mut say: impl FnMut(&str)) -> Result<Registered
     register_synced(&s, &config.endpoints, |p| say(p.line))
 }
 
+/// Deploy a notary contract, for `--native --deploy`.
+pub fn deploy(config: &Config, mut say: impl FnMut(&str)) -> Result<Deployed> {
+    let indexer = config.endpoints.indexer()?;
+    let mut wallet = Wallet::new(&config.seed, &config.endpoints.network_id)?;
+    let s = wallet.sync(&indexer)?;
+    deploy_synced(&s, &config.endpoints, |p| say(p.line))
+}
+
+/// A notary contract that landed.
+#[derive(Clone, Debug)]
+pub struct Deployed {
+    /// Hex, as the settings and the indexer write it.
+    pub address: String,
+    pub landed: Landed,
+}
+
+/// Deploy a fresh notary contract (`tx::notary_contract`: immutable, the
+/// compiled-in `notarize` circuit), its fee paid with DUST. The address is
+/// known before submitting; after the block, the indexer must know a
+/// contract there that passes the same check as any notary Metis uses.
+pub fn deploy_synced(
+    s: &Snapshot,
+    endpoints: &Endpoints,
+    mut report: impl FnMut(Progress<'_>),
+) -> Result<Deployed> {
+    let t = Instant::now();
+    let mut rng = StdRng::from_entropy();
+    let ttl = s.now + s.params.global_ttl;
+    let (stx, address) = tx::deploy(&mut rng, &endpoints.network_id, ttl)?;
+    let address = to_hex(&address.0.0);
+    report(Progress {
+        step: None,
+        line: &format!(
+            "deploying a notary contract at {address} (immutable: no maintenance authority)"
+        ),
+    });
+    let timings = Timings {
+        build_ms: t.elapsed().as_millis(),
+        ..Timings::default()
+    };
+    // Nothing is signed: no NIGHT is spent, and the deploy needs no proof.
+    // The ledger's size estimate for an unproven deploy comes out slightly
+    // low (by about 0.1% of the fee on the devnet), which cost a second
+    // proof every time: pay 0.5% more up front.
+    let landed = send(
+        &stx,
+        s,
+        endpoints,
+        &mut tx::unsigned,
+        timings,
+        5,
+        &mut report,
+    )?;
+    let indexer = endpoints.indexer()?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let state = loop {
+        if let Some(state) = indexer.contract_state(&address)? {
+            break state;
+        }
+        if Instant::now() > deadline {
+            bail!(Failure::NoContract {
+                address: address.clone()
+            });
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    tx::notarize_operation(&tx::decode_contract_state(&state)?)?;
+    report(Progress {
+        step: None,
+        line: &format!("the indexer knows the notary contract {address}"),
+    });
+    Ok(Deployed { address, landed })
+}
+
 /// Send NIGHT, for `--native --transfer`.
 pub fn transfer(
     config: &Config,
@@ -512,7 +597,7 @@ pub fn register_synced(
         build_ms: t.elapsed().as_millis(),
         ..Timings::default()
     };
-    let landed = send(&stx, s, endpoints, &mut sign, timings, &mut report)?;
+    let landed = send(&stx, s, endpoints, &mut sign, timings, 0, &mut report)?;
     Ok(Registered {
         utxos,
         allow_fee_payment: plan.allow_fee_payment,
@@ -558,17 +643,20 @@ pub fn transfer_synced(
         build_ms: t.elapsed().as_millis(),
         ..Timings::default()
     };
-    send(&stx, s, endpoints, &mut sign, timings, &mut report)
+    send(&stx, s, endpoints, &mut sign, timings, 0, &mut report)
 }
 
 /// Pay `stx`'s fee with DUST, sign it (`sign`, on every candidate), prove,
 /// seal, submit, and wait for its block. `timings` has the time spent so far.
+/// `pad_permille` pays that much more DUST than the estimate, for
+/// transactions whose estimate is known to come out short.
 fn send(
     stx: &tx::Stx,
     s: &Snapshot,
     endpoints: &Endpoints,
     sign: tx::Signer<'_>,
     mut timings: Timings,
+    pad_permille: u128,
     report: &mut dyn FnMut(Progress<'_>),
 ) -> Result<Landed> {
     let mut say = |step: Option<Step>, line: &str| report(Progress { step, line });
@@ -577,6 +665,10 @@ fn send(
 
     let t = Instant::now();
     let mut paid = tx::pay_fees(stx, &s.dust, &s.params, s.now, 0, sign)?;
+    if pad_permille > 0 && paid.dust_spends > 0 {
+        let extra = paid.dust_paid + paid.fee * pad_permille / 1000;
+        paid = tx::pay_fees(stx, &s.dust, &s.params, s.now, extra, sign)?;
+    }
     timings.build_ms += t.elapsed().as_millis();
     say(
         Some(Step::Proving),
@@ -619,7 +711,15 @@ fn send(
             None,
             &format!("proven fee is {missing} SPECK short; paying more and proving again"),
         );
-        paid = tx::pay_fees(stx, &s.dust, &s.params, s.now, missing + fee, sign)?;
+        // What was paid plus what's missing (with its own margin).
+        paid = tx::pay_fees(
+            stx,
+            &s.dust,
+            &s.params,
+            s.now,
+            paid.dust_paid + missing * 2,
+            sign,
+        )?;
         if paid.dust_spends > 0 {
             keys.prefetch()?;
         }
@@ -694,14 +794,12 @@ pub fn notarize(
     let mut wallet = Wallet::new(&config.seed, &config.endpoints.network_id)?;
     let s = wallet.sync(&indexer)?;
     let sync_ms = t.elapsed().as_millis();
-    notarize_synced(
-        &s,
-        &config.endpoints,
-        config.contract,
-        commitment,
-        sync_ms,
-        |p| say(p.line),
-    )
+    let contract = config
+        .contract
+        .context("the dev config has no contractAddress")?;
+    notarize_synced(&s, &config.endpoints, contract, commitment, sync_ms, |p| {
+        say(p.line)
+    })
 }
 
 /// The notarization from a synced wallet: check the contract, build the
@@ -764,7 +862,15 @@ pub fn notarize_synced(
     )?;
     timings.build_ms = t.elapsed().as_millis();
     // No NIGHT is spent and nothing is registered: nothing to sign.
-    let landed = send(&call, s, endpoints, &mut tx::unsigned, timings, &mut report)?;
+    let landed = send(
+        &call,
+        s,
+        endpoints,
+        &mut tx::unsigned,
+        timings,
+        0,
+        &mut report,
+    )?;
     Ok(Outcome::Included {
         tx_hash: landed.tx_hash,
         block_height: landed.block_height,
@@ -793,7 +899,7 @@ mod tests {
     #[test]
     fn reads_the_dev_config_and_never_shows_the_seed() {
         let c = Config::from_json(&config()).unwrap();
-        assert_eq!(c.contract, [0xab; 32]);
+        assert_eq!(c.contract, Some([0xab; 32]));
         assert_eq!(c.endpoints.network_id, "undeployed");
         assert_eq!(c.seed, [0x5e; 32]);
         let shown = format!("{c:?}");
@@ -803,13 +909,7 @@ mod tests {
 
     #[test]
     fn rejects_incomplete_or_malformed_configs() {
-        for key in [
-            "networkId",
-            "nodeUrl",
-            "indexerUrl",
-            "contractAddress",
-            "seed",
-        ] {
+        for key in ["networkId", "nodeUrl", "indexerUrl", "seed"] {
             let mut c = config();
             c.as_object_mut().unwrap().remove(key);
             let err = Config::from_json(&c).unwrap_err().to_string();
@@ -822,6 +922,10 @@ mod tests {
         let mut c = config();
         c["contractAddress"] = json!("xyz");
         assert!(Config::from_json(&c).is_err());
+        // No contract: fine for a deploy.
+        let mut c = config();
+        c.as_object_mut().unwrap().remove("contractAddress");
+        assert_eq!(Config::from_json(&c).unwrap().contract, None);
     }
 
     #[test]

@@ -31,8 +31,8 @@
 //
 // Environment (all optional): WALLETS, WALLET (the funder, default B),
 // METIS_BIN (a default-features build; default: `cargo build`), CONTRACT
-// (default: the notary wallet B deployed, 3bd3…98ad), AMOUNT (tNIGHT sent,
-// default 2000), NODE_URL, INDEXER_URL, KEEP_TMP=1.
+// (default: the funder deploys a fresh notary in Rust, `--native --deploy`),
+// AMOUNT (tNIGHT sent, default 2000), NODE_URL, INDEXER_URL, KEEP_TMP=1.
 
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -48,7 +48,7 @@ const env = {
   wallet: process.env.WALLET ?? 'B',
   node: process.env.NODE_URL ?? 'ws://127.0.0.1:19944',
   indexer: process.env.INDEXER_URL ?? 'http://127.0.0.1:18088/api/v4/graphql',
-  contract: process.env.CONTRACT ?? '3bd3ef665567bd7791ff4d5c97aba577d765571fcab1259a12f1f7735ef898ad',
+  contract: process.env.CONTRACT?.replace(/^0x/, '').toLowerCase(),
   amount: process.env.AMOUNT ?? '2000',
 };
 const CLOSED_PROOF_SERVER = 'http://127.0.0.1:9';
@@ -90,8 +90,24 @@ async function health() {
   const idx = await gql('{ block { height } }');
   if (!idx?.data?.block) die(`no indexer at ${env.indexer}`);
   say(`devnet up: indexer block ${idx.data.block.height}`);
-  const c = await gql('query($a: HexEncoded!) { contractAction(address: $a) { __typename } }', { a: env.contract });
-  if (!c?.data?.contractAction) die(`no contract ${env.contract} on this devnet: set CONTRACT (deploy one with e2e-app-native.mjs)`);
+}
+
+async function contractExists(address) {
+  const c = await gql('query($a: HexEncoded!) { contractAction(address: $a) { __typename } }', { a: address });
+  return Boolean(c?.data?.contractAction);
+}
+
+/** The funder deploys a notary in Rust (B4). */
+function deploy(bin, tmp, seed) {
+  const h = home(tmp, 'deployer', seed);
+  const t = Date.now();
+  const r = metis(bin, h, ['notarize', '--native', '--dev-config', h.devConfig, '--deploy']);
+  console.log(indent(r.out));
+  const address = r.out.match(/✔ deployed notary contract ([0-9a-f]{64})/)?.[1];
+  timings.deploy = Date.now() - t;
+  check(r.code === 0 && Boolean(address), 'notary contract deployed in Rust by the funder', `${timings.deploy} ms${r.code === 0 ? '' : `; ${lastLines(r.err)}`}`);
+  if (!address) die('deploy failed');
+  return address;
 }
 
 function build() {
@@ -133,7 +149,7 @@ function home(tmp, name, seed) {
   const devConfig = join(dir, 'dev-config.json');
   writeFileSync(
     devConfig,
-    JSON.stringify({ networkId: 'undeployed', nodeUrl: env.node, indexerUrl: env.indexer, contractAddress: env.contract, seed }),
+    JSON.stringify({ networkId: 'undeployed', nodeUrl: env.node, indexerUrl: env.indexer, ...(env.contract ? { contractAddress: env.contract } : {}), seed }),
     { mode: 0o600 },
   );
   chmodSync(devConfig, 0o600);
@@ -232,6 +248,12 @@ try {
   copyFileSync(built, bin);
   chmodSync(bin, 0o755);
   const b = funder();
+  if (env.contract) {
+    if (!(await contractExists(env.contract))) die(`no contract ${env.contract} on this devnet`);
+  } else {
+    say('the funder deploys a notary contract in Rust');
+    env.contract = deploy(bin, tmp, b.seed);
+  }
   const bh = home(tmp, 'funder', b.seed);
   const fh = home(tmp, 'fresh', fresh);
   say(`funder ${env.wallet}: ${b.address}; contract ${env.contract}`);
