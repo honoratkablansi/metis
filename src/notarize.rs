@@ -509,9 +509,10 @@ impl NotaryConfig {
             check_url("proof server", url, &["http://", "https://"])?;
             endpoints.proof_server_url = url.into();
         }
-        let contract_address = non_empty(current.contract_address.as_deref())
-            .map(normalize_contract)
-            .transpose()?;
+        let contract_address = match non_empty(current.contract_address.as_deref()) {
+            Some(c) => Some(normalize_contract(c)?),
+            None => default_contract(s.network).map(str::to_string),
+        };
         let backend = match chosen_backend(s)? {
             NotaryBackend::Native => Backend::Native,
             NotaryBackend::Sidecar => Backend::Sidecar {
@@ -1164,6 +1165,29 @@ pub fn deploy_refusal(network: MidnightNetwork, public: bool) -> Option<NotaryEr
             network.label()
         ))
     })
+}
+
+/// The shared notary contract on Preview, deployed by Metis's Preview test
+/// wallet on 2026-11-20 (block 189288, transaction `387ee753…eb6b`): the
+/// notary with the circuit compiled into this Metis and an empty maintenance
+/// authority, so it can never be changed. Anyone may notarize with it.
+pub const PREVIEW_NOTARY: &str = "ad996520e6e1fb551a544ecd373267aafbdd7407cdd1b68933bab1e132df57db";
+
+/// The notary contract Metis uses on a network when the settings name none.
+pub fn default_contract(network: MidnightNetwork) -> Option<&'static str> {
+    match network {
+        MidnightNetwork::Preview => Some(PREVIEW_NOTARY),
+        MidnightNetwork::Preprod | MidnightNetwork::Undeployed => None,
+    }
+}
+
+/// [`default_contract`] by network id (`preview`…).
+#[cfg_attr(not(feature = "native"), allow(dead_code))] // used by the native dev config
+pub fn default_contract_for(network_id: &str) -> Option<&'static str> {
+    MidnightNetwork::ALL
+        .into_iter()
+        .find(|n| n.id() == network_id)
+        .and_then(default_contract)
 }
 
 /// The faucet page of a test network.
@@ -2167,7 +2191,8 @@ done
         assert_eq!(c.network, MidnightNetwork::Preview);
         assert_eq!(c.endpoints.node_url, "wss://rpc.preview.midnight.network");
         assert_eq!(c.endpoints.proof_server_url, "http://127.0.0.1:6300");
-        assert_eq!(c.contract_address, None);
+        // Preview has a built-in shared notary.
+        assert_eq!(c.contract_address.as_deref(), Some(PREVIEW_NOTARY));
         assert_eq!(c.data_dir, Path::new("/data/midnight/preview"));
         assert_eq!(
             c.backend,
@@ -2176,7 +2201,7 @@ done
                 main_js: main_js.clone()
             }
         );
-        assert!(c.init_params().get("contractAddress").is_none());
+        assert_eq!(c.init_params()["contractAddress"], PREVIEW_NOTARY);
         assert!(c.init_params().get("seed").is_none());
 
         s.network = MidnightNetwork::Undeployed;
@@ -2210,6 +2235,7 @@ done
         assert!(err.to_string().contains("Blockfrost"), "{err}");
         s.blockfrost_token = Some("preprodABC123".into());
         let c = NotaryConfig::from_settings(&s, Path::new("/d")).unwrap();
+        assert_eq!(c.contract_address, None);
         assert!(c.endpoints.indexer_url.contains("project_id=preprodABC123"));
         assert!(!format!("{}", c.indexer().unwrap()).contains("preprodABC123"));
 

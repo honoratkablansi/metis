@@ -85,7 +85,11 @@ impl NotarizeUi {
             cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
         };
         let inputs = NotarizeInputs {
-            contract: input("Contract address (hex)", window, cx),
+            contract: input(
+                "Built-in default (Preview), or a contract address (hex)",
+                window,
+                cx,
+            ),
             node: input("Built-in default", window, cx),
             indexer: input("Built-in default", window, cx),
             proof_server: input("http://127.0.0.1:6300", window, cx),

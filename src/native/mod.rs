@@ -209,7 +209,10 @@ impl Config {
                 from_hex32(c.trim().trim_start_matches("0x"))
                     .context("contractAddress is not 32 bytes of hex")?,
             ),
-            _ => None,
+            // The network's shared notary, if Metis has one built in.
+            _ => crate::notarize::default_contract_for(field("networkId")?)
+                .map(|c| from_hex32(c).context("the built-in contract address"))
+                .transpose()?,
         };
         Ok(Self {
             endpoints: Endpoints {
@@ -525,7 +528,30 @@ impl Wallet {
         )? {
             night.apply(&event, &address)?;
         }
-        let tip = indexer.tip()?;
+        // The DUST state must be the chain's at the end of the block whose
+        // time becomes the spends' `ctime`: the ledger checks a spend's
+        // proof against the DUST tree roots it recorded at that time. So
+        // read the tip, then the events, and accept the pair only if no
+        // block came in meanwhile (else read the new events and check
+        // again). Preview makes DUST events in most blocks; without this,
+        // a spend could be proven on a tree one block ahead of its `ctime`
+        // and be refused ("Custom error: 170", invalid DUST spend proof).
+        let mut tip = indexer.tip()?;
+        let from = self.last_event.unwrap_or(0);
+        let mut events = indexer.dust_events(from, Duration::from_secs(5))?;
+        // The subscription starts at `from` itself, which was applied already.
+        events.retain(|(id, _)| self.last_event.is_none_or(|last| *id > last));
+        for _ in 0..10 {
+            let again = indexer.tip()?;
+            if again.height == tip.height {
+                break;
+            }
+            tip = again;
+            let seen = events.last().map(|(id, _)| *id).or(self.last_event);
+            let mut more = indexer.dust_events(seen.unwrap_or(0), Duration::from_secs(2))?;
+            more.retain(|(id, _)| seen.is_none_or(|last| *id > last));
+            events.extend(more);
+        }
         let params: LedgerParameters =
             tagged_deserialize(&tip.ledger_parameters[..]).map_err(|e| {
                 anyhow!(Failure::Network(format!(
@@ -533,10 +559,22 @@ impl Wallet {
                 )))
             })?;
         let now = Timestamp::from_secs(tip.timestamp_ms / 1000);
-        let from = self.last_event.unwrap_or(0);
-        let mut events = indexer.dust_events(from, Duration::from_secs(5))?;
-        // The subscription starts at `from` itself, which was applied already.
-        events.retain(|(id, _)| self.last_event.is_none_or(|last| *id > last));
+        let last_id = events.last().map(|(id, _)| *id);
+        // A chain that forked from ledger 8 lists ledger 8's DUST events
+        // first, then replays the whole history as ledger-9 events: skip
+        // the first part when starting from nothing (`tx::is_ledger8_event`).
+        if self.dust.is_none() {
+            let skip = events
+                .iter()
+                .take_while(|(_, raw)| tx::is_ledger8_event(raw))
+                .count();
+            if skip > 0 {
+                log::info!(
+                    "skipped {skip} DUST events from before the chain's ledger-9 fork (replayed after it)"
+                );
+                events.drain(..skip);
+            }
+        }
         let replayed = match &self.dust {
             Some(d) => d.apply(&events, now),
             None => tx::Dust::replay(self.keys.dust_secret.clone(), &params, &events, now),
@@ -581,8 +619,10 @@ impl Wallet {
             }
         }
         self.bookings = kept;
-        if let Some((id, _)) = events.last() {
-            self.last_event = Some(*id);
+        if dust_unavailable.is_none()
+            && let Some(id) = last_id
+        {
+            self.last_event = Some(id);
         }
         self.events += events.len();
         if dust_unavailable.is_none() {
@@ -1380,6 +1420,12 @@ mod tests {
         let mut c = config();
         c.as_object_mut().unwrap().remove("contractAddress");
         assert_eq!(Config::from_json(&c).unwrap().contract, None);
+        // On Preview the built-in shared notary is the default.
+        c["networkId"] = json!("preview");
+        assert_eq!(
+            Config::from_json(&c).unwrap().contract.map(|c| to_hex(&c)),
+            Some(crate::notarize::PREVIEW_NOTARY.to_string())
+        );
     }
 
     #[test]
