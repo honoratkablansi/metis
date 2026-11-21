@@ -431,3 +431,27 @@ fn stolen_lead_key_cannot_plant_a_team_key() {
     assert_eq!(ev.current_key().map(|k| k.key), Some(k0.key), "only the real lead's key is used");
     assert!(ev.keys.iter().all(|k| k.key != [0x66; 32]));
 }
+
+#[test]
+fn anonymous_posts_count_once_anchored() {
+    let w = world();
+    let mut f = facts(&[&w.lead]);
+    f.membership = Membership::Anonymous;
+    let body = comment("someone on the team says hi");
+    let anon = super::event::Event::anonymous(TEAM, &w.key, "2026-11-21T11:00:00Z".into(), &body).unwrap();
+    let back = super::event::Event::from_bytes(&anon.to_bytes()).unwrap();
+    assert_eq!(back, anon);
+    let mut evs = w.events.clone();
+    evs.push(anon.clone());
+    // Certified members still post signed updates in an anonymous team.
+    let e = evaluate(&f, &w.lead.secrets(&[w.key.clone()], &[w.invite.clone()]), &evs);
+    assert_eq!(e.people[&w.member.id()].role, Role::Member);
+    assert_eq!(status(&e, &anon), Status::Pending(Reason::AwaitingAnchor));
+    f.anon_anchored.insert(anon.id());
+    let e = evaluate(&f, &w.lead.secrets(&[w.key.clone()], &[w.invite.clone()]), &evs);
+    assert_eq!(status(&e, &anon), Status::Valid);
+    assert_eq!(e.events[&anon.id()].body, Some(body));
+    // Lead-only and identity kinds can't be anonymous.
+    assert!(super::event::Event::anonymous(TEAM, &w.key, "t".into(), &Body::TaskRemove { task: "x".into() }).is_err());
+}
+

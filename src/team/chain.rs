@@ -81,7 +81,18 @@ pub fn payer_chain_id(me: &Identity, team: &uuid::Uuid) -> Result<[u8; 32]> {
 pub fn facts(team: &str, membership: Membership, state: &TeamState) -> Facts {
     let leads: BTreeSet<IdentityId> = state.current_leads().filter_map(|id| state.lead_identity.get(id).copied()).collect();
     let chain_members: BTreeSet<IdentityId> = state.member_identity.values().copied().collect();
-    Facts { team: team.to_string(), leads, membership, chain_members, anon_anchored: BTreeSet::new() }
+    Facts { team: team.to_string(), leads, membership, chain_members, anon_anchored: state.anon_anchors.clone() }
+}
+
+/// Our anonymous secret in a team (stable: derived from generation 0, which
+/// the device keeps), and the leaf the contract stores for it.
+pub fn anon_secret(me: &Identity, team: &uuid::Uuid) -> Result<[u8; 32]> {
+    let g0 = me.keys.generations.iter().find(|g| g.generation == 0).ok_or_else(|| anyhow::anyhow!("this device doesn't hold its first key generation"))?;
+    Ok(contract::team_anon_secret(g0.chain_secret(), team))
+}
+
+pub fn anon_leaf(me: &Identity, team: &uuid::Uuid) -> Result<[u8; 32]> {
+    Ok(contract::anon_leaf(&anon_secret(me, team)?))
 }
 
 /// Which of our generations' ids is a lead (or member) now, if any.

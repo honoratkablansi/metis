@@ -78,8 +78,10 @@ pub struct TeamUi {
     /// Fee requests being paid (fee payer).
     #[cfg_attr(not(feature = "native"), allow(dead_code))]
     sponsoring: HashSet<crate::team::event::EventId>,
-    /// Share with Team: `roster` or `chain`.
+    /// Share with Team: `roster`, `chain` or `anonymous`.
     pub draft_membership: &'static str,
+    /// Comment anonymously (anonymous teams).
+    pub post_anonymously: bool,
     /// On-chain member ids from join requests, per team.
     pub join_chain_ids: HashMap<Id, HashMap<IdentityId, crate::team::event::ChainIds>>,
 }
@@ -131,6 +133,7 @@ impl TeamUi {
             anchoring: HashSet::new(),
             sponsoring: HashSet::new(),
             draft_membership: "roster",
+            post_anonymously: false,
             join_chain_ids: HashMap::new(),
         }
     }
@@ -800,8 +803,10 @@ impl Workspace {
                     relay: carrier.get("relay").and_then(|v| v.as_str()).map(String::from),
                 };
                 let mut policy = crate::team::policy::Policy::new(&row.uuid, &name, &me.id, transport);
-                if membership == "chain" {
-                    policy.membership = crate::team::policy::MembershipMode::Chain;
+                match membership {
+                    "chain" => policy.membership = crate::team::policy::MembershipMode::Chain,
+                    "anonymous" => policy.membership = crate::team::policy::MembershipMode::Anonymous,
+                    _ => {}
                 }
                 policy.validate()?;
                 let generation = me.key_log.current_generation();
@@ -814,7 +819,7 @@ impl Workspace {
                     payer: crate::team::chain::payer_chain_id(&me, &uuid)?,
                     inactive_secs: policy.inactive_secs(),
                     notice_secs: policy.notice_secs(),
-                    anon_daily_limit: 0,
+                    anon_daily_limit: if membership == "anonymous" { policy.anon_daily_posts.clamp(1, 255) as u8 } else { 0 },
                 };
                 self.store.set_team_policy(team, &policy.to_bytes(), &policy.hash())?;
                 Ok(genesis)
@@ -887,7 +892,12 @@ impl Workspace {
             Err(e) => return self.show_error(e, cx),
         };
         let my_name = self.store.team_identity().ok().flatten().map(|(_, _, n)| n).unwrap_or_default();
-        let chain = if invite.membership == "chain" {
+        let chain = if invite.membership == "anonymous" {
+            match uuid::Uuid::parse_str(&invite.team).map_err(anyhow::Error::from).and_then(|u| crate::team::chain::anon_leaf(&me, &u)) {
+                Ok(leaf) => Some(crate::team::event::ChainIds { id: to_hex(&leaf), next: String::new() }),
+                Err(e) => return self.show_error(e, cx),
+            }
+        } else if invite.membership == "chain" {
             let phrase = self.teams.inputs.phrase.read(cx).value().trim().to_string();
             let ids = crate::team::identity::IdentityRoot::from_phrase(&phrase).and_then(|root| {
                 anyhow::ensure!(root.id() == me.id, "that recovery phrase belongs to another identity");
@@ -954,6 +964,9 @@ impl Workspace {
             return;
         }
         self.teams.inputs.comment.update(cx, |i, cx| i.set_value("", window, cx));
+        if self.teams.post_anonymously && self.team_is_anonymous(team) {
+            return self.team_post_anonymous(team, Body::Comment { task: uuid, text, reply_to: None, replaces: None }, cx);
+        }
         self.team_with_session(team, cx, move |s, _| s.comment(&uuid, &text, None).map(drop));
     }
 
@@ -1187,14 +1200,37 @@ impl Workspace {
     /// On-chain member list: add (with the ids from their join request) or
     /// remove a member in the contract. Nothing for roster teams.
     fn team_chain_member(&mut self, team: Id, member: IdentityId, add: bool, cx: &mut Context<Self>) {
-        let config = self.store.team_config(team).unwrap_or_default();
-        if config.get("membership").and_then(|m| m.as_str()) != Some("chain") {
+        let mut config = self.store.team_config(team).unwrap_or_default();
+        let mode = config.get("membership").and_then(|m| m.as_str()).unwrap_or("roster").to_string();
+        if mode != "chain" && mode != "anonymous" {
             return;
         }
         let secret = match self.team_lead_secret(team) {
             Ok(s) => s,
             Err(e) => return self.show_error(e, cx),
         };
+        if mode == "anonymous" {
+            let key = to_hex(&member);
+            if add {
+                let Some(leaf) = self.teams.join_chain_ids.get(&team).and_then(|m| m.get(&member)).and_then(|ids| crate::team::crypto::from_hex_n::<32>(&ids.id).ok()) else {
+                    return self.show_message("Their join request has no anonymous leaf; ask them to join again.", cx);
+                };
+                config["anon_leaves"][key.as_str()] = serde_json::Value::from(to_hex(&leaf));
+                let _ = self.store.set_team_config(team, &config);
+                self.team_chain_call(team, "Adding the member's anonymous key", move |_, _| Ok(crate::team::program::Action::AddAnonMember { leaf, lead_secret: secret }), cx);
+            } else if let Some(leaf) = config["anon_leaves"].get(key.as_str()).and_then(|v| v.as_str()).and_then(|h| crate::team::crypto::from_hex_n::<32>(h).ok()) {
+                self.team_chain_call(
+                    team,
+                    "Removing the member's anonymous key",
+                    move |_, st| {
+                        let index = st.anon_slot(&leaf).ok_or_else(|| anyhow::anyhow!("that member isn't in the anonymous list"))?;
+                        Ok(crate::team::program::Action::RemoveAnonMember { index, lead_secret: secret })
+                    },
+                    cx,
+                );
+            }
+            return;
+        }
         if add {
             let Some(ids) = self.teams.join_chain_ids.get(&team).and_then(|m| m.get(&member)).cloned() else {
                 return self.show_message("Their join request has no member id for the contract; ask them to join again.", cx);
@@ -1322,6 +1358,56 @@ impl Workspace {
         let mut doc = crate::team::governance::ProposalDoc::new(&p);
         doc.name = Some(name);
         self.team_propose(team, doc, cx);
+    }
+
+    fn team_is_anonymous(&self, team: Id) -> bool {
+        self.store.team_config(team).ok().and_then(|c| c.get("membership").and_then(|m| m.as_str()).map(|m| m == "anonymous")).unwrap_or(false)
+    }
+
+    /// Post anonymously: the update goes out unsigned, and its id is anchored
+    /// with a zero-knowledge membership proof (paid by the team wallet).
+    fn team_post_anonymous(&mut self, team: Id, body: Body, cx: &mut Context<Self>) {
+        #[cfg(feature = "native")]
+        {
+            let Some(me) = self.teams.identity.clone() else { return };
+            let result = (|| -> anyhow::Result<_> {
+                let row = self.store.team(team)?.ok_or_else(|| anyhow::anyhow!("no such team"))?;
+                let uuid = uuid::Uuid::parse_str(&row.uuid)?;
+                let secret = crate::team::chain::anon_secret(&me, &uuid)?;
+                let leaf = crate::team::contract::anon_leaf(&secret);
+                let state = self.teams.chain.get(&team).ok_or_else(|| anyhow::anyhow!("sync the team first"))?;
+                anyhow::ensure!(state.anon_slot(&leaf).is_some(), "you aren't in the team's anonymous list yet");
+                // Today's next unused post number, below the daily limit.
+                let day = (chrono::Utc::now().timestamp() as u64 / crate::team::contract::DAY_SECS) as u32;
+                let mut config = self.store.team_config(team)?;
+                let used = config["anon_used"].get(day.to_string()).and_then(|v| v.as_u64()).unwrap_or(0);
+                anyhow::ensure!(used < u64::from(state.anon_limit), "you've used today's anonymous posts ({})", state.anon_limit);
+                let k = used as u8;
+                config["anon_used"] = serde_json::json!({ day.to_string(): used + 1 });
+                self.store.set_team_config(team, &config)?;
+                let ev = Session::open(&mut self.store, team, &me)?.append_anonymous(&body)?;
+                Ok((ev.id(), day, k, secret, leaf))
+            })();
+            let (event_id, day, k, anon_secret, leaf) = match result {
+                Ok(r) => r,
+                Err(e) => return self.show_error(e, cx),
+            };
+            self.team_sync(team, cx);
+            self.team_member_chain_call(
+                team,
+                "Anonymous post",
+                move |_, st| {
+                    let path = st.anon_path(&leaf)?;
+                    Ok(crate::team::program::Action::AnchorAnon { event_id, day, k, anon_secret, path })
+                },
+                cx,
+            );
+        }
+        #[cfg(not(feature = "native"))]
+        {
+            let _ = (team, body);
+            self.show_message("This build of Metis can't post anonymously.", cx);
+        }
     }
 
     // ----- menus ------------------------------------------------------------
@@ -1687,22 +1773,12 @@ impl Workspace {
                                     .gap(px(6.))
                                     .child(chip("tm-mode-roster", "Signed by a lead", "roster", cx))
                                     .child(chip("tm-mode-chain", "On-chain list", "chain", cx))
-                                    .child(
-                                        div()
-                                            .px(px(10.))
-                                            .py(px(4.))
-                                            .rounded(px(12.))
-                                            .text_xs()
-                                            .text_color(t.text_placeholder)
-                                            .border_1()
-                                            .border_color(t.border_variant)
-                                            .child("Anonymous (advanced) · coming with the next team contract"),
-                                    ),
+                                    .child(chip("tm-mode-anon", "Anonymous (advanced)", "anonymous", cx)),
                             )
-                            .child(div().text_xs().text_color(t.text_muted).child(if self.teams.draft_membership == "chain" {
-                                "Members are listed in the team contract: who joined and left is public (as ids, never names) and can't be quietly changed. Each member gives their recovery phrase once when joining."
-                            } else {
-                                "A lead signs each member in. Only the leads are on-chain; the member list stays inside the team."
+                            .child(div().text_xs().text_color(t.text_muted).child(match self.teams.draft_membership {
+                                "chain" => "Members are listed in the team contract: who joined and left is public (as ids, never names) and can't be quietly changed. Each member gives their recovery phrase once when joining.",
+                                "anonymous" => "Advanced. Members can also post anonymously: each anonymous post is anchored with a zero-knowledge proof that a member wrote it, not which one, with a daily limit per member. The team wallet pays those fees, so no wallet links posts. A relay still sees IP addresses; use Tor for anonymity against the relay operator.",
+                                _ => "A lead signs each member in. Only the leads are on-chain; the member list stays inside the team.",
                             }))
                         .child(div().text_xs().child(
                             "Your recovery phrase, once: Metis records a commitment to your next key, so only you can ever replace your key on-chain.",
@@ -2379,11 +2455,29 @@ impl Workspace {
             })
             .collect();
 
+        let anonymous_team = self.team_is_anonymous(team);
+        let anon_on = self.teams.post_anonymously;
         let composer = div()
             .flex()
             .flex_col()
             .gap(px(6.))
             .child(Input::new(&self.teams.inputs.comment))
+            .when(anonymous_team, |d| {
+                d.child(
+                    div()
+                        .id("team-anon-toggle")
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .cursor_pointer()
+                        .child(crate::ui::checkbox(anon_on, cx))
+                        .child(div().text_xs().child("Post anonymously (a member wrote it, not which one)"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.teams.post_anonymously = !this.teams.post_anonymously;
+                            cx.notify();
+                        })),
+                )
+            })
             .child(
                 div().flex().justify_end().gap(px(6.)).child(
                     Button::new("team-attach")

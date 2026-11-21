@@ -527,6 +527,37 @@ impl Event {
     }
 }
 
+impl Event {
+    /// An anonymous event (`docs/TEAMS.md` §4.3): no author, no signature,
+    /// no chain of its own. Others accept it only once its id is anchored
+    /// on-chain with a membership proof (`anchor_anon`).
+    pub fn anonymous(team: &str, key: &TeamKey, time: String, body: &Body) -> Result<Event> {
+        ensure!(
+            !body.lead_only() && !matches!(body, Body::Identity { .. } | Body::KeyRotate { .. }),
+            "that kind of update can't be anonymous"
+        );
+        let mut ev = Event {
+            team: team.to_string(),
+            epoch: key.epoch,
+            author: Author::Anon,
+            key_gen: 0,
+            seq: 1,
+            prev: ZERO,
+            time,
+            enc: Enc::Team(key.id()),
+            nonce: [0; 24],
+            body: vec![],
+            key_log: None,
+            sig: [0; 64],
+        };
+        // A random nonce makes two identical anonymous comments distinct events.
+        let (nonce, ct) = crypto::seal(&key.key, &ev.aad(), &serde_json::to_vec(body)?)?;
+        ev.nonce = nonce;
+        ev.body = ct;
+        Ok(ev)
+    }
+}
+
 /// Wrap `key` for a recipient's exchange public key.
 pub fn wrap_key(team: &str, key: &TeamKey, to: &IdentityId, to_gen: u32, exchange_public: &[u8; 32]) -> Result<Wrap> {
     let eph = x25519_dalek::StaticSecret::from(crypto::random32()?);

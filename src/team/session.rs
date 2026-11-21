@@ -556,6 +556,16 @@ impl<'a> Session<'a> {
         .map(drop)
     }
 
+    /// An anonymous update (`docs/TEAMS.md` §4.3): stored and published like
+    /// ours, but outside our log and unsigned. It counts once its id is
+    /// anchored with `anchor_anon`.
+    pub fn append_anonymous(&mut self, body: &Body) -> Result<Event> {
+        let key = self.current_key()?;
+        let ev = Event::anonymous(&self.team.uuid, &key, now_string_utc(), body)?;
+        self.store.add_unpublished_team_event(self.team.id, &ev)?;
+        Ok(ev)
+    }
+
     /// After our key was rotated: vouch for our events in this team.
     pub fn announce_rotation(&mut self) -> Result<()> {
         let body = self.team.position.rotation_body();

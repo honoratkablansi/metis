@@ -293,6 +293,16 @@ impl Store {
         Ok(n > 0)
     }
 
+    /// An event of ours outside our log (anonymous): stored, to be published.
+    pub fn add_unpublished_team_event(&mut self, team: Id, ev: &Event) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO team_events (id, team_id, author, seq, raw, time, received_at, read, published)
+             VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, 1, 0)",
+            params![&ev.id()[..], team, ev.seq as i64, ev.to_bytes(), ev.time, now_string()],
+        )?;
+        Ok(())
+    }
+
     /// Our own event: stored and our log position advanced, in one go.
     pub fn add_own_team_event(&mut self, team: Id, ev: &Event) -> Result<()> {
         let tx = self.conn.transaction()?;

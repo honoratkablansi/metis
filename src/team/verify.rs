@@ -393,7 +393,9 @@ fn evaluate_with(facts: &Facts, secrets: &Secrets, events: &[Event], known: &[Te
     let member = |a: &IdentityId| match facts.membership {
         Membership::Roster => certified.contains_key(a),
         Membership::Chain => facts.chain_members.contains(a),
-        Membership::Anonymous => false,
+        // Signed updates in an anonymous team come from certified members,
+        // as in a roster team; anonymous ones are checked on-chain (step 5).
+        Membership::Anonymous => certified.contains_key(a),
     };
     for (author, person) in people.iter_mut() {
         person.role = if is_lead(author) {

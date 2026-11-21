@@ -304,7 +304,22 @@ impl Relay {
         if ev.to_bytes() != body {
             return err(400, "event isn't in canonical form");
         }
-        let Author::Id(author) = ev.author else { return err(403, "anonymous events come in T5") };
+        let Author::Id(author) = ev.author else {
+            // Anonymous events carry no signature: the relay can't tell a
+            // member's from anyone's, so it caps them; members accept one
+            // only once its id is anchored on-chain with a membership proof.
+            if body.len() > 64 * 1024 {
+                return err(413, "anonymous updates are limited to 64 KB");
+            }
+            let db = self.db.lock().expect("relay db");
+            let known: bool = db.prepare("SELECT 1 FROM access WHERE team = ?1 LIMIT 1")?.exists(params![team])?;
+            let count: i64 = db.query_row("SELECT COUNT(*) FROM events WHERE team = ?1 AND author IS NULL", params![team], |r| r.get(0))?;
+            if !known || count >= 10_000 {
+                return err(403, "this relay takes no more anonymous updates for this team");
+            }
+            db.execute("INSERT OR IGNORE INTO events (team, id, author, raw) VALUES (?1, ?2, NULL, ?3)", params![team, &ev.id()[..], body])?;
+            return Ok(("application/json", br#"{"ok":true}"#.to_vec()));
+        };
         // Key log: from this event if it carries one, else what we have.
         let mut log = self.key_log(team, &author)?;
         if let Some(l) = &ev.key_log {
