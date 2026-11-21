@@ -1,0 +1,717 @@
+//! The team contract seen from Rust (`docs/TEAMS.md` §3.3,
+//! `midnight/team/team.compact`): its hashes, its proposals and its ledger,
+//! decoded from a serialized contract state as an indexer returns it.
+//!
+//! Building and proving calls is in [`super::program`] (`native` feature).
+//!
+//! Chain ids are SHA-256 hashes of a domain tag padded to 32 bytes and a
+//! secret, as the contract's `persistentHash<Vector<2, Bytes<32>>>` computes
+//! them. The secret is per team ([`team_chain_secret`]): a person's chain
+//! secret for one team says nothing about their ids in another.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Cursor;
+
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
+use midnight_base_crypto::fab::{Aligned as _, AlignedValue, Alignment};
+use midnight_onchain_state::state::{ContractState, StateValue};
+use midnight_serialize::{Tagged, peek_tag, tagged_deserialize};
+use midnight_storage::db::InMemoryDB;
+use sha2::{Digest as _, Sha256};
+
+pub type Db = InMemoryDB;
+
+/// A 32-byte chain id, hash or secret.
+pub type Bytes32 = [u8; 32];
+
+pub const ZERO: Bytes32 = [0; 32];
+
+/// Leads a team can have (`Vector<7, Bytes<32>>`).
+pub const MAX_LEADS: usize = 7;
+/// The contract's `MIN_INACTIVE_SECS()`: 30 days.
+pub const MIN_INACTIVE_SECS: u64 = 2_592_000;
+/// The contract's `MIN_NOTICE_SECS()`: 7 days.
+pub const MIN_NOTICE_SECS: u64 = 604_800;
+/// The contract's `MAX_SKEW_SECS()`: how old a call's `now` may be, 1 hour.
+pub const MAX_SKEW_SECS: u64 = 3_600;
+
+// ----- hashes ----------------------------------------------------------------------
+
+/// `pad(32, tag)`: the UTF-8 bytes, zero-padded on the right.
+fn pad32(tag: &str) -> Bytes32 {
+    let mut out = ZERO;
+    out[..tag.len()].copy_from_slice(tag.as_bytes());
+    out
+}
+
+/// `persistentHash<Vector<2, Bytes<32>>>([pad(32, tag), x])`: SHA-256 of the
+/// 64 bytes.
+fn tagged_hash(tag: &str, x: &Bytes32) -> Bytes32 {
+    let mut h = Sha256::new();
+    h.update(pad32(tag));
+    h.update(x);
+    h.finalize().into()
+}
+
+/// The contract's `lead_id(secret)`.
+pub fn lead_id(secret: &Bytes32) -> Bytes32 {
+    tagged_hash("metis:team:lead", secret)
+}
+
+/// The contract's `member_id(secret)`.
+pub fn member_id(secret: &Bytes32) -> Bytes32 {
+    tagged_hash("metis:team:member", secret)
+}
+
+/// The contract's `payer_id(secret)`.
+pub fn payer_id(secret: &Bytes32) -> Bytes32 {
+    tagged_hash("metis:team:payer", secret)
+}
+
+/// The contract's `next_commitment(next)`: what a lead or member stores
+/// on-chain for the secret of their next key generation (pre-rotation).
+pub fn next_commitment(next: &Bytes32) -> Bytes32 {
+    tagged_hash("metis:team:next", next)
+}
+
+/// The chain secret of one key generation for one team. Each key generation
+/// has one chain secret (`KeyGeneration::chain_secret`); using it as is in
+/// every team would give a person the same ids in all of them, linkable on
+/// chain. A lead's next commitment is
+/// `next_commitment(team_chain_secret(gen n+1, team))`.
+pub fn team_chain_secret(generation_secret: &Bytes32, team: &uuid::Uuid) -> Bytes32 {
+    super::crypto::hash("chain-team", &[generation_secret, team.as_bytes()])
+}
+
+// ----- proposals -------------------------------------------------------------------
+
+/// The contract's `ProposalKind` (encoded as its index, one byte).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum ProposalKind {
+    SetPolicy = 0,
+    AddLead = 1,
+    RemoveLead = 2,
+    Prune = 3,
+    RemoveInactive = 4,
+}
+
+impl ProposalKind {
+    pub fn from_u8(n: u8) -> Option<Self> {
+        Some(match n {
+            0 => Self::SetPolicy,
+            1 => Self::AddLead,
+            2 => Self::RemoveLead,
+            3 => Self::Prune,
+            4 => Self::RemoveInactive,
+            _ => return None,
+        })
+    }
+}
+
+/// The contract's `Proposal`. Field use depends on the kind; the
+/// constructors below fill the others with zeros, as the contract expects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Proposal {
+    pub kind: ProposalKind,
+    pub a: Bytes32,
+    pub b: Bytes32,
+    pub c: Bytes32,
+    pub inactive_secs: u64,
+    pub notice_secs: u64,
+    /// Makes every proposal unique: an adopted one can't be replayed, and an
+    /// identical change can be proposed again later with another nonce.
+    pub nonce: Bytes32,
+}
+
+impl Proposal {
+    fn new(kind: ProposalKind, a: Bytes32, b: Bytes32, c: Bytes32, nonce: Bytes32) -> Self {
+        Self {
+            kind,
+            a,
+            b,
+            c,
+            inactive_secs: 0,
+            notice_secs: 0,
+            nonce,
+        }
+    }
+
+    /// Replace the policy document (its hash), the fee payer and the
+    /// inactive-lead durations.
+    pub fn set_policy(
+        policy: Bytes32,
+        payer: Bytes32,
+        inactive_secs: u64,
+        notice_secs: u64,
+        nonce: Bytes32,
+    ) -> Self {
+        Self {
+            inactive_secs,
+            notice_secs,
+            ..Self::new(ProposalKind::SetPolicy, policy, payer, ZERO, nonce)
+        }
+    }
+
+    pub fn add_lead(id: Bytes32, next: Bytes32, identity: Bytes32, nonce: Bytes32) -> Self {
+        Self::new(ProposalKind::AddLead, id, next, identity, nonce)
+    }
+
+    pub fn remove_lead(id: Bytes32, nonce: Bytes32) -> Self {
+        Self::new(ProposalKind::RemoveLead, id, ZERO, ZERO, nonce)
+    }
+
+    pub fn prune(request: Bytes32, nonce: Bytes32) -> Self {
+        Self::new(ProposalKind::Prune, request, ZERO, ZERO, nonce)
+    }
+
+    pub fn remove_inactive(id: Bytes32, nonce: Bytes32) -> Self {
+        Self::new(ProposalKind::RemoveInactive, id, ZERO, ZERO, nonce)
+    }
+
+    /// The contract's `proposal_hash(p)`:
+    /// SHA-256(pad32("metis:team:proposal") ‖ kind ‖ a ‖ b ‖ c ‖
+    /// inactive_secs (8 bytes LE) ‖ notice_secs (8 bytes LE) ‖ nonce).
+    pub fn hash(&self) -> Bytes32 {
+        let mut h = Sha256::new();
+        h.update(pad32("metis:team:proposal"));
+        h.update([self.kind as u8]);
+        h.update(self.a);
+        h.update(self.b);
+        h.update(self.c);
+        h.update(self.inactive_secs.to_le_bytes());
+        h.update(self.notice_secs.to_le_bytes());
+        h.update(self.nonce);
+        h.finalize().into()
+    }
+}
+
+// ----- ledger ----------------------------------------------------------------------
+
+/// A running inactive-lead removal (`adopt_inactive_start`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Notice {
+    pub target: Bytes32,
+    /// Block time (seconds) from which `adopt_inactive_finish` may run.
+    pub deadline: u64,
+    /// The target's `last_seen` when the notice started; any later action by
+    /// the target changes it and cancels the notice.
+    pub target_seen: u64,
+}
+
+/// The team contract's ledger. The compiled contract keeps it as
+/// `[[policy], [leads, lead_next, …, epoch]]`: the first ledger field alone
+/// in an array, the other fifteen in a second one, in declaration order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TeamState {
+    /// Hash of the active policy document.
+    pub policy: Bytes32,
+    /// Lead chain ids by slot; zero is an empty slot.
+    pub leads: [Bytes32; MAX_LEADS],
+    /// Lead chain id → next commitment.
+    pub lead_next: BTreeMap<Bytes32, Bytes32>,
+    /// Lead chain id → identity id.
+    pub lead_identity: BTreeMap<Bytes32, Bytes32>,
+    /// Lead chain id → lower bound (block time, seconds) of its last action.
+    pub last_seen: BTreeMap<Bytes32, u64>,
+    /// Member chain id → next commitment (membership mode "chain").
+    pub members: BTreeMap<Bytes32, Bytes32>,
+    /// Member chain id → identity id.
+    pub member_identity: BTreeMap<Bytes32, Bytes32>,
+    /// The fee payer's chain id.
+    pub payer: Bytes32,
+    /// Anchored batch roots.
+    pub anchors: BTreeSet<Bytes32>,
+    pub inactive_secs: u64,
+    pub notice_secs: u64,
+    /// Proposal hash → ids of the leads that approved it (proposed ones only).
+    pub approvals: BTreeMap<Bytes32, BTreeSet<Bytes32>>,
+    /// Adopted proposal hashes.
+    pub adopted: BTreeSet<Bytes32>,
+    /// Adopted prune request hashes.
+    pub prunes: BTreeSet<Bytes32>,
+    /// Running inactive-lead notices, by proposal hash.
+    pub notices: BTreeMap<Bytes32, Notice>,
+    /// Bumped on every member or lead removal.
+    pub epoch: u64,
+}
+
+/// Fields of the second ledger array, in order.
+pub mod field {
+    pub const LEADS: u8 = 0;
+    pub const LEAD_NEXT: u8 = 1;
+    pub const LEAD_IDENTITY: u8 = 2;
+    pub const LAST_SEEN: u8 = 3;
+    pub const MEMBERS: u8 = 4;
+    pub const MEMBER_IDENTITY: u8 = 5;
+    pub const PAYER: u8 = 6;
+    pub const ANCHORS: u8 = 7;
+    pub const INACTIVE_SECS: u8 = 8;
+    pub const NOTICE_SECS: u8 = 9;
+    pub const APPROVALS: u8 = 10;
+    pub const ADOPTED: u8 = 11;
+    pub const PRUNES: u8 = 12;
+    pub const NOTICES: u8 = 13;
+    pub const EPOCH: u8 = 14;
+    /// Fields in the second array.
+    pub const COUNT: usize = 15;
+}
+
+fn alignment_of(parts: &[Alignment]) -> Alignment {
+    Alignment::concat(parts)
+}
+
+fn expect_alignment(v: &AlignedValue, want: &Alignment, what: &str) -> Result<()> {
+    ensure!(
+        &v.alignment == want,
+        "{what}: alignment {:?}, expected {:?}",
+        v.alignment,
+        want
+    );
+    Ok(())
+}
+
+/// A `Bytes<32>` value.
+pub fn to_bytes32(v: &AlignedValue, what: &str) -> Result<Bytes32> {
+    expect_alignment(v, &Bytes32::alignment(), what)?;
+    let [atom] = v.value.0.as_slice() else {
+        bail!("{what}: not one atom");
+    };
+    atom_bytes32(atom, what)
+}
+
+/// A `Uint<64>` value.
+pub fn to_u64(v: &AlignedValue, what: &str) -> Result<u64> {
+    expect_alignment(v, &u64::alignment(), what)?;
+    let [atom] = v.value.0.as_slice() else {
+        bail!("{what}: not one atom");
+    };
+    atom_u64(atom, what)
+}
+
+fn atom_bytes32(atom: &midnight_base_crypto::fab::ValueAtom, what: &str) -> Result<Bytes32> {
+    ensure!(atom.0.len() <= 32, "{what}: {} bytes", atom.0.len());
+    let mut out = ZERO;
+    out[..atom.0.len()].copy_from_slice(&atom.0);
+    Ok(out)
+}
+
+fn atom_u64(atom: &midnight_base_crypto::fab::ValueAtom, what: &str) -> Result<u64> {
+    ensure!(atom.0.len() <= 8, "{what}: {} bytes", atom.0.len());
+    let mut out = [0u8; 8];
+    out[..atom.0.len()].copy_from_slice(&atom.0);
+    Ok(u64::from_le_bytes(out))
+}
+
+fn cell<'a>(v: &'a StateValue<Db>, what: &str) -> Result<&'a AlignedValue> {
+    match v {
+        StateValue::Cell(c) => Ok(c),
+        _ => bail!("{what} is not a cell"),
+    }
+}
+
+fn map<'a>(
+    v: &'a StateValue<Db>,
+    what: &str,
+) -> Result<&'a midnight_storage::storage::HashMap<AlignedValue, StateValue<Db>, Db>> {
+    match v {
+        StateValue::Map(m) => Ok(m),
+        _ => bail!("{what} is not a map"),
+    }
+}
+
+fn bytes_map(v: &StateValue<Db>, what: &str) -> Result<BTreeMap<Bytes32, Bytes32>> {
+    map(v, what)?
+        .iter()
+        .map(|kv| {
+            Ok((
+                to_bytes32(&kv.0, what)?,
+                to_bytes32(cell(&kv.1, what)?, what)?,
+            ))
+        })
+        .collect()
+}
+
+fn u64_map(v: &StateValue<Db>, what: &str) -> Result<BTreeMap<Bytes32, u64>> {
+    map(v, what)?
+        .iter()
+        .map(|kv| Ok((to_bytes32(&kv.0, what)?, to_u64(cell(&kv.1, what)?, what)?)))
+        .collect()
+}
+
+/// A Compact `Set<Bytes<32>>`: a map to nulls.
+fn bytes_set(v: &StateValue<Db>, what: &str) -> Result<BTreeSet<Bytes32>> {
+    map(v, what)?
+        .iter()
+        .map(|kv| {
+            ensure!(
+                matches!(&*kv.1, StateValue::Null),
+                "{what}: a set entry with a value"
+            );
+            to_bytes32(&kv.0, what)
+        })
+        .collect()
+}
+
+/// The `Notice` struct: `Bytes<32>`, `Uint<64>`, `Uint<64>`.
+pub fn notice_alignment() -> Alignment {
+    alignment_of(&[Bytes32::alignment(), u64::alignment(), u64::alignment()])
+}
+
+pub fn to_notice(v: &AlignedValue, what: &str) -> Result<Notice> {
+    expect_alignment(v, &notice_alignment(), what)?;
+    let [t, d, s] = v.value.0.as_slice() else {
+        bail!("{what}: not three atoms");
+    };
+    Ok(Notice {
+        target: atom_bytes32(t, what)?,
+        deadline: atom_u64(d, what)?,
+        target_seen: atom_u64(s, what)?,
+    })
+}
+
+/// `Vector<7, Bytes<32>>`.
+pub fn leads_alignment() -> Alignment {
+    alignment_of(&std::array::from_fn::<_, MAX_LEADS, _>(|_| {
+        Bytes32::alignment()
+    }))
+}
+
+pub fn to_leads(v: &AlignedValue, what: &str) -> Result<[Bytes32; MAX_LEADS]> {
+    expect_alignment(v, &leads_alignment(), what)?;
+    ensure!(
+        v.value.0.len() == MAX_LEADS,
+        "{what}: not {MAX_LEADS} atoms"
+    );
+    let mut out = [ZERO; MAX_LEADS];
+    for (slot, atom) in out.iter_mut().zip(&v.value.0) {
+        *slot = atom_bytes32(atom, what)?;
+    }
+    Ok(out)
+}
+
+impl TeamState {
+    /// Decode a serialized `ContractState` (an indexer's `state`).
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let expected = <ContractState<Db> as Tagged>::tag();
+        let tag = peek_tag(&mut Cursor::new(bytes)).context("no serialization tag")?;
+        ensure!(tag == expected, "found {tag:?}, expected {expected:?}");
+        let state: ContractState<Db> = tagged_deserialize(bytes)
+            .map_err(|e| anyhow!("can't decode the contract state: {e}"))?;
+        Self::from_data(state.data.get_ref())
+    }
+
+    /// Decode the contract's ledger (`ContractState::data`).
+    pub fn from_data(data: &StateValue<Db>) -> Result<Self> {
+        let not_team = |why: &str| anyhow!("not a Metis team contract: {why}");
+        let StateValue::Array(top) = data else {
+            return Err(not_team("its ledger is not an array"));
+        };
+        let (Some(StateValue::Array(first)), Some(StateValue::Array(rest)), 2) =
+            (top.get(0), top.get(1), top.len())
+        else {
+            return Err(not_team("its ledger is not two arrays"));
+        };
+        ensure!(
+            first.len() == 1,
+            not_team("the first ledger array has not 1 field")
+        );
+        ensure!(
+            rest.len() == field::COUNT,
+            not_team("the second ledger array has not 15 fields")
+        );
+        let f = |n: u8| -> Result<&StateValue<Db>> {
+            rest.get(usize::from(n))
+                .ok_or_else(|| anyhow!("missing field {n}"))
+        };
+        let policy = to_bytes32(
+            cell(first.get(0).context("no policy")?, "policy")?,
+            "policy",
+        )?;
+        let approvals = map(f(field::APPROVALS)?, "approvals")?
+            .iter()
+            .map(|kv| {
+                Ok((
+                    to_bytes32(&kv.0, "approvals")?,
+                    bytes_set(&kv.1, "approvals")?,
+                ))
+            })
+            .collect::<Result<_>>()?;
+        let notices = map(f(field::NOTICES)?, "notices")?
+            .iter()
+            .map(|kv| {
+                Ok((
+                    to_bytes32(&kv.0, "notices")?,
+                    to_notice(cell(&kv.1, "notices")?, "notices")?,
+                ))
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            policy,
+            leads: to_leads(cell(f(field::LEADS)?, "leads")?, "leads")?,
+            lead_next: bytes_map(f(field::LEAD_NEXT)?, "lead_next")?,
+            lead_identity: bytes_map(f(field::LEAD_IDENTITY)?, "lead_identity")?,
+            last_seen: u64_map(f(field::LAST_SEEN)?, "last_seen")?,
+            members: bytes_map(f(field::MEMBERS)?, "members")?,
+            member_identity: bytes_map(f(field::MEMBER_IDENTITY)?, "member_identity")?,
+            payer: to_bytes32(cell(f(field::PAYER)?, "payer")?, "payer")?,
+            anchors: bytes_set(f(field::ANCHORS)?, "anchors")?,
+            inactive_secs: to_u64(
+                cell(f(field::INACTIVE_SECS)?, "inactive_secs")?,
+                "inactive_secs",
+            )?,
+            notice_secs: to_u64(cell(f(field::NOTICE_SECS)?, "notice_secs")?, "notice_secs")?,
+            approvals,
+            adopted: bytes_set(f(field::ADOPTED)?, "adopted")?,
+            prunes: bytes_set(f(field::PRUNES)?, "prunes")?,
+            notices,
+            epoch: to_u64(cell(f(field::EPOCH)?, "epoch")?, "epoch")?,
+        })
+    }
+
+    /// Whether `id` holds a lead slot (the contract's `is_lead`).
+    pub fn is_lead(&self, id: &Bytes32) -> bool {
+        *id != ZERO && self.leads.contains(id)
+    }
+
+    /// The contract's `lead_count()`.
+    pub fn lead_count(&self) -> usize {
+        self.leads.iter().filter(|x| **x != ZERO).count()
+    }
+
+    /// Current leads, by slot.
+    pub fn current_leads(&self) -> impl Iterator<Item = &Bytes32> {
+        self.leads.iter().filter(|x| **x != ZERO)
+    }
+
+    /// Leads (other than `skip`) that haven't approved proposal `hash` yet.
+    pub fn missing_approvals(&self, hash: &Bytes32, skip: &Bytes32) -> Vec<Bytes32> {
+        let approved = self.approvals.get(hash);
+        self.current_leads()
+            .filter(|x| *x != skip && approved.is_none_or(|a| !a.contains(*x)))
+            .copied()
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::team::crypto::{from_hex_n, to_hex};
+    use serde_json::Value;
+
+    const STEPS: &str = include_str!("fixtures/team_steps.json");
+
+    pub(crate) fn fixture() -> Value {
+        serde_json::from_str(STEPS).unwrap()
+    }
+
+    fn h(s: &str) -> Bytes32 {
+        from_hex_n(s).unwrap()
+    }
+
+    /// Golden vectors from the compiled contract's pure circuits, cross-checked
+    /// there with SHA-256 (`midnight/team/test/vectors.mjs`).
+    #[test]
+    fn golden_hashes() {
+        assert_eq!(
+            to_hex(&lead_id(&[1; 32])),
+            "e025c2a86e57c7731434ace00bc6bc0a6a0457930ed446cc26f67c04ea7b7c43"
+        );
+        assert_eq!(
+            to_hex(&member_id(&[1; 32])),
+            "ae2d0a428f271de2861237929426dc4e88ebf9246f45b430e8fe123bf9b765ab"
+        );
+        assert_eq!(
+            to_hex(&payer_id(&[1; 32])),
+            "d01fac0f51a2cfd6a5a1483a35f306b80125ec434a2bdbaa574a205ea61954f0"
+        );
+        assert_eq!(
+            to_hex(&next_commitment(&[2; 32])),
+            "98b1beb1483a4268eec67a9a2355c08860fdb212c9bfb9f6335325471ba7044c"
+        );
+        let p = Proposal::set_policy([0x11; 32], [0x22; 32], 7_776_000, 2_592_000, [0x33; 32]);
+        assert_eq!(
+            to_hex(&p.hash()),
+            "9c1091560d610fe0bd7a9429689a7b8f9e093d5914801bd26e2ebff14ec8d5fe"
+        );
+        let p2 = Proposal {
+            kind: ProposalKind::RemoveInactive,
+            inactive_secs: 0x0102_0304_0506_0708,
+            notice_secs: 0xf1f2_f3f4_f5f6_f7f8,
+            ..p
+        };
+        assert_eq!(
+            to_hex(&p2.hash()),
+            "cecf3daa58f4074ff60e11d693c7568d71354b50339eb7420048f81404dd8a8b"
+        );
+    }
+
+    #[test]
+    fn team_chain_secret_is_per_team_and_per_generation() {
+        let t1 = uuid::Uuid::from_bytes([1; 16]);
+        let t2 = uuid::Uuid::from_bytes([2; 16]);
+        let s = team_chain_secret(&[7; 32], &t1);
+        assert_ne!(s, team_chain_secret(&[7; 32], &t2));
+        assert_ne!(s, team_chain_secret(&[8; 32], &t1));
+        assert_ne!(s, [7; 32]);
+        // Pinned: hash("chain-team", [secret, 16 uuid bytes]).
+        assert_eq!(
+            s,
+            crate::team::crypto::hash("chain-team", &[&[7u8; 32], &[1u8; 16]])
+        );
+    }
+
+    #[test]
+    fn proposal_kinds_round_trip() {
+        for n in 0..5u8 {
+            assert_eq!(ProposalKind::from_u8(n).map(|k| k as u8), Some(n));
+        }
+        assert_eq!(ProposalKind::from_u8(5), None);
+        let p = Proposal::remove_lead([9; 32], [1; 32]);
+        assert_eq!(
+            (p.b, p.c, p.inactive_secs, p.notice_secs),
+            (ZERO, ZERO, 0, 0)
+        );
+    }
+
+    fn state(n: usize) -> TeamState {
+        let f = fixture();
+        let hex = f["states"][n].as_str().unwrap();
+        TeamState::decode(&crate::notary::from_hex(hex).unwrap()).unwrap()
+    }
+
+    fn step_after(name: &str) -> TeamState {
+        let f = fixture();
+        let s = f["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("no step {name}"));
+        state(s["after"].as_u64().unwrap() as usize)
+    }
+
+    /// The deployed contract (`initialState`, `midnight/team/test/fixtures.mjs`).
+    #[test]
+    fn decodes_the_constructed_state() {
+        let f = fixture();
+        let c = &f["constructor"];
+        let s = state(0);
+        let lead = h(c["first_lead"].as_str().unwrap());
+        assert_eq!(s.policy, h(c["policy"].as_str().unwrap()));
+        assert_eq!(s.leads[0], lead);
+        assert!(s.leads[1..].iter().all(|x| *x == ZERO));
+        assert_eq!(s.lead_next[&lead], h(c["first_next"].as_str().unwrap()));
+        assert_eq!(
+            s.lead_identity[&lead],
+            h(c["first_identity"].as_str().unwrap())
+        );
+        assert_eq!(s.last_seen[&lead], 0);
+        assert_eq!(s.payer, h(c["payer"].as_str().unwrap()));
+        assert_eq!(
+            (s.inactive_secs, s.notice_secs),
+            (MIN_INACTIVE_SECS, MIN_NOTICE_SECS)
+        );
+        assert!(s.members.is_empty() && s.anchors.is_empty() && s.approvals.is_empty());
+        assert!(s.adopted.is_empty() && s.prunes.is_empty() && s.notices.is_empty());
+        assert_eq!(s.epoch, 0);
+        assert!(s.is_lead(&lead) && !s.is_lead(&ZERO) && s.lead_count() == 1);
+    }
+
+    /// The people of the fixture scenario, as the harness makes them:
+    /// generation n of person `tag` is the secret `(tag * 16 + n) & 0xff`
+    /// repeated.
+    fn secret(tag: u8, n: u8) -> Bytes32 {
+        [tag.wrapping_mul(16).wrapping_add(n); 32]
+    }
+
+    #[test]
+    fn decodes_states_along_the_scenario() {
+        let a = lead_id(&secret(1, 0));
+        let b = lead_id(&secret(2, 0));
+        let c = lead_id(&secret(3, 0));
+        let t0 = 1_800_000_000;
+
+        // Propose then adopt add_lead B: approvals recorded, then adopted,
+        // B in slot 1 with its clock at A's last action.
+        let s = step_after("add_lead B (1 lead): propose");
+        assert_eq!(s.approvals.len(), 1);
+        let (hash, approved) = s.approvals.iter().next().unwrap();
+        assert_eq!(approved.iter().collect::<Vec<_>>(), [&a]);
+        assert_eq!(s.last_seen[&a], t0 + 70);
+        assert_eq!(s.missing_approvals(hash, &ZERO), Vec::<Bytes32>::new());
+        let s = step_after("add_lead B (1 lead): adopt");
+        assert!(s.adopted.contains(hash));
+        assert_eq!(&s.leads[..2], &[a, b]);
+        assert_eq!(s.lead_next[&b], next_commitment(&secret(2, 1)));
+        assert_eq!(s.lead_identity[&b], [0xa2; 32]);
+        assert_eq!(s.last_seen[&b], s.last_seen[&a]);
+
+        // A partly approved proposal: C hasn't approved yet.
+        let s = step_after("set_policy (3 leads): approve 2/3");
+        let p = s
+            .approvals
+            .iter()
+            .find(|(k, _)| !s.adopted.contains(*k))
+            .map(|(k, _)| *k)
+            .unwrap();
+        assert_eq!(s.missing_approvals(&p, &ZERO), vec![c]);
+        let s = step_after("set_policy (3 leads): adopt");
+        assert_eq!(s.policy, [0x51; 32]);
+        assert_eq!(s.payer, payer_id(&[0xef; 32]));
+        assert_eq!((s.inactive_secs, s.notice_secs), (90 * 86_400, 30 * 86_400));
+
+        let s = step_after("prune: adopt");
+        assert_eq!(s.prunes.iter().collect::<Vec<_>>(), [&[0x61; 32]]);
+
+        // A member, rotated once; another added and removed (epoch 1).
+        let s = step_after("remove_member M2 by C");
+        let m = member_id(&secret(11, 1));
+        assert_eq!(s.members.keys().collect::<Vec<_>>(), [&m]);
+        assert_eq!(s.members[&m], next_commitment(&secret(11, 2)));
+        assert_eq!(s.member_identity[&m], [0xab; 32]);
+        assert_eq!(s.epoch, 1);
+
+        let s = step_after("anchor_batch by the new payer");
+        assert!(s.anchors.contains(&[0x77; 32]));
+
+        // C rotated: new id, old one gone, slot kept.
+        let s = step_after("rotate_lead C");
+        let c1 = lead_id(&secret(3, 1));
+        assert_eq!(s.leads[2], c1);
+        assert!(!s.lead_next.contains_key(&c) && !s.last_seen.contains_key(&c));
+        assert_eq!(s.lead_next[&c1], next_commitment(&secret(3, 2)));
+        assert_eq!(s.lead_identity[&c1], [0xa3; 32]);
+
+        let s = step_after("remove_lead C: adopt");
+        assert_eq!(s.leads[2], ZERO);
+        assert_eq!(s.lead_count(), 2);
+        assert_eq!(s.epoch, 2);
+
+        // A running notice.
+        let s = step_after("adopt_inactive_start B");
+        assert_eq!(s.notices.len(), 1);
+        let n = s.notices.values().next().unwrap();
+        assert_eq!(n.target, b);
+        assert_eq!(n.target_seen, s.last_seen[&b]);
+        let now = t0 + 91 * 86_400 - 100;
+        assert_eq!(n.deadline, now + MAX_SKEW_SECS + 30 * 86_400);
+        let s = step_after("adopt_inactive_finish B");
+        assert!(s.notices.is_empty() && !s.is_lead(&b));
+
+        let s = step_after("add_lead I (6 leads): adopt");
+        assert_eq!(s.lead_count(), 7);
+        assert!(s.leads.iter().all(|x| *x != ZERO));
+    }
+
+    #[test]
+    fn refuses_other_states() {
+        assert!(TeamState::decode(b"garbage").is_err());
+        // The notary's state: a contract state, but not a team.
+        let notary =
+            crate::notary::from_hex(include_str!("../fixtures/state_known.hex").trim()).unwrap();
+        let err = TeamState::decode(&notary).unwrap_err().to_string();
+        assert!(err.contains("not a Metis team contract"), "{err}");
+    }
+}

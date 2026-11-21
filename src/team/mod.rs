@@ -5,6 +5,8 @@
 //! - [`event`]: the signed, encrypted event format (§5).
 //! - [`verify`]: which events to believe (§2.2, §4, §5).
 //! - [`keystore`]: keyring custody of the device's keys (§2.1).
+//! - [`contract`]: the team contract's hashes, proposals and ledger (§3.3).
+//! - [`program`]: building its calls and deploy (`native` feature).
 
 #![allow(dead_code)] // The UI and sync engine that use all of this come in T2.
 
@@ -12,12 +14,15 @@ pub mod anchor;
 pub mod blob;
 pub mod carrier;
 pub mod cli;
+pub mod contract;
 pub mod crypto;
 pub mod db;
 pub mod event;
 pub mod identity;
 pub mod keystore;
 pub mod policy;
+#[cfg(feature = "native")]
+pub mod program;
 pub mod relay;
 pub mod session;
 pub mod verify;

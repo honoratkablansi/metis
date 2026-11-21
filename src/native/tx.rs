@@ -121,21 +121,45 @@ pub fn notarize_program(commitment: [u8; 32]) -> Result<Vec<Op<ResultModeVerify,
     ])
 }
 
+/// Why a contract's entry point isn't the compiled circuit Metis has keys for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OperationMismatch {
+    /// The contract has no such entry point.
+    Missing,
+    /// It has one, with another verifier key (or no ZKIR v3 key).
+    WrongKey,
+}
+
+/// Find `entry_point` in a contract state, checking its ZKIR v3 verifier key
+/// is `verifier` (the tagged serialization of the compiled-in key).
+pub fn compiled_operation(
+    state: &ContractState<Db>,
+    entry_point: &[u8],
+    verifier: &[u8],
+) -> Result<std::result::Result<ContractOperation, OperationMismatch>> {
+    let Some(op) = state.operations.get(&EntryPointBuf(entry_point.to_vec())) else {
+        return Ok(Err(OperationMismatch::Missing));
+    };
+    // No ZKIR v3 key: an older compiler's build, so not the one compiled in.
+    let Some(on_chain) = op.v3.as_ref() else {
+        return Ok(Err(OperationMismatch::WrongKey));
+    };
+    let mut bytes = Vec::new();
+    tagged_serialize(on_chain, &mut bytes).context("serializing the verifier key")?;
+    if bytes != verifier {
+        return Ok(Err(OperationMismatch::WrongKey));
+    }
+    Ok(Ok((*op).clone()))
+}
+
 /// Decode a contract state from the indexer and find `notarize` in it,
 /// checking it's the circuit whose keys are compiled into Metis.
 pub fn notarize_operation(state: &ContractState<Db>) -> Result<ContractOperation> {
-    let op = state
-        .operations
-        .get(&EntryPointBuf(ENTRY_POINT.to_vec()))
-        .ok_or(Failure::NotANotary)?;
-    // No ZKIR v3 key: an older compiler's build, so not the one compiled in.
-    let on_chain = op.v3.as_ref().ok_or(Failure::WrongVerifierKey)?;
-    let mut bytes = Vec::new();
-    tagged_serialize(on_chain, &mut bytes).context("serializing the verifier key")?;
-    if bytes != NOTARIZE_VERIFIER {
-        bail!(Failure::WrongVerifierKey);
+    match compiled_operation(state, ENTRY_POINT, NOTARIZE_VERIFIER)? {
+        Ok(op) => Ok(op),
+        Err(OperationMismatch::Missing) => bail!(Failure::NotANotary),
+        Err(OperationMismatch::WrongKey) => bail!(Failure::WrongVerifierKey),
     }
-    Ok((*op).clone())
 }
 
 // ----- deploy ----------------------------------------------------------------------
@@ -182,10 +206,21 @@ pub fn deploy(
     network_id: &str,
     ttl: Timestamp,
 ) -> Result<(Stx, ContractAddress)> {
-    let deploy = ContractDeploy::new(rng, notary_contract()?);
+    Ok(deploy_contract(rng, network_id, notary_contract()?, ttl))
+}
+
+/// A deploy of `contract` (random nonce), alone in the segment-1 intent, fees
+/// unpaid, and its address (the hash of the deploy).
+pub fn deploy_contract(
+    rng: &mut StdRng,
+    network_id: &str,
+    contract: ContractState<Db>,
+    ttl: Timestamp,
+) -> (Stx, ContractAddress) {
+    let deploy = ContractDeploy::new(rng, contract);
     let address = deploy.address();
     let intent = Intent::new(rng, None, None, vec![], vec![], vec![deploy], None, ttl);
-    Ok((standard(network_id, intent), address))
+    (standard(network_id, intent), address)
 }
 
 pub fn decode_contract_state(bytes: &[u8]) -> Result<ContractState<Db>> {
@@ -227,20 +262,67 @@ fn call_with_program(
     program: Vec<Op<ResultModeVerify, Db>>,
     ttl: Timestamp,
 ) -> Result<Stx> {
-    let call = PrePartitionContractCall {
-        address,
-        entry_point: EntryPointBuf(ENTRY_POINT.to_vec()),
+    let call = CallSpec {
+        entry_point: ENTRY_POINT,
         op: notarize_operation(state)?,
-        pre_transcript: PreTranscript {
-            context: QueryContext::new(state.data.clone(), address),
-            program,
-            comm_comm: None,
-        },
-        private_transcript_outputs: vec![],
+        program,
         input: AlignedValue::from(commitment),
         output: AlignedValue::from(()),
+        private_outputs: vec![],
+        key: NOTARIZE_KEY,
+        block_time: None,
+    };
+    contract_call(rng, network_id, params, address, state, call, ttl)
+}
+
+/// One call of a compiled contract's circuit, as its compiled JavaScript
+/// would make it: the Impact program it runs on the ledger (with the results
+/// of its reads), its inputs and outputs, and what its witnesses returned.
+pub struct CallSpec {
+    pub entry_point: &'static [u8],
+    /// The entry point's operation in the contract's state (its verifier key).
+    pub op: ContractOperation,
+    pub program: Vec<Op<ResultModeVerify, Db>>,
+    /// The circuit's arguments, concatenated.
+    pub input: AlignedValue,
+    pub output: AlignedValue,
+    /// Witness results, in the order the circuit called them.
+    pub private_outputs: Vec<AlignedValue>,
+    /// The circuit's name for the prover's key resolver.
+    pub key: &'static str,
+    /// The block time the program's time comparisons are checked against
+    /// (`blockTimeLt`, `blockTimeGte`); `None` for circuits that read none.
+    pub block_time: Option<Timestamp>,
+}
+
+/// The unproven transaction with one contract call alone (no fee payment).
+pub fn contract_call(
+    rng: &mut StdRng,
+    network_id: &str,
+    params: &LedgerParameters,
+    address: ContractAddress,
+    state: &ContractState<Db>,
+    spec: CallSpec,
+    ttl: Timestamp,
+) -> Result<Stx> {
+    let mut context = QueryContext::new(state.data.clone(), address);
+    if let Some(t) = spec.block_time {
+        context.call_context.tblock = t;
+    }
+    let call = PrePartitionContractCall {
+        address,
+        entry_point: EntryPointBuf(spec.entry_point.to_vec()),
+        op: spec.op,
+        pre_transcript: PreTranscript {
+            context,
+            program: spec.program,
+            comm_comm: None,
+        },
+        private_transcript_outputs: spec.private_outputs,
+        input: spec.input,
+        output: spec.output,
         communication_commitment_rand: rng.r#gen(),
-        key_location: KeyLocation(Cow::Borrowed(NOTARIZE_KEY)),
+        key_location: KeyLocation(Cow::Borrowed(spec.key)),
     };
     let empty = StandardTransaction::new(network_id, Default::default(), None, Default::default());
     empty
@@ -730,6 +812,22 @@ pub fn serialize_tx(tx: &Sealed) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// The proof preimage of the (first) contract call in `stx`.
+#[cfg(test)]
+pub(crate) fn call_preimage(stx: &Stx) -> std::sync::Arc<ProofPreimage> {
+    use midnight_ledger_v9::structure::{ContractAction, ProofPreimageVersioned};
+    let intent = stx.intents.get(&SEGMENT).unwrap();
+    for action in intent.actions.iter_deref() {
+        if let ContractAction::Call(call) = action {
+            return match &call.proof {
+                ProofPreimageVersioned::V2(p) => p.clone(),
+                _ => panic!("a newer proof preimage version"),
+            };
+        }
+    }
+    panic!("no call in the intent")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -762,21 +860,6 @@ mod tests {
             )
             .map_err(|e| anyhow!("{e:?}"))?;
         Ok(res.context.state.get_ref().clone())
-    }
-
-    /// The proof preimage of the notarize call in `stx`.
-    fn call_preimage(stx: &Stx) -> std::sync::Arc<ProofPreimage> {
-        use midnight_ledger_v9::structure::{ContractAction, ProofPreimageVersioned};
-        let intent = stx.intents.get(&SEGMENT).unwrap();
-        for action in intent.actions.iter_deref() {
-            if let ContractAction::Call(call) = action {
-                return match &call.proof {
-                    ProofPreimageVersioned::V2(p) => p.clone(),
-                    _ => panic!("a newer proof preimage version"),
-                };
-            }
-        }
-        panic!("no call in the intent")
     }
 
     /// Drift guard: the hand-written Impact program, run through the ledger
