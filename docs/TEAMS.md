@@ -109,6 +109,18 @@ and a **hash of the policy**. The policy itself travels encrypted to team
 members, who check it against the hash on-chain. So members can read the
 rules and the public sees only that the rules exist and when they changed.
 
+Like the notary, the contract ends **immutable**: its maintenance authority
+is empty (no committee, one signature needed), so nobody can ever change its
+circuits; only the leads change its state, through those circuits. Its 15
+circuits' verifier keys (about 2 KB each) don't fit in one block, so Metis
+deploys it in stages, each paid by the deploying wallet and waiting for its
+block: the deploy with as many circuits as fit in half a block, maintained
+meanwhile by a one-off key derived from the deploying wallet and the team;
+then maintenance updates adding the other verifier keys, the last one also
+replacing the authority by the empty one. Metis uses a team contract only if
+its authority is empty and its circuits are exactly the compiled ones; an
+interrupted deploy is detected that way and resumed by the same wallet.
+
 ### 3.1 The policy (set at creation)
 
 ```json
