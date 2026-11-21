@@ -429,6 +429,13 @@ impl Workspace {
                                     })
                                     .when(changed_after_seal, |d| {
                                         d.child(" · changed after seal")
+                                    })
+                                    .when_some(self.habit_shared(id, days[0]), |d, s| {
+                                        d.child(match (s.vouched, s.doubted) {
+                                            (0, 0) => " · shared".to_string(),
+                                            (v, 0) => format!(" · shared, {v} vouched"),
+                                            (v, x) => format!(" · shared, {v} vouched, {x} doubted"),
+                                        })
                                     }),
                             ),
                     ),
@@ -557,6 +564,7 @@ impl Workspace {
                 .checked(h.project_id == Some(pid)),
             );
         }
+        items.extend(self.habit_team_menu(id, self.habits_shown_week(cx)));
         items.extend(self.habit_midnight_menu(id, cx));
         items.push(MenuItem::Separator);
         items.push(

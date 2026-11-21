@@ -28,6 +28,8 @@ pub struct Habit {
     pub child_order: i64,
     pub is_archived: bool,
     pub added_at: String,
+    /// Set the first time a week is shared with a team (`habit.week`).
+    pub share_uuid: Option<String>,
 }
 
 /// The editable fields of a habit.
@@ -76,12 +78,18 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
             PRIMARY KEY (habit_id, day)
          );",
     )?;
+    let has_share: bool = conn
+        .prepare("SELECT 1 FROM pragma_table_info('habits') WHERE name='share_uuid'")?
+        .exists([])?;
+    if !has_share {
+        conn.execute("ALTER TABLE habits ADD COLUMN share_uuid TEXT", [])?;
+    }
     Ok(())
 }
 
 pub(crate) fn load(conn: &Connection) -> Result<(Vec<Habit>, Checks)> {
     let mut stmt = conn.prepare(
-        "SELECT id,project_id,name,emoji,color,weekly_target,child_order,is_archived,added_at
+        "SELECT id,project_id,name,emoji,color,weekly_target,child_order,is_archived,added_at,share_uuid
          FROM habits ORDER BY child_order, id",
     )?;
     let habits = stmt
@@ -96,6 +104,7 @@ pub(crate) fn load(conn: &Connection) -> Result<(Vec<Habit>, Checks)> {
                 child_order: r.get(6)?,
                 is_archived: r.get(7)?,
                 added_at: r.get(8)?,
+                share_uuid: r.get(9)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -121,6 +130,7 @@ pub(crate) fn backup_json(store: &Store) -> (serde_json::Value, serde_json::Valu
                 "id": h.id, "project_id": h.project_id, "name": h.name, "emoji": h.emoji,
                 "color": h.color, "weekly_target": h.weekly_target, "child_order": h.child_order,
                 "is_archived": h.is_archived, "added_at": h.added_at,
+                "share_uuid": h.share_uuid,
             })
         })
         .collect::<Vec<_>>();
@@ -178,8 +188,8 @@ pub(crate) fn restore_json(
         }
         let s = |k: &str| h.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
         tx.execute(
-            "INSERT INTO habits (id,project_id,name,emoji,color,weekly_target,child_order,is_archived,added_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            "INSERT INTO habits (id,project_id,name,emoji,color,weekly_target,child_order,is_archived,added_at,share_uuid)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
             params![
                 id,
                 project,
@@ -193,6 +203,7 @@ pub(crate) fn restore_json(
                     .and_then(|v| v.as_str())
                     .map(String::from)
                     .unwrap_or_else(now_string),
+                h.get("share_uuid").and_then(|v| v.as_str()),
             ],
         )?;
         ids.insert(id);
@@ -422,6 +433,17 @@ impl Store {
     pub fn habits_short(&self, today: NaiveDate, sow: StartOfWeek) -> usize {
         let (met, total) = self.habits_on_track(week_start(today, sow));
         total - met
+    }
+
+    /// The habit's share id for team events, made on first use.
+    pub fn habit_share_uuid(&mut self, id: Id) -> Result<String> {
+        if let Some(u) = self.habit(id).and_then(|h| h.share_uuid.clone()) {
+            return Ok(u);
+        }
+        let u = uuid::Uuid::new_v4().to_string();
+        self.conn.execute("UPDATE habits SET share_uuid=?2 WHERE id=?1", params![id, u])?;
+        self.reload_habits()?;
+        Ok(u)
     }
 
     pub(crate) fn reload_habits(&mut self) -> Result<()> {
