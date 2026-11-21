@@ -33,7 +33,7 @@ Items marked ✅ are built and were checked by hand in a headless session. ⏳ m
 **Non-goals**
 - Cloud sync (Todoist / Nextcloud / CalDAV). The Accounts page is a placeholder.
 - Multiple "spaces" or databases (decided: no).
-- Mobile (deferred). Collaboration (Teams) is designed in [TEAMS.md](TEAMS.md), not built yet.
+- Mobile (deferred; Android scope and plan in [ANDROID.md](ANDROID.md)). Collaboration (Teams) is designed in [TEAMS.md](TEAMS.md).
 - A weekly habit tracker is built, designed in [HABITS.md](HABITS.md).
 - Midnight integration beyond the opt-in **Notarize** feature (off by default), which is designed in [NOTARIZE.md](NOTARIZE.md). In the app since N3.
 
