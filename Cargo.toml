@@ -41,6 +41,10 @@ unicode-segmentation = "1.13.3"
 ureq = { version = "3.5.2", default-features = false, features = ["rustls", "platform-verifier", "json"] }
 zkir-v2 = { version = "2.2.0", package = "midnight-zkir", optional = true }
 zkir-v3 = { version = "3.2.1", package = "midnight-zkir", optional = true }
+ed25519-dalek = "2.2.0"
+x25519-dalek = { version = "2.0.1", features = ["static_secrets"] }
+chacha20poly1305 = "0.10.1"
+uuid = { version = "1.29.3", features = ["v4"] }
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"

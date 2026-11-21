@@ -447,6 +447,8 @@ impl Store {
              );",
         )?;
 
+        crate::team::db::migrate(&conn)?;
+
         let mut store = Store {
             conn,
             projects: vec![],
@@ -1293,8 +1295,9 @@ impl Store {
 impl Store {
     // ----- backup / restore ------------------------------------------------
 
-    /// Serialise the whole database (backup format version 3: version 2 plus
-    /// notarizations, salts included).
+    /// Serialise the whole database (backup format version 4: version 3 plus
+    /// teams, with team keys and events; version 3 added notarizations, salts
+    /// included).
     pub fn to_backup_json(&self) -> serde_json::Value {
         let refs = |table: &str| -> std::collections::HashMap<Id, String> {
             self.conn
@@ -1309,9 +1312,17 @@ impl Store {
         };
         let (project_refs, section_refs, item_refs) =
             (refs("projects"), refs("sections"), refs("items"));
+        let team_uuids: std::collections::HashMap<Id, String> = self
+            .conn
+            .prepare("SELECT id, team_uuid FROM items WHERE team_uuid IS NOT NULL")
+            .and_then(|mut st| {
+                st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()
+            })
+            .unwrap_or_default();
         serde_json::json!({
             "app": "metis",
-            "version": 3,
+            "version": 4,
             "date": now_string(),
             "projects": self.projects.iter().map(|p| serde_json::json!({
                 "id": p.id, "name": p.name, "description": p.description, "color": p.color,
@@ -1333,6 +1344,7 @@ impl Store {
                 "child_order": i.child_order, "labels": i.labels,
                 "source_ref": item_refs.get(&i.id),
                 "deadline": i.deadline.map(|d| d.format("%Y-%m-%d").to_string()),
+                "team_uuid": team_uuids.get(&i.id),
             })).collect::<Vec<_>>(),
             "attachments": self.attachments.iter().map(|a| serde_json::json!({
                 "id": a.id, "item_id": a.item_id, "path": a.path,
@@ -1352,6 +1364,10 @@ impl Store {
                 "tx_hash": n.tx_hash, "block_height": n.block_height, "block_time_ms": n.block_time_ms,
                 "error": n.error, "created_at": n.created_at,
             })).collect::<Vec<_>>(),
+            "teams": crate::team::db::backup_json(&self.conn).unwrap_or_else(|e| {
+                log::error!("backing up teams: {e:#}");
+                serde_json::Value::Null
+            }),
         })
     }
 
@@ -1386,7 +1402,10 @@ impl Store {
         unreachable!("an unused backup name always exists")
     }
 
-    /// Replace every row with the contents of a Metis backup (v1, v2 or v3).
+    /// Replace every row with the contents of a Metis backup (v1 to v4).
+    ///
+    /// Teams are replaced only by a v4 backup. With an older one they are
+    /// kept, but unlinked from projects (project ids change).
     ///
     /// Notarizations are replaced only by a v3 backup. Older backups predate
     /// them, so existing notarizations are kept (their salts can't be
@@ -1394,7 +1413,7 @@ impl Store {
     /// since every task and project is replaced.
     pub fn restore_from_json(&mut self, json: &serde_json::Value) -> Result<()> {
         let version = json.get("version").and_then(|v| v.as_i64()).unwrap_or(0);
-        if !(1..=3).contains(&version) || json.get("projects").is_none() {
+        if !(1..=4).contains(&version) || json.get("projects").is_none() {
             bail!("not a Metis backup file");
         }
         let arr = |key: &str| {
@@ -1463,8 +1482,8 @@ impl Store {
         }
         for it in arr("items") {
             tx.execute(
-                "INSERT INTO items (id,project_id,section_id,parent_id,content,description,priority,due,pinned,checked,completed_at,added_at,child_order,source_ref,deadline)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+                "INSERT INTO items (id,project_id,section_id,parent_id,content,description,priority,due,pinned,checked,completed_at,added_at,child_order,source_ref,deadline,team_uuid)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
                 params![
                     i(&it, "id"), i(&it, "project_id"), i(&it, "section_id"), i(&it, "parent_id"),
                     s(&it, "content"), s(&it, "description"), i(&it, "priority").unwrap_or(4),
@@ -1473,7 +1492,8 @@ impl Store {
                     it.get("added_at").and_then(|v| v.as_str()).map(String::from).unwrap_or_else(now_string),
                     i(&it, "child_order").unwrap_or(0),
                     it.get("source_ref").and_then(|v| v.as_str()),
-                    it.get("deadline").and_then(|v| v.as_str())
+                    it.get("deadline").and_then(|v| v.as_str()),
+                    it.get("team_uuid").and_then(|v| v.as_str())
                 ],
             )?;
             for l in it
@@ -1516,6 +1536,12 @@ impl Store {
                 ],
             )?;
         }
+        match json.get("teams").filter(|t| version >= 4 && !t.is_null()) {
+            Some(teams) => crate::team::db::restore_json(&tx, teams)?,
+            None => {
+                tx.execute("UPDATE teams SET project_id = NULL", [])?;
+            }
+        }
         // Validates every reference before committing.
         let broken: Option<String> = tx
             .query_row(
@@ -1537,6 +1563,7 @@ impl Store {
         tx.execute_batch(
             "DELETE FROM auto_reminders_fired; DELETE FROM reminders; DELETE FROM attachments; DELETE FROM item_labels;
              DELETE FROM items; DELETE FROM sections; DELETE FROM labels; DELETE FROM projects;
+             UPDATE teams SET project_id = NULL;
              INSERT INTO projects (name,color,emoji,is_inbox,child_order) VALUES ('Inbox','blue','',1,0);",
         )?;
         tx.commit()?;
@@ -1629,7 +1656,7 @@ fn backup_notarization(v: &serde_json::Value) -> Result<Notarization> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     pub(crate) fn store() -> Store {
@@ -1831,7 +1858,7 @@ mod tests {
             .unwrap();
         let before = s.notarization(notarized).unwrap().clone();
         let json = s.to_backup_json();
-        assert_eq!(json["version"], 3);
+        assert_eq!(json["version"], 4);
         let count = s.items.len();
         s.add_item(NewItem::new(inbox, "added after backup"))
             .unwrap();

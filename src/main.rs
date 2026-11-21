@@ -30,6 +30,7 @@ mod sidebar;
 mod sidecar;
 mod status_bar;
 mod store;
+mod team;
 mod theme;
 mod title_bar;
 mod ui;
