@@ -12,6 +12,7 @@ mod cli;
 mod content;
 mod detail;
 mod habit;
+mod habit_cli;
 mod habits_ui;
 mod import;
 mod indexer;

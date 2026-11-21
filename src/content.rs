@@ -136,7 +136,7 @@ impl Workspace {
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_board(cx))),
                 )
             })
-            .child(
+            .when(!self.in_habits_view(), |d| d.child(
                 ui::icon_button("sort", "arrow-down-wide-narrow", cx).on_click(cx.listener(
                     move |this, _, window, cx| {
                         let pos = click_point(window);
@@ -173,7 +173,7 @@ impl Workspace {
                         this.open_menu(pos, items, cx);
                     },
                 )),
-            )
+            ))
             .child(
                 ui::icon_button("more", "ellipsis-vertical", cx).on_click(cx.listener(
                     |this, _, window, cx| {
@@ -383,6 +383,9 @@ impl Workspace {
                     .hover(|s| s.opacity(0.9))
                     .child(icon("plus", px(22.), t.on_accent))
                     .on_click(cx.listener(|this, _, window, cx| {
+                        if this.in_habits_view() {
+                            return this.open_habit_dialog(None, None, window, cx);
+                        }
                         let (project, section) = this.current_target();
                         this.open_modal(
                             Modal::QuickAdd {

@@ -71,6 +71,8 @@ Usage:
                                               unless --on-public-network)
   metis --help | --version
 
+Habits (docs/HABITS.md):
+{HABIT_HELP}
 Teams (docs/TEAMS.md):
 {TEAM_HELP}  metis relay --data <dir> [--listen 127.0.0.1:8787]
                                               run a team relay (put HTTPS in front of it)
@@ -101,7 +103,11 @@ pub fn run(args: &[String]) -> Option<i32> {
     let (cmd, rest) = args.split_first()?;
     let code = match cmd.as_str() {
         "-h" | "--help" | "help" => {
-            print!("{}", HELP.replace("{TEAM_HELP}", crate::team::cli::HELP));
+            print!(
+                "{}",
+                HELP.replace("{TEAM_HELP}", crate::team::cli::HELP)
+                    .replace("{HABIT_HELP}", crate::habit_cli::HELP)
+            );
             0
         }
         "-V" | "--version" => {
@@ -114,6 +120,7 @@ pub fn run(args: &[String]) -> Option<i32> {
         "verify-proof" => verify_proof(rest),
         "notarize" => notarize(rest),
         "team" => crate::team::cli::run(rest),
+        "habit" => crate::habit_cli::run(rest),
         "relay" => crate::team::relay::run(rest),
         // Unknown arguments (e.g. from a desktop launcher) start the app.
         _ => return None,
