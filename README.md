@@ -31,6 +31,8 @@ About, which asks GitHub for the latest release when you press it.
 - Productivity summary, and automatic JSON backups with restore
 - Teams: share a project, see who's doing what, comment and follow
   everything in Activity, end-to-end encrypted (see [Teams](#teams))
+- Habits: a weekly habit tracker with streaks, optionally sealed on
+  Midnight and shared with your team (see [Habits](#habits))
 
 | Board | Task details |
 |---|---|
@@ -256,6 +258,63 @@ points at a local copy).
 Everything also works from the command line (`metis team …`, see below).
 The design is in [docs/TEAMS.md](docs/TEAMS.md).
 
+## Habits
+
+Track things you want to do a few days a week: "Run, 3× a week", "Read 20
+minutes, 5× a week". **Habits** in the sidebar shows the current week as a
+grid; click a day to tick it. Each habit shows how the week is going
+(`2/3`) and its **streak**: how many weeks in a row it met its target. A
+week that isn't over yet never breaks a streak.
+
+![The Habits view: a week of habits grouped by project, sealed on Midnight](docs/screenshots/habits.png)
+
+- **N days a week, any days.** The target is 1 to 7 days; which days is up
+  to you. Weeks start on the day set in Preferences → General.
+- **Catch up.** Step back with ‹ › (or `[` `]`) to tick days you forgot.
+  Future days can't be ticked.
+- **In a project or on its own.** A habit can belong to a project; the
+  project then shows its habits above its tasks, with today's tick one
+  click away. Deleting a project keeps its habits.
+- **Archive** a habit you no longer follow without losing its history.
+- **Summary & Productivity** shows how many habits are on track this week.
+  Habit ticks never count towards your task goals.
+- **Keyboard:** arrow keys move between days, `Space` ticks, `T` goes back
+  to this week, `A` adds a habit.
+
+| Add a habit | Export a sealed week's proof |
+|---|---|
+| ![New Habit dialog](docs/screenshots/habits-new.png) | ![A habit's menu with Export Proof](docs/screenshots/habits-proof.png) |
+
+### Seal your weeks on Midnight (optional)
+
+With Notarize set up, **Seal This Week…** in the Habits view's ⋮ menu
+freezes the week's ticks and records a fingerprint on Midnight, like
+notarizing a task. Afterwards you can prove what you had ticked by then:
+**Export Proof** on a habit writes a proof for that habit alone, and
+`metis verify-proof` checks it against the chain. On a local devnet:
+
+```
+✔ Valid. "Run, week of Nov 16, 2026: 3/3 days, target met" (habit week) existed in this form no later than block 20298, 21 Nov 2026 13:36 UTC, on Midnight undeployed.
+```
+
+The proof shows nothing about your other habits: each one is a salted
+fingerprint in the seal. **Seal Each Week Automatically** seals last week
+once it's over. A habit edited after its week was sealed says so. Each
+seal is one transaction and a DUST fee; what's public is a random-looking
+value, its time and your Notarize wallet.
+
+### Share with your team
+
+A habit in a team project can **share a week** with the team (its ⋮
+menu): the habit's name, the week and how many days, never which days.
+Teammates see it in **Activity** and can **Vouch** for it (or **Doubt**
+it); the habit row then reads "shared, 2 vouched".
+
+![A shared habit week in Activity, with Vouch and Doubt](docs/screenshots/habits-team.png)
+
+The design, including what's planned next, is in
+[docs/HABITS.md](docs/HABITS.md).
+
 ## Command line
 
 ```sh
@@ -267,6 +326,8 @@ metis notarize --task <id>       # notarize with the app's Notarize settings
 metis notarize --register-dust   # register the Notarize wallet's NIGHT for DUST
 metis notarize --deploy          # deploy a notary contract (local devnet; see --help)
 metis team …                     # teams: identity, create, invite, join, sync, commit, comment…
+metis habit list                 # this week's habits, ticks and streaks
+metis habit check <name|id>      # tick today (--day YYYY-MM-DD for another day)
 metis relay --data <dir>         # run a team relay
 ```
 

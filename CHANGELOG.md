@@ -7,6 +7,21 @@ here fails the release. See "Releases" in the README.
 
 ## Unreleased
 
+- **Habits.** A weekly habit tracker: **Habits** in the sidebar shows the
+  week as a grid, one click ticks a day, and each habit shows its progress
+  (`2/3`) and how many weeks in a row it met its target. Habits can belong
+  to a project (shown above its tasks), be archived, and be ticked from the
+  command line (`metis habit list | add | check | uncheck`). Summary &
+  Productivity shows how many are on track; habit ticks never count towards
+  task goals. Backups include habits (backup version 5).
+  - **Seal your weeks on Midnight** (with Notarize): freeze a week's ticks
+    on-chain, then export a proof for one habit that `metis verify-proof`
+    checks without revealing your other habits. Optionally seal every week
+    automatically.
+  - **Share with your team**: a habit in a team project can share a week
+    (name and count, never which days); teammates vouch for it in Activity.
+
+  Designed in [docs/HABITS.md](docs/HABITS.md).
 - **Teams.** Share a project with people you choose (Project ⋮ → Share
   with Team). Members commit to tasks (**I'll Do This**), set a status
   (in progress, blocked, done), comment and attach files in the task's
