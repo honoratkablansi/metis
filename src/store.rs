@@ -634,7 +634,7 @@ impl Store {
             [],
         )?;
         tx.execute(
-            "INSERT INTO projects (name,description,color,emoji,child_order) VALUES (?1,?2,'grape','🚀',1)",
+            "INSERT INTO projects (name,description,color,emoji,child_order) VALUES (?1,?2,'grape','',1)",
             params![
                 "Meet Metis",
                 "This project shows you everything you need to know to hit the ground running. Don't hesitate to play around with it."
@@ -1642,6 +1642,8 @@ mod tests {
         assert!(s.projects.iter().any(|p| p.is_inbox));
         assert!(s.projects.iter().any(|p| p.name == "Meet Metis"));
         assert!(!s.items.is_empty());
+        // No emoji, so a fresh install in Midnight Mono has no colour.
+        assert!(s.projects.iter().all(|p| p.emoji.is_empty()));
     }
 
     #[test]

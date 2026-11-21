@@ -46,7 +46,7 @@ drawn in the same style as the Metis logo.
 
 | Set | Colours | Icons |
 |---|---|---|
-| **Midnight Mono** (default) | Black, greys and white | Isometric, solid |
+| **Midnight Mono** (default) | Black, greys and white only, including priorities, labels and overdue dates | Isometric, solid |
 | **Midnight Electric** | Black and white with Midnight blue | Isometric, line |
 | **Midnight Dusk** | Blue-tinted night and day | Isometric, two-tone |
 | **Classic** | Zed-style palettes and a choice of accent colour | Lucide |

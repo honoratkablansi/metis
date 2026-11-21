@@ -293,7 +293,9 @@ const MONO_DARK: Palette = Palette {
     selected: 0.12,
     on_accent: MIDNIGHT_BLACK,
     overlay: 0x0000_0099,
-    danger: 0xff6b6b,
+    // Mono has no hues: overdue/danger is the strongest grey, set apart by
+    // its tinted background.
+    danger: 0xffffff,
 };
 
 const MONO_LIGHT: Palette = Palette {
@@ -310,7 +312,7 @@ const MONO_LIGHT: Palette = Palette {
     selected: 0.08,
     on_accent: 0xffffff,
     overlay: 0x0000_0033,
-    danger: 0xd92d20,
+    danger: 0x000000,
 };
 
 /// Electric keeps Mono's neutrals. On black the brand blue is too dark to
@@ -319,6 +321,7 @@ const ELECTRIC_DARK: Palette = Palette {
     accent: 0x5252ff,
     selected: 0.26,
     on_accent: 0xffffff,
+    danger: 0xff6b6b,
     ..MONO_DARK
 };
 
@@ -326,6 +329,7 @@ const ELECTRIC_LIGHT: Palette = Palette {
     accent: MIDNIGHT_BLUE,
     selected: 0.10,
     on_accent: 0xffffff,
+    danger: 0xd92d20,
     ..MONO_LIGHT
 };
 
@@ -542,10 +546,51 @@ impl Theme {
         c.chart_1 = self.accent;
         c.chart_2 = self.accent.opacity(0.55);
         c.overlay = self.overlay;
+        if self.set == StyleSet::Mono {
+            // gpui-component's own status colours, greyed like the rest.
+            let strong = self.text;
+            let mid = self.text_muted;
+            c.success = strong;
+            c.warning = strong;
+            c.info = strong;
+            c.success_hover = strong.opacity(0.9);
+            c.success_active = strong.opacity(0.8);
+            c.warning_hover = strong.opacity(0.9);
+            c.warning_active = strong.opacity(0.8);
+            c.success_foreground = self.background;
+            c.warning_foreground = self.background;
+            c.red = mid;
+            c.green = mid;
+            c.blue = mid;
+            c.yellow = mid;
+            c.magenta = mid;
+            c.cyan = mid;
+            let light = mid.opacity(0.5);
+            c.red_light = light;
+            c.green_light = light;
+            c.blue_light = light;
+            c.yellow_light = light;
+            c.magenta_light = light;
+            c.cyan_light = light;
+        }
     }
 
     /// Colour for a priority checkbox ring.
     pub fn priority_color(&self, priority: u8) -> Hsla {
+        if self.set == StyleSet::Mono {
+            // Higher priority = stronger grey.
+            let (p1, p2, p3) = if self.is_dark {
+                (0xffffff, 0xbdbdbd, 0x8a8a8a)
+            } else {
+                (0x000000, 0x4d4d4d, 0x8c8c8c)
+            };
+            return match priority {
+                1 => c(p1),
+                2 => c(p2),
+                3 => c(p3),
+                _ => self.text_muted.opacity(0.7),
+            };
+        }
         match priority {
             1 => c(0xff7066),
             2 => c(0xff9a14),
@@ -642,11 +687,35 @@ pub const ITEM_COLORS: [(&str, u32); 10] = [
 ];
 
 pub fn item_color(name: &str) -> Hsla {
-    c(ITEM_COLORS
+    let hex = ITEM_COLORS
         .iter()
         .find(|(n, _)| *n == name)
         .map(|(_, h)| *h)
-        .unwrap_or(0x808080))
+        .unwrap_or(0x808080);
+    if active_set() == StyleSet::Mono {
+        c(grey_of(hex, active_dark()))
+    } else {
+        c(hex)
+    }
+}
+
+/// Mono stand-in for a project/label colour: a grey that keeps the
+/// colour's lightness order (so different colours stay different), squeezed
+/// into a range that reads on the Mono background.
+fn grey_of(hex: u32, dark: bool) -> u32 {
+    let channel = |shift: u32| {
+        let v = ((hex >> shift) & 0xff) as f32 / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let luma = 0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0);
+    let lightness = luma.powf(1.0 / 2.2); // back to a perceptual 0..1
+    let (lo, hi) = if dark { (0x80, 0xe6) } else { (0x26, 0x8c) };
+    let g = (lo as f32 + lightness * (hi - lo) as f32).round() as u32;
+    g << 16 | g << 8 | g
 }
 
 #[cfg(test)]
@@ -694,7 +763,7 @@ mod tests {
     fn mono_is_greyscale() {
         for appearance in Appearance::ALL {
             let t = Theme::new(StyleSet::Mono, appearance, 0x3584e4);
-            for colour in [
+            let mut colours = vec![
                 t.background,
                 t.panel,
                 t.elevated,
@@ -702,9 +771,27 @@ mod tests {
                 t.text,
                 t.text_muted,
                 t.accent,
-            ] {
+                t.danger,
+            ];
+            colours.extend((1..=4).map(|p| t.priority_color(p)));
+            colours.extend(
+                ITEM_COLORS
+                    .iter()
+                    .map(|(_, hex)| c(grey_of(*hex, t.is_dark))),
+            );
+            for colour in colours {
                 assert!(colour.s < 0.01, "{colour:?} is not grey");
             }
+        }
+    }
+
+    #[test]
+    fn mono_greys_keep_project_colours_apart() {
+        for dark in [false, true] {
+            let mut greys: Vec<u32> = ITEM_COLORS.iter().map(|(_, h)| grey_of(*h, dark)).collect();
+            greys.sort();
+            greys.dedup();
+            assert!(greys.len() >= 6, "too few distinct greys: {greys:x?}");
         }
     }
 

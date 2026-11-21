@@ -12,7 +12,9 @@ here fails the release. See "Releases" in the README.
   and blue). Each comes with its own isometric icons, drawn in the same
   style as the Metis logo:
   - **Midnight Mono**, the new default: black, greys and white, with solid
-    shaded icons.
+    shaded icons. Everything is grey, including priority circles (stronger
+    grey for higher priority), project and label colours, and overdue
+    dates.
   - **Midnight Electric**: black and white with Midnight blue, and line
     icons.
   - **Midnight Dusk**: blue-tinted night and day colours, and two-tone
@@ -20,6 +22,8 @@ here fails the release. See "Releases" in the README.
 
   Each set has a light and a dark variant. The previous look (Zed
   palettes, accent colours, Lucide icons) is still there as **Classic**.
+- **New installs:** the starter "Meet Metis" project no longer has an
+  emoji. Existing projects keep theirs.
 
 ## v0.1.7
 

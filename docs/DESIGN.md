@@ -168,14 +168,15 @@ Laid out like Planify's board. Per project (and Inbox), toggled with the header 
 
   | Set | Palette | Icons |
   |---|---|---|
-  | **Midnight Mono** (default) | Black, greys and white only. Accent is white on dark, black on light. | Isometric, **solid**: top face 100 %, left 62 %, right 36 % |
+  | **Midnight Mono** (default) | Black, greys and white only, including priorities, labels and overdue. Accent is white on dark, black on light. | Isometric, **solid**: top face 100 %, left 62 %, right 36 % |
   | **Midnight Electric** | Mono's neutrals with the brand blue as accent (`#0000FE` on light; `#5252FF` on dark, because `#0000FE` on black is 2.3:1) | Isometric, **line** (hidden-line wireframe) |
   | **Midnight Dusk** | Blue mixed into the black and white (`#0C0C22` / `#F6F6FF`); periwinkle accent; sidebar views get a blue–violet ramp | Isometric, **two-tone** (lit top face, outlined sides) |
   | **Classic** | The original palettes on Zed's One Light / One Dark, GNOME accent colours | Lucide |
 
   - Light / Dark / Dark Blue still picks the variant. Dark Blue only differs from Dark in Classic, so the Midnight sets hide it, and the status-bar chip skips it.
   - Only Classic uses the accent picker. The Midnight sets bring their own accent.
-  - Priority colours, project/label colours and the danger red are the same in every set, because they carry meaning or are the user's choice.
+  - In Midnight Mono everything is grey. Priorities go from strong to light grey (p1 black on light, white on dark). Project and label colours become greys that keep their lightness order, so different colours stay apart. Overdue/danger is the strongest grey on a tinted background. gpui-component's status colours are greyed too, and the window close button turns grey on hover instead of red. Emoji in names keep their colours.
+  - The other sets keep the priority, project/label and danger colours, because they carry meaning or are the user's choice.
   - Existing settings files have no `style_set`, so they open in Midnight Mono.
 - **Isometric icons.** Each icon is a small 3D scene (prisms, cylinders, slabs) in true isometric projection, the projection of the Metis mark. `tools/iso_icons.py` (standard-library Python) renders each scene in the three styles. GPUI draws SVG icons as a one-colour alpha mask, so each file is a luminance `<mask>`: grey levels give the face shading, and each object clears a thin gap around itself, like the planes of the mark. 41 icons cover the views, task properties, Preferences pages, files and backup. `ui::icon` picks `icons/iso/<style>/<name>.svg` when the active set has one. It falls back to Lucide for other names (chevrons, close, plus, check), and at sizes under 14 px, where isometric shapes blur. `theme.rs` tests check that every listed icon exists in every set.
 - Font size 80–160% (GPUI rem). "Use System Settings" follows the OS light/dark preference.

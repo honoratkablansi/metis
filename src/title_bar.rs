@@ -178,7 +178,9 @@ impl Workspace {
                     .w(px(46.))
                     .h_full()
                     .hover(move |s| {
-                        if close {
+                        if close && t.set == crate::theme::StyleSet::Mono {
+                            s.bg(t.element_active)
+                        } else if close {
                             s.bg(Hsla::from(rgb(0xc42b1c)))
                         } else {
                             s.bg(t.element_hover)
