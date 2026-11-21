@@ -214,7 +214,7 @@ mod tests {
         let mut ca = FolderCarrier::new(&shared, TEAM).unwrap();
         let mut cb = FolderCarrier::new(&shared, TEAM).unwrap();
         let mut pa = LogPosition::default();
-        let ev = pa.append(TEAM, &a, "t".into(), &Body::Identity { name: "A".into() }, Sealing::Team(&key)).unwrap();
+        let ev = pa.append(TEAM, &a, "t".into(), &Body::Identity { name: "A".into(), chain: None }, Sealing::Team(&key)).unwrap();
         ca.publish(&ev).unwrap();
         ca.publish(&ev).unwrap(); // idempotent
         assert!(ca.fetch_new().unwrap().is_empty(), "own events aren't returned again");
@@ -223,7 +223,7 @@ mod tests {
         assert!(cb.fetch_new().unwrap().is_empty());
 
         let mut pb = LogPosition::default();
-        let ev2 = pb.append(TEAM, &b, "t".into(), &Body::Identity { name: "B".into() }, Sealing::Team(&key)).unwrap();
+        let ev2 = pb.append(TEAM, &b, "t".into(), &Body::Identity { name: "B".into(), chain: None }, Sealing::Team(&key)).unwrap();
         cb.publish(&ev2).unwrap();
         assert_eq!(ca.fetch_new().unwrap(), vec![ev2.to_bytes()]);
 

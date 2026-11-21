@@ -84,8 +84,8 @@ fn world() -> World {
     let key = TeamKey::generate(0).unwrap();
     let invite = InviteSecret::generate().unwrap();
     let mut events = vec![];
-    events.push(lead.post(Body::Identity { name: "Lea".into() }, Sealing::Team(&key)));
-    events.push(member.post(Body::Identity { name: "Max".into() }, Sealing::Invite(&invite)));
+    events.push(lead.post(Body::Identity { name: "Lea".into(), chain: None }, Sealing::Team(&key)));
+    events.push(member.post(Body::Identity { name: "Max".into(), chain: None }, Sealing::Invite(&invite)));
     events.push(lead.post(
         Body::MemberCertify { member: to_hex(&member.id()), name: "Max".into() },
         Sealing::Team(&key),
@@ -133,8 +133,8 @@ fn uncertified_join_waits_and_members_cant_lead() {
     let mut stranger = Person::new(3);
     let key = TeamKey::generate(0).unwrap();
     let invite = InviteSecret::generate().unwrap();
-    let a = lead.post(Body::Identity { name: "Lea".into() }, Sealing::Team(&key));
-    let j = stranger.post(Body::Identity { name: "Sam".into() }, Sealing::Invite(&invite));
+    let a = lead.post(Body::Identity { name: "Lea".into(), chain: None }, Sealing::Team(&key));
+    let j = stranger.post(Body::Identity { name: "Sam".into(), chain: None }, Sealing::Invite(&invite));
     let c = stranger.post(comment("hi"), Sealing::Team(&key));
     let e = evaluate(&facts(&[&lead]), &lead.secrets(&[key.clone()], &[invite.clone()]), &[a, j.clone(), c.clone()]);
     assert_eq!(status(&e, &j), Status::Pending(Reason::AwaitingCertification));
@@ -307,8 +307,8 @@ fn co_leads_and_key_races() {
     let k1 = TeamKey::generate(1).unwrap();
     let k2 = TeamKey::generate(1).unwrap();
     let k0 = TeamKey::generate(0).unwrap();
-    let ea = a.post(Body::Identity { name: "A".into() }, Sealing::Team(&k0));
-    let eb = b.post(Body::Identity { name: "B".into() }, Sealing::Team(&k0));
+    let ea = a.post(Body::Identity { name: "A".into(), chain: None }, Sealing::Team(&k0));
+    let eb = b.post(Body::Identity { name: "B".into(), chain: None }, Sealing::Team(&k0));
     // Both leads publish tasks.
     let def = TaskDef { title: "T".into(), ..Default::default() };
     let pa = a.post(Body::TaskPublish { task: "t".into(), def: def.clone() }, Sealing::Team(&k1));

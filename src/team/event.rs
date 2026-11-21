@@ -163,6 +163,13 @@ pub enum TaskStatus {
     Reopened,
 }
 
+/// A person's ids in a team contract (hex).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainIds {
+    pub id: String,
+    pub next: String,
+}
+
 /// One recipient's copy of a team key, encrypted to their exchange key.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Wrap {
@@ -183,7 +190,13 @@ pub enum Body {
     /// The author's display name; their key log is in the header. Every
     /// author's first event in a team.
     #[serde(rename = "identity")]
-    Identity { name: String },
+    Identity {
+        name: String,
+        /// On-chain member list mode (`docs/TEAMS.md` §4.2): the joiner's
+        /// member id and next commitment for this team's contract.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chain: Option<ChainIds>,
+    },
     /// The author replaced their key (the new generation signs this event;
     /// the rotation itself is in the header's key log). Events signed with an
     /// older generation after `last_good_seq` are rejected, and so are ones up
@@ -614,7 +627,7 @@ mod tests {
     fn invite_sealing() {
         let root = IdentityRoot::from_bytes([5; 32]);
         let invite = InviteSecret::generate().unwrap();
-        let body = Body::Identity { name: "Ada".into() };
+        let body = Body::Identity { name: "Ada".into(), chain: None };
         let ev = Draft {
             team: "t", author: root.id(), seq: 1, prev: ZERO, time: "x".into(),
             body: &body, sealing: Sealing::Invite(&invite), key_log: Some(root.key_log(0)),

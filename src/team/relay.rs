@@ -627,7 +627,7 @@ mod tests {
         // A tampered event.
         let mut pos = crate::team::LogPosition::default();
         let mut ev = pos
-            .append(team, &stranger, "t".into(), &crate::team::event::Body::Identity { name: "S".into() }, crate::team::event::Sealing::Team(&key))
+            .append(team, &stranger, "t".into(), &crate::team::event::Body::Identity { name: "S".into(), chain: None }, crate::team::event::Sealing::Team(&key))
             .unwrap();
         ev.time = "changed".into();
         assert!(c.publish(&ev).is_err());

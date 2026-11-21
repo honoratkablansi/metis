@@ -34,13 +34,15 @@ pub struct Invite {
     pub carrier: Value,
     /// The leads' identity ids (hex), until the team contract is read.
     pub leads: Vec<String>,
+    /// `roster`, `chain` or `anonymous`.
+    pub membership: String,
 }
 
 impl Invite {
     pub fn to_json(&self) -> Value {
         json!({"format": "metis.team-invite.v1", "team": self.team, "name": self.name,
                "secret": to_hex(&self.secret), "network": self.network, "contract": self.contract,
-               "carrier": self.carrier, "leads": self.leads})
+               "carrier": self.carrier, "leads": self.leads, "membership": self.membership})
     }
 
     pub fn from_json(v: &Value) -> Result<Self> {
@@ -60,6 +62,7 @@ impl Invite {
                 .and_then(Value::as_array)
                 .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
                 .unwrap_or_default(),
+            membership: v.get("membership").and_then(Value::as_str).unwrap_or("roster").to_string(),
         })
     }
 }
@@ -113,7 +116,7 @@ pub fn create_team(store: &mut Store, me: &Identity, my_name: &str, project: Id,
     let key = TeamKey::generate(0)?;
     store.add_team_key(team, &key)?;
     let mut s = Session::open(store, team, me)?;
-    s.append(&Body::Identity { name: my_name.into() }, None)?;
+    s.append(&Body::Identity { name: my_name.into(), chain: None }, None)?;
     Ok(team)
 }
 
@@ -135,23 +138,29 @@ pub fn invite(store: &mut Store, team: Id, carrier: Value) -> Result<Invite> {
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
             .unwrap_or_default(),
+        membership: config.get("membership").and_then(Value::as_str).unwrap_or("roster").to_string(),
     })
 }
 
 /// Join from an invite: a team row and project of our own, and a join request
 /// (our identity event, readable by the leads through the invite key).
 pub fn join(store: &mut Store, me: &Identity, my_name: &str, invite: &Invite) -> Result<Id> {
+    join_with(store, me, my_name, invite, None)
+}
+
+/// [`join`], with our member ids for an on-chain member list (§4.2).
+pub fn join_with(store: &mut Store, me: &Identity, my_name: &str, invite: &Invite, chain: Option<super::event::ChainIds>) -> Result<Id> {
     if store.team_by_uuid(&invite.team)?.is_some() {
         bail!("you're already in this team");
     }
     let project = store.add_project(&invite.name, "", "blue")?;
     let team = store.add_team(&invite.team, Some(project), &invite.name, "member")?;
     store.set_team_chain(team, &invite.network, &invite.contract)?;
-    store.set_team_config(team, &json!({"leads": invite.leads, "membership": "roster", "carrier": invite.carrier}))?;
+    store.set_team_config(team, &json!({"leads": invite.leads, "membership": invite.membership, "carrier": invite.carrier}))?;
     let secret = InviteSecret(invite.secret);
     store.add_team_invite(team, &secret)?;
     let mut s = Session::open(store, team, me)?;
-    s.append(&Body::Identity { name: my_name.into() }, Some(Sealing::Invite(&secret)))?;
+    s.append(&Body::Identity { name: my_name.into(), chain }, Some(Sealing::Invite(&secret)))?;
     Ok(team)
 }
 
@@ -162,6 +171,8 @@ pub struct Synced {
     pub unreadable: usize,
     pub view: TeamView,
     pub join_requests: Vec<(IdentityId, String)>,
+    /// On-chain member list: the ids each join request carries.
+    pub join_chain_ids: std::collections::HashMap<IdentityId, super::event::ChainIds>,
 }
 
 pub struct Session<'a> {
@@ -273,6 +284,11 @@ impl<'a> Session<'a> {
             }
         }
         let (eval, events) = self.evaluate(facts)?;
+        for ev in &events {
+            if let (Some(a), Some(Body::Identity { chain: Some(c), .. })) = (ev.author.id(), eval.events.get(&ev.id()).and_then(|e| e.body.as_ref())) {
+                out.join_chain_ids.insert(a, c.clone());
+            }
+        }
         out.join_requests = events
             .iter()
             .filter(|ev| eval.status(&ev.id()) == Some(&Status::Pending(Reason::AwaitingCertification)))

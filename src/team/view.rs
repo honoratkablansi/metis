@@ -238,10 +238,10 @@ mod tests {
         let mut lead = P::new(1);
         let mut max = P::new(2);
         let mut ada = P::new(3);
-        let mut evs = vec![lead.post(&mut clock, Body::Identity { name: "Lea".into() }, Sealing::Team(&key))];
+        let mut evs = vec![lead.post(&mut clock, Body::Identity { name: "Lea".into(), chain: None }, Sealing::Team(&key))];
         for p in [&mut max, &mut ada] {
             let name = if p.me.id == IdentityRoot::from_bytes([2; 32]).id() { "Max" } else { "Ada" };
-            evs.push(p.post(&mut clock, Body::Identity { name: name.into() }, Sealing::Invite(&invite)));
+            evs.push(p.post(&mut clock, Body::Identity { name: name.into(), chain: None }, Sealing::Invite(&invite)));
             let cert = Body::MemberCertify { member: to_hex(&p.me.id), name: name.into() };
             evs.push(lead.post(&mut clock, cert, Sealing::Team(&key)));
         }

@@ -427,7 +427,7 @@ pub fn evaluate(facts: &Facts, secrets: &Secrets, events: &[Event]) -> Evaluatio
                 Status::Valid
             }
         });
-        if let (Status::Valid | Status::Pending(Reason::AwaitingCertification), Some(Body::Identity { name })) =
+        if let (Status::Valid | Status::Pending(Reason::AwaitingCertification), Some(Body::Identity { name, .. })) =
             (&status, body)
             && let Some(p) = people.get_mut(&author)
             && (p.name.is_none() || !certified.contains_key(&author))

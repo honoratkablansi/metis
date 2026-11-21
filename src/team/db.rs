@@ -552,7 +552,7 @@ mod tests {
         store.add_team_invite(team, &invite).unwrap();
         let mut pos = store.team(team).unwrap().unwrap().position;
         let ev = pos
-            .append("team-uuid", &me, "2026-11-21T10:00:00Z".into(), &Body::Identity { name: "Lea".into() }, Sealing::Team(&key))
+            .append("team-uuid", &me, "2026-11-21T10:00:00Z".into(), &Body::Identity { name: "Lea".into(), chain: None }, Sealing::Team(&key))
             .unwrap();
         store.add_own_team_event(team, &ev).unwrap();
         assert!(!store.add_team_event(team, &ev).unwrap(), "duplicates are ignored");

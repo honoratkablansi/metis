@@ -74,6 +74,10 @@ pub struct TeamUi {
     pub chain_busy: HashSet<Id>,
     /// Anchoring in progress (fee payer), per team.
     anchoring: HashSet<Id>,
+    /// Share with Team: `roster` or `chain`.
+    pub draft_membership: &'static str,
+    /// On-chain member ids from join requests, per team.
+    pub join_chain_ids: HashMap<Id, HashMap<IdentityId, crate::team::event::ChainIds>>,
 }
 
 impl TeamUi {
@@ -121,6 +125,8 @@ impl TeamUi {
             draft_anchor_comments: false,
             chain_busy: HashSet::new(),
             anchoring: HashSet::new(),
+            draft_membership: "roster",
+            join_chain_ids: HashMap::new(),
         }
     }
 
@@ -331,6 +337,7 @@ impl Workspace {
                         this.teams.errors.remove(&team);
                         this.team_notify_new(team, &me, &out.view);
                         this.teams.join_requests.insert(team, out.join_requests);
+                        this.teams.join_chain_ids.insert(team, out.join_chain_ids);
                         this.teams.views.insert(team, out.view);
                     }
                     Err(e) => {
@@ -642,6 +649,10 @@ impl Workspace {
             Ok(t) => t,
             Err(e) => return self.show_error(e, cx),
         };
+        let membership = if self.teams.on_chain { self.teams.draft_membership } else { "roster" };
+        let mut config = self.store.team_config(team).unwrap_or_default();
+        config["membership"] = serde_json::Value::from(membership);
+        let _ = self.store.set_team_config(team, &config);
         self.modal = Some(Modal::TeamSettings(team));
         let Some((notary, root)) = chain else {
             self.show_message(format!("“{name}” is now a team project. Invite people from Team Settings."), cx);
@@ -658,7 +669,10 @@ impl Workspace {
                     folder: carrier.get("folder").and_then(|v| v.as_str()).map(String::from),
                     relay: carrier.get("relay").and_then(|v| v.as_str()).map(String::from),
                 };
-                let policy = crate::team::policy::Policy::new(&row.uuid, &name, &me.id, transport);
+                let mut policy = crate::team::policy::Policy::new(&row.uuid, &name, &me.id, transport);
+                if membership == "chain" {
+                    policy.membership = crate::team::policy::MembershipMode::Chain;
+                }
                 policy.validate()?;
                 let generation = me.key_log.current_generation();
                 let ids = crate::team::chain::ids_from_root(&root, generation, &uuid, crate::team::chain::ChainRole::Lead);
@@ -742,7 +756,22 @@ impl Workspace {
             Err(e) => return self.show_error(e, cx),
         };
         let my_name = self.store.team_identity().ok().flatten().map(|(_, _, n)| n).unwrap_or_default();
-        match session::join(&mut self.store, &me, &my_name, &invite) {
+        let chain = if invite.membership == "chain" {
+            let phrase = self.teams.inputs.phrase.read(cx).value().trim().to_string();
+            let ids = crate::team::identity::IdentityRoot::from_phrase(&phrase).and_then(|root| {
+                anyhow::ensure!(root.id() == me.id, "that recovery phrase belongs to another identity");
+                let uuid = uuid::Uuid::parse_str(&invite.team)?;
+                let ids = crate::team::chain::ids_from_root(&root, me.key_log.current_generation(), &uuid, crate::team::chain::ChainRole::Member);
+                Ok(crate::team::event::ChainIds { id: to_hex(&ids.id), next: to_hex(&ids.next) })
+            });
+            match ids {
+                Ok(i) => Some(i),
+                Err(e) => return self.show_error(e, cx),
+            }
+        } else {
+            None
+        };
+        match session::join_with(&mut self.store, &me, &my_name, &invite, chain) {
             Ok(team) => {
                 self.modal = None;
                 self.show_message(
@@ -1021,6 +1050,43 @@ impl Workspace {
                 }
                 self.team_chain_call(team, "Adopting", move |_, _| Ok(crate::team::program::Action::Adopt { proposal }), cx);
             }
+        }
+    }
+
+    /// On-chain member list: add (with the ids from their join request) or
+    /// remove a member in the contract. Nothing for roster teams.
+    fn team_chain_member(&mut self, team: Id, member: IdentityId, add: bool, cx: &mut Context<Self>) {
+        let config = self.store.team_config(team).unwrap_or_default();
+        if config.get("membership").and_then(|m| m.as_str()) != Some("chain") {
+            return;
+        }
+        let secret = match self.team_lead_secret(team) {
+            Ok(s) => s,
+            Err(e) => return self.show_error(e, cx),
+        };
+        if add {
+            let Some(ids) = self.teams.join_chain_ids.get(&team).and_then(|m| m.get(&member)).cloned() else {
+                return self.show_message("Their join request has no member id for the contract; ask them to join again.", cx);
+            };
+            let (Ok(id), Ok(next)) = (crate::team::crypto::from_hex_n::<32>(&ids.id), crate::team::crypto::from_hex_n::<32>(&ids.next)) else {
+                return self.show_message("Their member id is damaged.", cx);
+            };
+            self.team_chain_call(
+                team,
+                "Adding the member on Midnight",
+                move |_, _| Ok(crate::team::program::Action::AddMember { id, next, identity: member, lead_secret: secret }),
+                cx,
+            );
+        } else {
+            let Some(id) = self.teams.chain.get(&team).and_then(|st| st.member_identity.iter().find(|(_, i)| **i == member).map(|(c, _)| *c)) else {
+                return;
+            };
+            self.team_chain_call(
+                team,
+                "Removing the member on Midnight",
+                move |_, _| Ok(crate::team::program::Action::RemoveMember { id, lead_secret: secret }),
+                cx,
+            );
         }
     }
 
@@ -1464,7 +1530,50 @@ impl Workspace {
                         })),
                     )
                     .when(on_chain, |d| {
-                        d.child(div().text_xs().child(
+                        let chip = |id: &'static str, label: &'static str, mode: &'static str, cx: &mut Context<Self>| {
+                            let on = self.teams.draft_membership == mode;
+                            div()
+                                .id(id)
+                                .px(px(10.))
+                                .py(px(4.))
+                                .rounded(px(12.))
+                                .text_xs()
+                                .cursor_pointer()
+                                .border_1()
+                                .border_color(if on { t.accent } else { t.border_variant })
+                                .when(on, |d| d.bg(t.accent.opacity(0.12)))
+                                .child(label)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.teams.draft_membership = mode;
+                                    cx.notify();
+                                }))
+                        };
+                        d.child(div().text_sm().font_weight(FontWeight::BOLD).child("Who is a member"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(6.))
+                                    .child(chip("tm-mode-roster", "Signed by a lead", "roster", cx))
+                                    .child(chip("tm-mode-chain", "On-chain list", "chain", cx))
+                                    .child(
+                                        div()
+                                            .px(px(10.))
+                                            .py(px(4.))
+                                            .rounded(px(12.))
+                                            .text_xs()
+                                            .text_color(t.text_placeholder)
+                                            .border_1()
+                                            .border_color(t.border_variant)
+                                            .child("Anonymous (advanced) · coming with the next team contract"),
+                                    ),
+                            )
+                            .child(div().text_xs().text_color(t.text_muted).child(if self.teams.draft_membership == "chain" {
+                                "Members are listed in the team contract: who joined and left is public (as ids, never names) and can't be quietly changed. Each member gives their recovery phrase once when joining."
+                            } else {
+                                "A lead signs each member in. Only the leads are on-chain; the member list stays inside the team."
+                            }))
+                        .child(div().text_xs().child(
                             "Your recovery phrase, once: Metis records a commitment to your next key, so only you can ever replace your key on-chain.",
                         ))
                         .child(Input::new(&self.teams.inputs.phrase))
@@ -1503,10 +1612,25 @@ impl Workspace {
             Err(e) => div().text_sm().text_color(t.danger).child(format!("This isn't a team invite: {e}")),
         };
         let ok = invite.is_ok() && self.teams.identity.is_some();
+        let chain_mode = invite.as_ref().is_ok_and(|i| i.membership == "chain");
         let p = path.clone();
         self.dialog_frame("team-join", 480., cx)
             .child(self.dialog_header("Join Team", "team-join-x", cx))
             .child(div().px(px(16.)).child(content))
+            .when(chain_mode, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .px(px(16.))
+                        .pt(px(10.))
+                        .child(div().text_xs().child(
+                            "This team lists its members on Midnight. Your recovery phrase, once: Metis computes your member id for this team and a commitment to your next key.",
+                        ))
+                        .child(Input::new(&self.teams.inputs.phrase)),
+                )
+            })
             .when(self.teams.identity.is_none(), |d| {
                 d.child(div().px(px(16.)).pt(px(8.)).text_xs().text_color(t.danger).child(
                     "Set up your team identity first (Preferences → Accounts → Teams).",
@@ -1564,6 +1688,7 @@ impl Workspace {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let n = n2.clone();
                                     this.team_with_session(team, cx, move |s, f| s.accept(f, &id, &n));
+                                    this.team_chain_member(team, id, true, cx);
                                 })),
                         )
                         .into_any_element()
@@ -1613,6 +1738,7 @@ impl Workspace {
                                 .ghost()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.team_with_session(team, cx, move |s, f| s.remove(f, &id, None));
+                                    this.team_chain_member(team, id, false, cx);
                                 })),
                         )
                     })
