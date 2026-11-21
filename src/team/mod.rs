@@ -6,6 +6,7 @@
 //! - [`verify`]: which events to believe (§2.2, §4, §5).
 //! - [`keystore`]: keyring custody of the device's keys (§2.1).
 //! - [`contract`]: the team contract's hashes, proposals and ledger (§3.3).
+//! - [`program`]: building its calls and deploy (`native` feature).
 
 #![allow(dead_code)] // The UI and sync engine that use all of this come in T2.
 
@@ -16,6 +17,8 @@ pub mod db;
 pub mod event;
 pub mod identity;
 pub mod keystore;
+#[cfg(feature = "native")]
+pub mod program;
 pub mod session;
 pub mod verify;
 pub mod view;
