@@ -15,6 +15,7 @@ pub mod db;
 pub mod event;
 pub mod identity;
 pub mod keystore;
+pub mod relay;
 pub mod session;
 pub mod verify;
 pub mod view;

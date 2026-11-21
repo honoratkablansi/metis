@@ -95,7 +95,7 @@ impl TeamUi {
                         .auto_grow(1, 6)
                         .placeholder("Comment for the team…")
                 }),
-                folder: input("A folder your team already shares (Syncthing, Nextcloud…)", window, cx),
+                folder: input("A shared folder, or a relay's https:// address", window, cx),
             },
             activity_team: None,
         }
@@ -224,14 +224,28 @@ impl Workspace {
             let carrier = match self.teams.carriers.get(&team) {
                 Some(c) => c.clone(),
                 None => {
-                    let c = Arc::new(Mutex::new(session::carrier_for(&self.store, &row)?));
+                    let c = Arc::new(Mutex::new(session::carrier_for(&self.store, &row, &me)?));
                     self.teams.carriers.insert(team, c.clone());
                     c
                 }
             };
-            Ok((facts, outgoing, carrier))
+            // Leads keep a relay's access list in line with the team.
+            let access: Vec<(IdentityId, &'static str)> = match self.teams.views.get(&team) {
+                Some(v) if v.is_lead(&me.id) => v
+                    .people
+                    .values()
+                    .filter_map(|p| match p.role {
+                        Role::Member => Some((p.id, "member")),
+                        Role::Lead if p.id != me.id => Some((p.id, "lead")),
+                        Role::Removed => Some((p.id, "removed")),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => vec![],
+            };
+            Ok((facts, outgoing, carrier, access))
         })();
-        let (facts, outgoing, carrier) = match prepared {
+        let (facts, outgoing, carrier, access) = match prepared {
             Ok(p) => p,
             Err(e) => {
                 self.teams.syncing.remove(&team);
@@ -242,6 +256,9 @@ impl Workspace {
         };
         let task = cx.background_executor().spawn(async move {
             let mut c = carrier.lock().map_err(|_| anyhow::anyhow!("carrier lock poisoned"))?;
+            for (member, role) in access {
+                c.set_access(&member, role)?;
+            }
             let mut published = vec![];
             for raw in outgoing {
                 let ev = crate::team::event::Event::from_bytes(&raw)?;
@@ -410,13 +427,17 @@ impl Workspace {
 
     fn team_create(&mut self, project: Id, cx: &mut Context<Self>) {
         let Some(me) = self.teams.identity.clone() else { return };
-        let folder = self.teams.inputs.folder.read(cx).value().trim().to_string();
-        if folder.is_empty() || !std::path::Path::new(&folder).is_dir() {
-            return self.show_message("Choose a folder that exists and that your team shares.", cx);
-        }
+        let place = self.teams.inputs.folder.read(cx).value().trim().to_string();
+        let carrier = if place.starts_with("https://") || place.starts_with("http://127.0.0.1") || place.starts_with("http://localhost") {
+            json!({"relay": place})
+        } else if !place.is_empty() && std::path::Path::new(&place).is_dir() {
+            json!({"folder": place})
+        } else {
+            return self.show_message("Choose a folder your team shares, or type a relay's https:// address.", cx);
+        };
         let name = self.store.project(project).map(|p| p.name.clone()).unwrap_or_default();
         let my_name = self.store.team_identity().ok().flatten().map(|(_, _, n)| n).unwrap_or_default();
-        match session::create_team(&mut self.store, &me, &my_name, project, &name, json!({"folder": folder})) {
+        match session::create_team(&mut self.store, &me, &my_name, project, &name, carrier) {
             Ok(team) => {
                 self.modal = Some(Modal::TeamSettings(team));
                 self.show_message(format!("“{name}” is now a team project. Invite people from Team Settings."), cx);
@@ -839,7 +860,7 @@ impl Workspace {
                             ))),
                     )
                     .child(div().text_xs().text_color(t.text_muted).child(
-                        "Each person writes only their own files there, and they're encrypted, so Syncthing, Nextcloud, Dropbox or a network share is fine. A relay server and the on-chain options come with later versions.",
+                        "A shared folder (Syncthing, Nextcloud, Dropbox, a network share) needs no server: each person writes only their own files, all encrypted. A relay (metis relay, run by anyone on your team) delivers updates within seconds; it stores them encrypted and can't read them.",
                     )),
             )
             .child(
@@ -993,7 +1014,12 @@ impl Workspace {
             sections.push(div().px(px(4.)).text_xs().text_color(t.danger).child(e.clone()).into_any_element());
         }
         let config = self.store.team_config(team).unwrap_or_default();
-        let folder = config.get("carrier").and_then(|c| c.get("folder")).and_then(|f| f.as_str()).unwrap_or("").to_string();
+        let carrier = config.get("carrier");
+        let folder = carrier
+            .and_then(|c| c.get("folder").or_else(|| c.get("relay")))
+            .and_then(|f| f.as_str())
+            .unwrap_or("")
+            .to_string();
         sections.push(
             div()
                 .px(px(4.))

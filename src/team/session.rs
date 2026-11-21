@@ -89,11 +89,14 @@ pub fn local_facts(store: &Store, team: &TeamRow) -> Result<Facts> {
 }
 
 /// The carrier a team's config names.
-pub fn carrier_for(store: &Store, team: &TeamRow) -> Result<Box<dyn Carrier>> {
+pub fn carrier_for(store: &Store, team: &TeamRow, me: &Identity) -> Result<Box<dyn Carrier>> {
     let config = store.team_config(team.id)?;
     let carrier = config.get("carrier").cloned().unwrap_or(Value::Null);
     if let Some(folder) = carrier.get("folder").and_then(Value::as_str) {
         return Ok(Box::new(super::carrier::FolderCarrier::new(std::path::Path::new(folder), &team.uuid)?));
+    }
+    if let Some(url) = carrier.get("relay").and_then(Value::as_str) {
+        return Ok(Box::new(super::relay::RelayCarrier::new(url, &team.uuid, me.id, me.current().clone())?));
     }
     bail!("this team has no carrier set up (shared folder or relay)")
 }

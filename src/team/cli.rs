@@ -18,8 +18,9 @@ pub const HELP: &str = "  metis team identity --name <name>           make this 
                                               phrase once: write it down)
   metis team rotate                           replace the key (reads the recovery phrase from stdin)
   metis team list                             teams, people and tasks
-  metis team create --project <name> --folder <dir>
+  metis team create --project <name> --folder <dir> | --relay <https://…>
                                               share a project with a team through a shared folder
+                                              or a relay
   metis team invite --team <name> --out <file>   write an invite (a secret until used)
   metis team join <invite file>               ask to join a team
   metis team sync [--team <name>]             publish and fetch updates
@@ -74,7 +75,7 @@ fn task_uuid(store: &Store, team: &super::db::TeamRow, title: &str) -> Result<St
 
 fn sync_one(store: &mut Store, me: &Identity, team: &super::db::TeamRow) -> Result<session::Synced> {
     let facts = session::local_facts(store, team)?;
-    let mut carrier = session::carrier_for(store, team)?;
+    let mut carrier = session::carrier_for(store, team, me)?;
     Session::open(store, team.id, me)?.sync(carrier.as_mut(), &facts)
 }
 
@@ -138,10 +139,16 @@ fn dispatch(args: &[String]) -> Result<()> {
         "create" => {
             let me = identity(&store)?;
             let project_name = need(rest, "--project")?;
-            let folder = need(rest, "--folder")?;
-            if !Path::new(folder).is_dir() {
-                bail!("{folder} isn't a folder");
-            }
+            let carrier = match (flag(rest, "--folder"), flag(rest, "--relay")) {
+                (Some(folder), None) => {
+                    if !Path::new(folder).is_dir() {
+                        bail!("{folder} isn't a folder");
+                    }
+                    json!({"folder": folder})
+                }
+                (None, Some(url)) => json!({"relay": url}),
+                _ => bail!("give --folder <dir> or --relay <url>"),
+            };
             let project = store
                 .projects
                 .iter()
@@ -149,7 +156,7 @@ fn dispatch(args: &[String]) -> Result<()> {
                 .map(|p| p.id)
                 .with_context(|| format!("no project named {project_name:?}"))?;
             let my_name = store.team_identity()?.map(|(_, _, n)| n).unwrap_or_default();
-            let team = session::create_team(&mut store, &me, &my_name, project, project_name, json!({"folder": folder}))?;
+            let team = session::create_team(&mut store, &me, &my_name, project, project_name, carrier)?;
             let row = store.team(team)?.context("team vanished")?;
             sync_one(&mut store, &me, &row)?;
             println!("{project_name} is now a team project ({}).", row.uuid);
@@ -211,6 +218,7 @@ fn dispatch(args: &[String]) -> Result<()> {
                     s.remove(&facts, &member, None)?;
                 }
             }
+            session::carrier_for(&store, &team, &me)?.set_access(&member, if cmd == "accept" { "member" } else { "removed" })?;
             sync_one(&mut store, &me, &team)?;
             println!("{} {name}.", if cmd == "accept" { "Accepted" } else { "Removed" });
         }

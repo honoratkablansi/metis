@@ -31,6 +31,10 @@ pub trait Carrier: Send {
     fn fetch_new(&mut self) -> Result<Vec<Vec<u8>>>;
     fn put_blob(&mut self, id: &[u8; 32], ciphertext: &[u8]) -> Result<()>;
     fn get_blob(&mut self, id: &[u8; 32]) -> Result<Option<Vec<u8>>>;
+    /// Relays only: allow a member, or remove them (`member`, `removed`).
+    fn set_access(&mut self, _member: &[u8; 32], _role: &str) -> Result<()> {
+        Ok(())
+    }
     /// Remove our own event files (pruning, §7). Only our directory.
     fn prune_own(&mut self, _author: &[u8; 32], _keep: &dyn Fn(&Event) -> bool) -> Result<usize> {
         Ok(0)
