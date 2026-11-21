@@ -72,6 +72,8 @@ pub struct TeamUi {
     pub draft_anchor_comments: bool,
     /// A team contract call is running, per team.
     pub chain_busy: HashSet<Id>,
+    /// Anchoring in progress (fee payer), per team.
+    anchoring: HashSet<Id>,
 }
 
 impl TeamUi {
@@ -118,6 +120,7 @@ impl TeamUi {
             draft_prune_allowed: true,
             draft_anchor_comments: false,
             chain_busy: HashSet::new(),
+            anchoring: HashSet::new(),
         }
     }
 
@@ -351,6 +354,7 @@ impl Workspace {
         {
             log::error!("storing the adopted policy: {e:#}");
         }
+        self.team_anchor_if_due(team, view, &state, cx);
         let mut config = self.store.team_config(team).unwrap_or_default();
         let done: Vec<String> = config
             .get("pruned")
@@ -381,6 +385,68 @@ impl Workspace {
                     }
                 })
                 .detach();
+        }
+    }
+
+    /// The fee payer's job (`docs/TEAMS.md` §6.3): when a batch is due, anchor
+    /// its root and publish the receipts. Runs on the device of the lead the
+    /// policy names as payer.
+    fn team_anchor_if_due(&mut self, team: Id, view: &TeamView, state: &crate::team::contract::TeamState, cx: &mut Context<Self>) {
+        #[cfg(feature = "native")]
+        {
+            let Some(me) = self.teams.identity.clone() else { return };
+            let Some(notary) = self.notarize.notary.clone() else { return };
+            let Ok(Some(row)) = self.store.team(team) else { return };
+            let Some(policy) = crate::team::governance::active_policy(view, state, row.policy.as_deref()) else { return };
+            if policy.fee_payer.who != to_hex(&me.id) || self.teams.anchoring.contains(&team) || notary.config().network.id() != row.network {
+                return;
+            }
+            let Ok(uuid) = uuid::Uuid::parse_str(&row.uuid) else { return };
+            let Ok(payer_secret) = crate::team::chain::payer_secret(&me, &uuid) else { return };
+            if crate::team::contract::payer_id(&payer_secret) != state.payer {
+                return;
+            }
+            let pending = crate::team::anchor::unanchored(view, state, &policy);
+            let max = policy.anchor_batch.max_ids as usize;
+            let oldest_due = pending.first().is_some_and(|(_, t)| {
+                chrono::DateTime::parse_from_rfc3339(t).is_ok_and(|d| {
+                    chrono::Utc::now().signed_duration_since(d) >= chrono::Duration::minutes(i64::from(policy.anchor_batch.minutes))
+                })
+            });
+            if pending.is_empty() || (pending.len() < max && !oldest_due) {
+                return;
+            }
+            let ids: Vec<_> = pending.iter().take(max).map(|(id, _)| *id).collect();
+            let (Ok(root), Ok(receipts)) = (crate::team::anchor::root(&ids), crate::team::anchor::receipts(&ids)) else { return };
+            let Ok(address) = crate::notary::from_hex32(&row.contract_address) else { return };
+            self.teams.anchoring.insert(team);
+            let task = cx.background_executor().spawn(async move {
+                notary.team_call(address, &move |_, _| Ok(crate::team::program::Action::AnchorBatch { root, payer_secret }))
+            });
+            cx.spawn(async move |this, cx| {
+                let result = task.await;
+                let _ = this.update(cx, |this, cx| {
+                    this.teams.anchoring.remove(&team);
+                    match result {
+                        Ok((tx_hash, block_height, block_time_ms)) => {
+                            let body = Body::AnchorReceipts { tx_hash, block_height, block_time_ms, receipts };
+                            this.team_with_session(team, cx, move |s, _| s.append(&body, None).map(drop));
+                        }
+                        Err(e) => log::warn!("anchoring: {e}"),
+                    }
+                });
+            })
+            .detach();
+        }
+        #[cfg(not(feature = "native"))]
+        let _ = (team, view, state, cx);
+    }
+
+    /// When an event was anchored, if it was (for the thread and the feed).
+    pub fn team_anchored(&self, team: Id) -> HashMap<crate::team::event::EventId, (i64, i64)> {
+        match (self.teams.views.get(&team), self.teams.chain.get(&team)) {
+            (Some(v), Some(st)) => crate::team::anchor::verified(v, st),
+            _ => HashMap::new(),
         }
     }
 
@@ -1987,6 +2053,7 @@ impl Workspace {
                 )
             });
 
+        let anchored = self.team_anchored(team);
         let entries: Vec<AnyElement> = task
             .thread
             .iter()
@@ -2027,6 +2094,7 @@ impl Workspace {
                                 .text_xs()
                                 .child(div().font_weight(FontWeight::BOLD).child(who))
                                 .child(div().text_color(t.text_muted).child(short_time(&f.time)))
+                                .when_some(anchored.get(id), |d, _| d.child(div().text_color(t.text_muted).child("· anchored on Midnight")))
                                 .when(!f.applied, |d| d.child(div().text_color(t.text_muted).child("· not applied"))),
                         )
                         .child(
@@ -2216,7 +2284,8 @@ impl Workspace {
                 continue;
             }
             let Some(view) = self.teams.views.get(&team.id) else { continue };
-            for f in view.feed.iter().take(200) {
+            let anchored = self.team_anchored(team.id);
+            for f in view.feed.iter().filter(|f| f.kind != "anchor.receipts").take(200) {
                 let who = f.author.map(|a| view.name_of(&a)).unwrap_or_else(|| "Anonymous member".into());
                 let task_title = f.task.as_ref().and_then(|t| view.tasks.get(t)).map(|t| t.def.title.clone());
                 let extra = match view.bodies.get(&f.id) {
@@ -2265,9 +2334,10 @@ impl Workspace {
                                 d.child(div().text_sm().text_color(t.text_muted).whitespace_normal().line_clamp(3).child(x))
                             })
                             .child(div().text_xs().text_color(t.text_muted).child(format!(
-                                "{} · {}{}",
+                                "{} · {}{}{}",
                                 team.name,
                                 short_time(&f.time),
+                                if anchored.contains_key(&f.id) { " · anchored on Midnight" } else { "" },
                                 if f.applied { "" } else { " · not applied" }
                             ))),
                     )

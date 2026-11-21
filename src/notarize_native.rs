@@ -253,16 +253,19 @@ impl NativeNotary {
         )
     }
 
-    /// Call a team contract and wait for its block. Returns the tx hash.
+    /// Call a team contract and wait for its block. Returns the tx hash,
+    /// block height and block time (ms).
     pub fn team_call(
         &self,
         address: [u8; 32],
         build: &dyn Fn(u64, &crate::team::contract::TeamState) -> anyhow::Result<crate::team::program::Action>,
-    ) -> Result<String, NotaryError> {
+    ) -> Result<(String, i64, i64), NotaryError> {
         let _one_at_a_time = lock(&self.sending);
         self.send(
             "team call",
-            |s, hooks| native::team_call_synced(s, &self.endpoints, address, build, hooks).map(|l| l.tx_hash),
+            |s, hooks| {
+                native::team_call_synced(s, &self.endpoints, address, build, hooks).map(|l| (l.tx_hash, l.block_height, l.block_time_ms))
+            },
             |_| {},
         )
     }

@@ -99,6 +99,46 @@ impl Receipt {
     }
 }
 
+/// Where each event was anchored: receipts from `anchor.receipts` events
+/// whose path leads to a root the contract holds. Event id → (block height,
+/// block time in ms).
+pub fn verified(
+    view: &super::view::TeamView,
+    state: &super::contract::TeamState,
+) -> std::collections::HashMap<EventId, (i64, i64)> {
+    let mut out = std::collections::HashMap::new();
+    for body in view.bodies.values() {
+        let super::event::Body::AnchorReceipts { block_height, block_time_ms, receipts, .. } = body else { continue };
+        for r in receipts {
+            let Ok(event) = from_hex_n::<32>(&r.event) else { continue };
+            if let Ok(root) = r.verify(&event)
+                && state.anchors.contains(&root)
+            {
+                out.entry(event).or_insert((*block_height, *block_time_ms));
+            }
+        }
+    }
+    out
+}
+
+/// Valid events the policy anchors that no verified receipt covers yet,
+/// oldest first, with their claimed times.
+pub fn unanchored(
+    view: &super::view::TeamView,
+    state: &super::contract::TeamState,
+    policy: &super::policy::Policy,
+) -> Vec<(EventId, String)> {
+    let done = verified(view, state);
+    let mut out: Vec<(EventId, String)> = view
+        .feed
+        .iter()
+        .filter(|f| policy.anchor.covers(f.kind) && !done.contains_key(&f.id))
+        .map(|f| (f.id, f.time.clone()))
+        .collect();
+    out.sort_by(|a, b| a.1.cmp(&b.1));
+    out
+}
+
 /// When to send a batch (the policy's `anchor_batch`).
 pub struct Batcher {
     pub max_ids: usize,

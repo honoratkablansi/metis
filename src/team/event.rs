@@ -257,6 +257,16 @@ pub enum Body {
     /// for this team's contract (computed with their recovery phrase).
     #[serde(rename = "lead.offer")]
     LeadOffer { chain_id: String, next: String },
+    /// Receipts for a batch the fee payer anchored (`docs/TEAMS.md` §6.3).
+    /// Anyone checks them against the contract; posting one proves nothing
+    /// by itself.
+    #[serde(rename = "anchor.receipts")]
+    AnchorReceipts {
+        tx_hash: String,
+        block_height: i64,
+        block_time_ms: i64,
+        receipts: Vec<super::anchor::Receipt>,
+    },
 }
 
 impl Body {
@@ -279,6 +289,7 @@ impl Body {
             Body::Attachment { .. } => "attachment",
             Body::Notarized { .. } => "notarized",
             Body::LeadOffer { .. } => "lead.offer",
+            Body::AnchorReceipts { .. } => "anchor.receipts",
         }
     }
 

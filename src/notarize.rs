@@ -1342,7 +1342,7 @@ impl Notary {
         &self,
         address: [u8; 32],
         build: &dyn Fn(u64, &crate::team::contract::TeamState) -> anyhow::Result<crate::team::program::Action>,
-    ) -> Result<String, NotaryError> {
+    ) -> Result<(String, i64, i64), NotaryError> {
         match &self.0 {
             Engine::Native(n) => n.team_call(address, build),
             Engine::Sidecar(_) => Err(NotaryError::Config("Teams on Midnight need the built-in Notarize engine.".into())),
