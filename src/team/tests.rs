@@ -392,3 +392,42 @@ fn identity_create_and_rotate_with_store() {
     assert_eq!(again.id, me.id);
     assert_eq!(again.current().public(), me.current().public());
 }
+
+#[test]
+/// Security review (2026-11-21): a key.epoch signed with a lead's replaced
+/// key is rejected, and its key must not be installed.
+fn stolen_lead_key_cannot_plant_a_team_key() {
+    let lead_root = IdentityRoot::from_bytes([1; 32]);
+    let member_root = IdentityRoot::from_bytes([2; 32]);
+    let (lead, member) = (lead_root.id(), member_root.id());
+    let k0 = TeamKey::generate(0).unwrap();
+    let inv = InviteSecret::generate().unwrap();
+    let t = |n: u32| format!("2026-11-21T10:{n:02}:00Z");
+    let g0 = lead_root.generation(0);
+    let e1 = Draft { team: TEAM, author: lead, seq: 1, prev: super::event::ZERO, time: t(1),
+        body: &Body::Identity { name: "L".into(), chain: None }, sealing: Sealing::Team(&k0), key_log: Some(lead_root.key_log(0)) }.sign(&g0).unwrap();
+    let e2 = Draft { team: TEAM, author: lead, seq: 2, prev: e1.id(), time: t(2),
+        body: &Body::MemberCertify { member: to_hex(&member), name: "M".into() }, sealing: Sealing::Team(&k0), key_log: None }.sign(&g0).unwrap();
+    let w = wrap_key(TEAM, &k0, &member, 0, &member_root.generation(0).public().exchange).unwrap();
+    let e3 = Draft { team: TEAM, author: lead, seq: 3, prev: e2.id(), time: t(3),
+        body: &Body::KeyEpoch { epoch: 0, key_id: to_hex(&k0.id()), wraps: vec![w] }, sealing: Sealing::Plain, key_log: None }.sign(&g0).unwrap();
+    // Owner rotates to gen 1 and vouches for e1..e3.
+    let e4 = Draft { team: TEAM, author: lead, seq: 4, prev: e3.id(), time: t(4),
+        body: &Body::KeyRotate { last_good_seq: 3, last_good_id: Some(to_hex(&e3.id())) }, sealing: Sealing::Team(&k0), key_log: Some(lead_root.key_log(1)) }.sign(&lead_root.generation(1)).unwrap();
+    // Member's join request.
+    let m1 = Draft { team: TEAM, author: member, seq: 1, prev: super::event::ZERO, time: t(1),
+        body: &Body::Identity { name: "M".into(), chain: None }, sealing: Sealing::Invite(&inv), key_log: Some(member_root.key_log(0)) }.sign(&member_root.generation(0)).unwrap();
+    // Thief with the lead's replaced gen-0 key injects a team key it knows.
+    let evil = TeamKey { epoch: u32::MAX, key: [0x66; 32] };
+    let w = wrap_key(TEAM, &evil, &member, 0, &member_root.generation(0).public().exchange).unwrap();
+    let thief = Draft { team: TEAM, author: lead, seq: 5, prev: e4.id(), time: t(5),
+        body: &Body::KeyEpoch { epoch: evil.epoch, key_id: to_hex(&evil.id()), wraps: vec![w] }, sealing: Sealing::Plain, key_log: None }.sign(&g0).unwrap();
+    let facts = Facts { team: TEAM.into(), leads: BTreeSet::from([lead]), membership: Membership::Roster,
+        chain_members: BTreeSet::new(), anon_anchored: BTreeSet::new() };
+    let secrets = Secrets { me: Some((member, vec![member_root.generation(0)])), team_keys: vec![], invites: vec![inv] };
+    let ev = evaluate(&facts, &secrets, &[e1, e2, e3, e4.clone(), m1, thief.clone()]);
+    assert!(matches!(ev.status(&thief.id()), Some(Status::Rejected(_))));
+    assert_eq!(ev.status(&e4.id()), Some(&Status::Valid));
+    assert_eq!(ev.current_key().map(|k| k.key), Some(k0.key), "only the real lead's key is used");
+    assert!(ev.keys.iter().all(|k| k.key != [0x66; 32]));
+}

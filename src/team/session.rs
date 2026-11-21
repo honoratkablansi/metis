@@ -444,7 +444,10 @@ impl<'a> Session<'a> {
     /// key rotation).
     pub fn new_epoch(&mut self, facts: &Facts, except: Option<&IdentityId>) -> Result<()> {
         let (eval, _) = self.evaluate(facts)?;
-        let epoch = eval.keys.iter().map(|k| k.epoch).max().map_or(0, |e| e + 1);
+        let epoch = match eval.keys.iter().map(|k| k.epoch).max() {
+            None => 0,
+            Some(e) => e.checked_add(1).context("the team has used every key epoch; start a new team")?,
+        };
         let key = TeamKey::generate(epoch)?;
         let mut wraps = vec![];
         for (id, p) in &eval.people {

@@ -144,7 +144,27 @@ impl Evaluation {
     }
 }
 
+/// Keys only come from `key.epoch` events that end up Valid (a rejected
+/// event, e.g. one signed with a lead's replaced key, must not plant a
+/// key), so evaluation runs to a fixed point: evaluate with the keys known
+/// so far, learn keys from the Valid `key.epoch` events, repeat.
 pub fn evaluate(facts: &Facts, secrets: &Secrets, events: &[Event]) -> Evaluation {
+    let mut known: Vec<TeamKey> = secrets.team_keys.clone();
+    for _ in 0..32 {
+        let e = evaluate_with(facts, secrets, events, &known);
+        let mut ids: Vec<_> = known.iter().map(TeamKey::id).collect();
+        ids.sort();
+        let mut new_ids: Vec<_> = e.keys.iter().map(TeamKey::id).collect();
+        new_ids.sort();
+        if ids == new_ids {
+            return e;
+        }
+        known = e.keys.clone();
+    }
+    evaluate_with(facts, secrets, events, &known)
+}
+
+fn evaluate_with(facts: &Facts, secrets: &Secrets, events: &[Event], known: &[TeamKey]) -> Evaluation {
     let mut out = Evaluation::default();
     let mut by_id: HashMap<EventId, &Event> = HashMap::new();
     for ev in events {
@@ -208,8 +228,8 @@ pub fn evaluate(facts: &Facts, secrets: &Secrets, events: &[Event]) -> Evaluatio
         generations.insert(*author, gens);
     }
 
-    // 2. Decrypt, learning team keys from leads' key.epoch events as we go.
-    let mut keys: HashMap<[u8; 8], TeamKey> = secrets.team_keys.iter().map(|k| (k.id(), k.clone())).collect();
+    // 2. Decrypt with the keys known so far (see `evaluate`).
+    let mut keys: HashMap<[u8; 8], TeamKey> = known.iter().map(|k| (k.id(), k.clone())).collect();
     let invites: HashMap<[u8; 16], [u8; 32]> = secrets.invites.iter().map(|i| (i.id(), i.key())).collect();
     let mut bodies: HashMap<EventId, Body> = HashMap::new();
     loop {
@@ -226,19 +246,6 @@ pub fn evaluate(facts: &Facts, secrets: &Secrets, events: &[Event]) -> Evaluatio
             };
             let Some(body) = body else { continue };
             progress = true;
-            if let (Body::KeyEpoch { epoch, key_id, wraps }, Some((me, my_gens))) = (&body, &secrets.me)
-                && ev.author.id().is_some_and(|a| facts.leads.contains(&a))
-            {
-                for w in wraps {
-                    for g in my_gens {
-                        if let Some(k) = unwrap_key(&facts.team, *epoch, me, g, w)
-                            && to_hex(&k.id()) == *key_id
-                        {
-                            keys.insert(k.id(), k);
-                        }
-                    }
-                }
-            }
             bodies.insert(*id, body);
         }
         if !progress {
@@ -471,6 +478,32 @@ pub fn evaluate(facts: &Facts, secrets: &Secrets, events: &[Event]) -> Evaluatio
         set(&mut out, id, status);
     }
 
+    // Learn keys from Valid key.epoch events by leads only, whose header
+    // epoch matches the body's. The result is rebuilt from scratch each
+    // round (the device's own keys plus what Valid events give), so a key
+    // learned from an event that a later round rejects is dropped again.
+    let mut keys: HashMap<[u8; 8], TeamKey> = secrets.team_keys.iter().map(|k| (k.id(), k.clone())).collect();
+    if let Some((me, my_gens)) = &secrets.me {
+        for (id, e) in &out.events {
+            if e.status != Status::Valid {
+                continue;
+            }
+            let ev = by_id[id];
+            let Some(Body::KeyEpoch { epoch, key_id, wraps }) = bodies.get(id) else { continue };
+            if ev.epoch != *epoch || !ev.author.id().is_some_and(|a| facts.leads.contains(&a)) {
+                continue;
+            }
+            for w in wraps {
+                for g in my_gens {
+                    if let Some(k) = unwrap_key(&facts.team, *epoch, me, g, w)
+                        && to_hex(&k.id()) == *key_id
+                    {
+                        keys.insert(k.id(), k);
+                    }
+                }
+            }
+        }
+    }
     for (id, e) in out.events.iter_mut() {
         e.body = bodies.remove(id);
     }
