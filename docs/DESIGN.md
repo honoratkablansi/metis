@@ -34,6 +34,7 @@ Items marked ✅ are built and were checked by hand in a headless session. ⏳ m
 - Cloud sync (Todoist / Nextcloud / CalDAV). The Accounts page is a placeholder.
 - Multiple "spaces" or databases (decided: no).
 - Mobile (deferred). Collaboration (Teams) is designed in [TEAMS.md](TEAMS.md), not built yet.
+- A weekly habit tracker is designed in [HABITS.md](HABITS.md), not built yet.
 - Midnight integration beyond the opt-in **Notarize** feature (off by default), which is designed in [NOTARIZE.md](NOTARIZE.md). In the app since N3.
 
 ---
@@ -270,6 +271,9 @@ Drag a row or a board card (or the whole selection, if the item is selected). A 
 
 ### 4.7 Summary & Productivity ✅
 Opened from the status bar goal chip, the ☰/View menu, or ⋮. It shows **Today** vs the daily goal and **This week** vs the weekly goal (Progress bars), a **streak** (consecutive days meeting the daily goal), open/overdue counts, a **BarChart** of completed tasks (7/14/30 days, today highlighted), a per-project breakdown for the week, and steppers for `daily_task_goal` / `weekly_task_goal` (defaults 5 / 25).
+
+### 4.7a Habits ⏳
+A weekly habit tracker (N days per week, own view, optionally in a project) is designed in [HABITS.md](HABITS.md).
 
 ### 4.8 Data, backup, restore, import ✅
 - DB `$XDG_DATA_HOME/metis/metis.db`, settings `$XDG_CONFIG_HOME/metis/settings.json`. Override with `METIS_DATA_DIR` / `METIS_CONFIG_DIR`. Settings are written atomically.
