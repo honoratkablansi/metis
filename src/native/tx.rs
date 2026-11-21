@@ -424,7 +424,11 @@ impl Dust {
     /// Spends worth `amount` in total from the wallet's outputs, as
     /// midnight-node's toolkit (`DustWallet::speculative_spend`), and the
     /// outputs they spend.
-    fn spends(&self, amount: u128, now: Timestamp) -> Result<(Vec<UnprovenDustSpend>, Vec<Spent>)> {
+    pub(crate) fn spends(
+        &self,
+        amount: u128,
+        now: Timestamp,
+    ) -> Result<(Vec<UnprovenDustSpend>, Vec<Spent>)> {
         let mut spent = Vec::new();
         let mut spends = Vec::new();
         let mut remaining = amount;
@@ -526,7 +530,7 @@ fn with_dust(
 }
 
 /// DUST still owed: fees (with margin) minus what the transaction pays.
-fn missing_dust<P, B>(
+pub(crate) fn missing_dust<P, B>(
     tx: &Transaction<Signature, P, B, Db>,
     params: &LedgerParameters,
 ) -> Result<(u128, u128)>

@@ -24,6 +24,10 @@ pub mod keys;
 pub mod night;
 pub mod persist;
 pub mod prover;
+// The team wallet's fee payer (`docs/TEAMS.md` §3.5): only the devnet test
+// uses it until the team UI does.
+#[cfg_attr(not(test), allow(dead_code))]
+pub mod sponsor;
 pub mod team_keys;
 pub mod tx;
 
@@ -1060,7 +1064,6 @@ fn send(
 ) -> Result<Landed> {
     let report = &mut *hooks.report;
     let mut say = |step: Option<Step>, line: &str| report(Progress { step, line });
-    let indexer = endpoints.indexer()?;
     let mut rng = StdRng::from_entropy();
 
     let t = Instant::now();
@@ -1133,7 +1136,25 @@ fn send(
         sealed = tx::prove(&paid.tx, &keys, &s.params, &mut rng)?;
     }
     timings.prove_ms = t.elapsed().as_millis();
-    let bytes = tx::serialize_tx(&sealed)?;
+    submit_and_wait(&sealed, &paid.spent, fee, s, endpoints, timings, hooks)
+}
+
+/// Check the node's runtime, submit `sealed`, book the DUST it spends
+/// (`spent`, through `hooks.on_submit`), and wait for its block. `fee` is
+/// what it was paid for; `timings` has the time spent so far.
+fn submit_and_wait(
+    sealed: &tx::Sealed,
+    spent: &[tx::Spent],
+    fee: u128,
+    s: &Snapshot,
+    endpoints: &Endpoints,
+    mut timings: Timings,
+    hooks: &mut Hooks<'_>,
+) -> Result<Landed> {
+    let report = &mut *hooks.report;
+    let mut say = |step: Option<Step>, line: &str| report(Progress { step, line });
+    let indexer = endpoints.indexer()?;
+    let bytes = tx::serialize_tx(sealed)?;
     let hash = sealed.transaction_hash().0.0;
     let tx_hash = to_hex(&hash);
     say(
@@ -1154,7 +1175,7 @@ fn send(
     if let Err(e) = (hooks.on_submit)(&Submission {
         tx_hash: &tx_hash,
         ttl: s.now + s.params.global_ttl,
-        spent: &paid.spent,
+        spent,
         pending_until: s.now + s.params.dust.dust_grace_period,
     }) {
         log::warn!("couldn't save the DUST spent by {tx_hash}: {e:#}");
