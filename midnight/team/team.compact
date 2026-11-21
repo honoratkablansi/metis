@@ -104,6 +104,50 @@ export ledger notices: Map<Bytes<32>, Notice>;
 // 15: bumped on every member or lead removal
 export ledger epoch: Counter;
 
+// ---- anonymous mode (docs/TEAMS.md §4.3); fields 16.. ----
+
+// 16: anonymous members' leaves (anon_leaf of each member's anon secret),
+// in insertion order; a removed member's slot is overwritten with zero
+export ledger anon_tree: HistoricMerkleTree<16, Bytes<32>>;
+
+// 17: slots used in anon_tree (the next leaf's index)
+export ledger anon_size: Counter;
+
+// 18: nullifiers of anonymous posts
+export ledger anon_nullifiers: Set<Bytes<32>>;
+
+// 19: event ids anchored anonymously
+export ledger anon_anchors: Set<Bytes<32>>;
+
+// 20: anonymous posts per member per day (0 = anonymous posting off)
+export ledger anon_limit: Uint<8>;
+
+// 21: sequence number of the last applied anon_limit change
+export ledger anon_limit_seq: Uint<64>;
+
+// 22-30: reserved. The compiler lays out more than 15 ledger fields as
+// groups of 15 counted from the last field, the remainder first: 16 fields
+// are [[0], [1..15]], 31 are [[0], [1..15], [16..30]]. Any other count
+// between 17 and 30 would move fields 1..15 and change every existing
+// circuit. Unused, always zero; a later feature can take one over.
+ledger reserved_22: Field;
+
+ledger reserved_23: Field;
+
+ledger reserved_24: Field;
+
+ledger reserved_25: Field;
+
+ledger reserved_26: Field;
+
+ledger reserved_27: Field;
+
+ledger reserved_28: Field;
+
+ledger reserved_29: Field;
+
+ledger reserved_30: Field;
+
 // The caller's current-generation lead secret.
 witness lead_secret(): Bytes<32>;
 
@@ -112,6 +156,12 @@ witness next_secret(): Bytes<32>;
 
 // The fee payer's secret.
 witness payer_secret(): Bytes<32>;
+
+// The caller's anonymous-member secret.
+witness anon_secret(): Bytes<32>;
+
+// The Merkle path of `leaf` in the current anon_tree.
+witness anon_path(leaf: Bytes<32>): MerkleTreePath<16, Bytes<32>>;
 
 // 30 days, 7 days, 1 hour.
 export pure circuit MIN_INACTIVE_SECS(): Uint<64> {
@@ -146,6 +196,32 @@ export pure circuit next_commitment(next: Bytes<32>): Bytes<32> {
 
 export pure circuit proposal_hash(p: Proposal): Bytes<32> {
   return persistentHash<[Bytes<32>, Proposal]>([pad(32, "metis:team:proposal"), p]);
+}
+
+// Anonymous mode (§4.3):
+//   leaf      = persistentHash([pad(32, "metis:team:anon-leaf"), secret])
+//   nullifier = persistentHash([pad(32, "metis:team:anon-null"), secret,
+//                               day: Uint<32>, k: Uint<8>])
+//   limit req = persistentHash([pad(32, "metis:team:anon-limit"),
+//                               limit: Uint<8>, seq: Uint<64>])
+export pure circuit anon_leaf(secret: Bytes<32>): Bytes<32> {
+  return persistentHash<Vector<2, Bytes<32>>>([pad(32, "metis:team:anon-leaf"), secret]);
+}
+
+export pure circuit anon_nullifier(secret: Bytes<32>, day: Uint<32>, k: Uint<8>): Bytes<32> {
+  return persistentHash<[Bytes<32>, Bytes<32>, Uint<32>, Uint<8>]>(
+           [pad(32, "metis:team:anon-null"), secret, day, k]
+           );
+}
+
+export pure circuit anon_limit_request(limit: Uint<8>, seq: Uint<64>): Bytes<32> {
+  return persistentHash<[Bytes<32>, Uint<8>, Uint<64>]>(
+           [pad(32, "metis:team:anon-limit"), limit, seq]
+           );
+}
+
+export pure circuit DAY_SECS(): Uint<64> {
+  return 86400;
 }
 
 // ---- helpers ----
@@ -241,7 +317,8 @@ constructor(policy_hash: Bytes<32>,
             first_identity: Bytes<32>,
             payer_chain_id: Bytes<32>,
             inactive: Uint<64>,
-            notice: Uint<64>
+            notice: Uint<64>,
+            anon_daily_limit: Uint<8>
             ) {
   check_durations(inactive, notice);
   assert(!is_empty(first_lead), "zero lead id");
@@ -261,6 +338,7 @@ constructor(policy_hash: Bytes<32>,
   payer = disclose(payer_chain_id);
   inactive_secs = disclose(inactive);
   notice_secs = disclose(notice);
+  anon_limit = disclose(anon_daily_limit);
 }
 
 // ---- governance ----
@@ -445,4 +523,70 @@ export circuit anchor_batch(root: Bytes<32>): [] {
   const r = disclose(root);
   assert(!anchors.member(r), "already anchored");
   anchors.insert(r);
+}
+
+// ---- anonymous members (§4.3) ----
+
+// Any single lead adds a member's leaf (anon_leaf of its anon secret).
+export circuit add_anon_member(leaf: Bytes<32>): [] {
+  caller_lead();
+  const l = disclose(leaf);
+  assert(!is_empty(l), "zero leaf");
+  assert(!anon_tree.isFull(), "anonymous member tree full");
+  anon_tree.insert(l);
+  anon_size.increment(1);
+}
+
+// Any single lead removes the member at slot `index` (the anon_size value
+// when it was added). The slot is overwritten with a zero hash, which no
+// secret's leaf hashes to, and the root history is cleared, so no proof
+// against a root that contained the leaf is accepted any more.
+export circuit remove_anon_member(index: Uint<64>): [] {
+  caller_lead();
+  const i = disclose(index);
+  assert(i < anon_size.read(), "no such slot");
+  anon_tree.insertHashIndex(default<Bytes<32>>, i);
+  anon_tree.resetHistory();
+  epoch.increment(1);
+}
+
+// Apply a daily-limit change the leads adopted as a prune proposal whose
+// request hash is anon_limit_request(limit, seq). Anyone may call it: the
+// adoption is the authority. seq must grow, so an older adopted change can't
+// be applied after a newer one.
+export circuit set_anon_limit(limit: Uint<8>, seq: Uint<64>): [] {
+  const l = disclose(limit);
+  const q = disclose(seq);
+  assert(prunes.member(anon_limit_request(l, q)), "change not adopted");
+  assert(q > anon_limit_seq, "stale change");
+  anon_limit = l;
+  anon_limit_seq = q;
+}
+
+// An anonymous member anchors an event id. Proves, without saying which
+// member: the caller's leaf is in anon_tree (at its current root or one since
+// the last removal), this (secret, day, k) was not used before, k is below
+// the daily limit, and `day` is today by block time. Public: event id, day,
+// nullifier and the root proved against; not the leaf, its slot, or k.
+export circuit anchor_anon(event_id: Bytes<32>, day: Uint<32>, k: Uint<8>): [] {
+  const d = disclose(day);
+  const start = (d * DAY_SECS()) as Uint<64>;
+  assert(blockTimeGte(start), "day is in the future");
+  assert(blockTimeLt((start + DAY_SECS()) as Uint<64>), "day is over");
+  assert(k < anon_limit, "daily limit reached");
+
+  const s = anon_secret();
+  const leaf = anon_leaf(s);
+  const p = anon_path(leaf);
+  const root = merkleTreePathRoot<16, Bytes<32>>(
+                 MerkleTreePath<16, Bytes<32>> { leaf: leaf, path: p.path }
+                 );
+  assert(anon_tree.checkRoot(disclose(root)), "not an anonymous member");
+
+  const n = disclose(anon_nullifier(s, d, k));
+  assert(!anon_nullifiers.member(n), "already posted with this k today");
+  const e = disclose(event_id);
+  assert(!anon_anchors.member(e), "already anchored");
+  anon_nullifiers.insert(n);
+  anon_anchors.insert(e);
 }

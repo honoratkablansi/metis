@@ -428,6 +428,7 @@ mod devnet {
             payer: payer_id(&member_payer_secret),
             inactive_secs: contract::MIN_INACTIVE_SECS,
             notice_secs: contract::MIN_NOTICE_SECS,
+            anon_daily_limit: 0,
         };
         let deployed = native::team_deploy(&payer, &genesis, say)?;
         let address = deployed.address.clone();

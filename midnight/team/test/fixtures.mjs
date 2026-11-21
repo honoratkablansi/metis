@@ -15,6 +15,7 @@ import * as ocrt from '@midnightntwrk/onchain-runtime-v4';
 import {
   Team,
   Person,
+  AnonMember,
   ProposalKind,
   proposal,
   pureCircuits,
@@ -22,6 +23,7 @@ import {
   hex,
   DAY,
   SKEW,
+  dayOf,
 } from './harness.mjs';
 
 const out =
@@ -43,6 +45,10 @@ const H = new Person(8);
 const I = new Person(10);
 const M = new Person(11);
 const M2 = new Person(12);
+const ANON_LIMIT = 2n;
+const N1 = new AnonMember(1);
+const N2 = new AnonMember(2);
+const N3 = new AnonMember(3);
 
 const stateHex = (t) => {
   const cs = t.contractState;
@@ -53,6 +59,7 @@ const stateHex = (t) => {
 const jsonArg = (v) => {
   if (v instanceof Uint8Array) return hex(v);
   if (typeof v === 'bigint') return v.toString();
+  if (Array.isArray(v)) return v.map(jsonArg);
   if (typeof v === 'object') {
     return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, jsonArg(x)]));
   }
@@ -62,7 +69,7 @@ const jsonArg = (v) => {
 const states = [];
 const steps = [];
 
-const t = await Team.deploy({ first: A, payerSecret: PAYER, time: T0 });
+const t = await Team.deploy({ first: A, payerSecret: PAYER, anonLimit: ANON_LIMIT, time: T0 });
 // Keep the deploy's ContractState (operations included) to serialize states.
 t.contractState = (
   await t.contract.initialState(
@@ -74,6 +81,7 @@ t.contractState = (
     pureCircuits.payer_id(PAYER),
     30n * DAY,
     7n * DAY,
+    ANON_LIMIT,
   )
 ).currentContractState;
 const constructor = {
@@ -84,6 +92,7 @@ const constructor = {
   payer: hex(pureCircuits.payer_id(PAYER)),
   inactive: (30n * DAY).toString(),
   notice: (7n * DAY).toString(),
+  anon_daily_limit: ANON_LIMIT.toString(),
 };
 states.push(stateHex(t));
 
@@ -192,6 +201,37 @@ await addLead('add_lead F', F, [D, E, A]);
 await addLead('add_lead G', G, [A, D, E, F]);
 await addLead('add_lead H', H, [A, D, E, F, G]);
 await addLead('add_lead I (6 leads)', I, [H, A, D, E, F, G]);
+
+// ---- anonymous mode (§4.3), appended so the steps above keep their index ----
+// anon_anchor witnesses record the Merkle path the reference witness used
+// (anonPath: leaf, then per level the sibling digest and goes_left), found
+// in the tree as it was before the call.
+const anchorAnon = (name, m, id, k) =>
+  step(name, 'anchor_anon',
+    { anon: m.secret, anonPath: t.ledger.anon_tree.findPathForLeaf(m.leaf) },
+    id, dayOf(t.time), k);
+t.time += 60n;
+await step('add_anon_member N1 by A', 'add_anon_member', { lead: A.secret }, N1.leaf);
+await step('add_anon_member N2 by D', 'add_anon_member', { lead: D.secret }, N2.leaf);
+await step('add_anon_member N3 by I', 'add_anon_member', { lead: I.secret }, N3.leaf);
+t.time += 60n;
+await anchorAnon('anchor_anon N1 k=0', N1, bytes(0x81), 0n);
+await anchorAnon('anchor_anon N2 k=1', N2, bytes(0x82), 1n);
+await anchorAnon('anchor_anon N1 k=1', N1, bytes(0x83), 1n);
+{
+  // A path found before an addition stays valid (root history).
+  const stale = t.ledger.anon_tree.findPathForLeaf(N3.leaf);
+  const N4 = new AnonMember(4);
+  await step('add_anon_member N4 by E', 'add_anon_member', { lead: E.secret }, N4.leaf);
+  await step('anchor_anon N3 k=0 (path from before N4)', 'anchor_anon',
+    { anon: N3.secret, anonPath: stale }, bytes(0x84), dayOf(t.time), 0n);
+}
+await step('remove_anon_member slot 1 (N2) by F', 'remove_anon_member', { lead: F.secret }, 1n);
+t.time += DAY;
+await anchorAnon('anchor_anon N1 k=0 next day, after the removal', N1, bytes(0x85), 0n);
+await pass('anon limit 3 (seq 1)', proposal(ProposalKind.prune, { a: pureCircuits.anon_limit_request(3n, 1n) }), [A, D, E, F, G, H, I]);
+await step('set_anon_limit 3 seq 1', 'set_anon_limit', {}, 3n, 1n);
+await anchorAnon('anchor_anon N3 k=2', N3, bytes(0x86), 2n);
 
 writeFileSync(out, JSON.stringify({ T0: T0.toString(), constructor, states, steps }, null, 1) + '\n');
 console.log(`wrote ${steps.length} steps, ${states.length} states to ${out}`);

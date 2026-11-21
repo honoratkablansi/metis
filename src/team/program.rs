@@ -1,5 +1,5 @@
 //! Calls of the team contract (`midnight/team/team.compact`), built in
-//! Rust like the notary's (`src/native/tx.rs`): for each of its 11 circuits,
+//! Rust like the notary's (`src/native/tx.rs`): for each of its 15 circuits,
 //! the Impact program op for op as the Compact 0.36.1 compiler emits it
 //! (`midnight/team/managed/team/contract/index.js`, `_propose_0` …), the
 //! circuit's inputs and the witness results, plus the deploy.
@@ -31,9 +31,13 @@ use midnight_storage::arena::Sp;
 use midnight_transient_crypto::proofs::VerifierKey;
 use rand::rngs::StdRng;
 
+use midnight_transient_crypto::merkle_tree::{MerklePath, MerkleTree};
+
 use super::contract::{
-    Bytes32, MAX_LEADS, MAX_SKEW_SECS, MIN_INACTIVE_SECS, MIN_NOTICE_SECS, Notice, Proposal,
-    ProposalKind, TeamState, ZERO, field, lead_id, member_id, next_commitment, payer_id,
+    ANON_TREE_HEIGHT, Bytes32, DAY_SECS, MAX_LEADS, MAX_SKEW_SECS, MIN_INACTIVE_SECS,
+    MIN_NOTICE_SECS, Notice, Proposal, ProposalKind, TeamState, ZERO, anon_field, anon_leaf,
+    anon_limit_request, anon_nullifier, anon_tree_entry, field, lead_id, member_id,
+    next_commitment, payer_id,
 };
 use crate::native::tx::{self, CallSpec, Db, OperationMismatch, Stx};
 
@@ -48,7 +52,7 @@ macro_rules! circuits {
         pub enum Circuit { $($variant),* }
 
         impl Circuit {
-            pub const ALL: [Circuit; 11] = [$(Circuit::$variant),*];
+            pub const ALL: [Circuit; 15] = [$(Circuit::$variant),*];
 
             /// The entry point's name, which is also the circuit's key name.
             pub fn name(self) -> &'static str {
@@ -88,6 +92,10 @@ circuits! {
     AddMember => "add_member",
     RemoveMember => "remove_member",
     AnchorBatch => "anchor_batch",
+    AddAnonMember => "add_anon_member",
+    RemoveAnonMember => "remove_anon_member",
+    SetAnonLimit => "set_anon_limit",
+    AnchorAnon => "anchor_anon",
 }
 
 impl Circuit {
@@ -123,6 +131,10 @@ impl Action {
             Action::AddMember { .. } => Circuit::AddMember,
             Action::RemoveMember { .. } => Circuit::RemoveMember,
             Action::AnchorBatch { .. } => Circuit::AnchorBatch,
+            Action::AddAnonMember { .. } => Circuit::AddAnonMember,
+            Action::RemoveAnonMember { .. } => Circuit::RemoveAnonMember,
+            Action::SetAnonLimit { .. } => Circuit::SetAnonLimit,
+            Action::AnchorAnon { .. } => Circuit::AnchorAnon,
         }
     }
 }
@@ -174,6 +186,17 @@ pub fn proposal_value(p: &Proposal) -> AlignedValue {
     ])
 }
 
+/// `MerkleTreePath<16, Bytes<32>>`: the leaf, then per level the sibling
+/// digest and `goes_left`.
+pub fn anon_path_value(path: &MerklePath<Bytes32>) -> AlignedValue {
+    let mut parts = vec![b32(&path.leaf)];
+    for entry in &path.path {
+        parts.push(AlignedValue::from(entry.sibling));
+        parts.push(AlignedValue::from(entry.goes_left));
+    }
+    AlignedValue::concat(&parts)
+}
+
 fn notice_value(n: &Notice) -> AlignedValue {
     AlignedValue::concat(&[
         b32(&n.target),
@@ -194,6 +217,11 @@ enum K {
 /// The second ledger array's field `n`.
 const fn f(n: u8) -> [K; 2] {
     [K::F(1), K::F(n)]
+}
+
+/// The third ledger array's field `n` (anonymous mode).
+const fn g(n: u8) -> [K; 2] {
+    [K::F(2), K::F(n)]
 }
 
 /// Ops appended in the order the compiled circuit runs its queries.
@@ -229,12 +257,36 @@ impl Builder {
 
     /// A read: `dup 0; idx path; popeq` with the value it finds.
     fn read(&mut self, path: &[K], result: AlignedValue) -> Result<()> {
+        self.read_as(false, path, result)
+    }
+
+    /// A read whose `popeq` is `cached` (a counter's `read()` is).
+    fn read_as(&mut self, cached: bool, path: &[K], result: AlignedValue) -> Result<()> {
         self.ops.push(Op::Dup { n: 0 });
         self.idx(false, false, path)?;
-        self.ops.push(Op::Popeq {
+        self.ops.push(Op::Popeq { cached, result });
+        Ok(())
+    }
+
+    fn op(&mut self, op: Op<ResultModeVerify, Db>) {
+        self.ops.push(op);
+    }
+
+    /// `ins` of the root of the tree at `[F(0)]` of the `HistoricMerkleTree`
+    /// array on the stack into its history (`[F(2)]`), closing `n` levels:
+    /// what every change of the tree ends with.
+    fn record_root(&mut self, n: u8) -> Result<()> {
+        use anon_field::tree;
+        self.idx(false, true, &[K::F(tree::HISTORY)])?;
+        self.op(Op::Dup { n: 2 });
+        self.idx(false, false, &[K::F(tree::TREE)])?;
+        self.op(Op::Root);
+        self.push(true, StateValue::Null);
+        self.op(Op::Ins {
             cached: false,
-            result,
+            n: 1,
         });
+        self.op(Op::Ins { cached: true, n });
         Ok(())
     }
 
@@ -753,6 +805,165 @@ pub fn team_call(st: &TeamState, action: &Action, block_time: u64) -> Result<Tea
             r.b.set_insert(&f(field::ANCHORS), *root)?;
             b32(root)
         }
+        Action::AddAnonMember { leaf, lead_secret } => {
+            use anon_field::tree;
+            private.push(b32(lead_secret));
+            r.caller_lead(lead_secret)?;
+            require(*leaf != ZERO, "zero leaf")?;
+            // isFull(): !(first_free < 2^16).
+            let full = st.anon_first_free >= 1u64 << ANON_TREE_HEIGHT;
+            r.b.op(Op::Dup { n: 0 });
+            r.b.idx(false, false, &g(anon_field::TREE))?;
+            r.b.idx(false, false, &[K::F(tree::FIRST_FREE)])?;
+            r.b.push(false, cell(AlignedValue::from(1u64 << ANON_TREE_HEIGHT))?);
+            r.b.op(Op::Lt);
+            r.b.op(Op::Neg);
+            r.b.op(Op::Popeq {
+                cached: true,
+                result: AlignedValue::from(full),
+            });
+            require(!full, "anonymous member tree full")?;
+            // insert(leaf): tree[first_free] = leafHash(leaf), first_free
+            // += 1, then the new root into the history.
+            r.b.idx(false, true, &g(anon_field::TREE))?;
+            r.b.idx(false, true, &[K::F(tree::TREE)])?;
+            r.b.op(Op::Dup { n: 2 });
+            r.b.idx(false, false, &[K::F(tree::FIRST_FREE)])?;
+            r.b.push(true, cell(AlignedValue::from(anon_tree_entry(leaf)))?);
+            r.b.op(Op::Ins {
+                cached: false,
+                n: 1,
+            });
+            r.b.op(Op::Ins { cached: true, n: 1 });
+            r.b.idx(false, true, &[K::F(tree::FIRST_FREE)])?;
+            r.b.op(Op::Addi { immediate: 1 });
+            r.b.op(Op::Ins { cached: true, n: 1 });
+            r.b.record_root(3)?;
+            r.b.increment(&g(anon_field::SIZE), 1)?;
+            b32(leaf)
+        }
+        Action::RemoveAnonMember { index, lead_secret } => {
+            use anon_field::tree;
+            private.push(b32(lead_secret));
+            r.caller_lead(lead_secret)?;
+            r.b.read_as(true, &g(anon_field::SIZE), AlignedValue::from(st.anon_size))?;
+            require(*index < st.anon_size, "no such slot")?;
+            // insertHashIndex(0, index): tree[index] = 0, first_free =
+            // max(first_free, index + 1), then the new root into the history.
+            r.b.idx(false, true, &g(anon_field::TREE))?;
+            r.b.idx(false, true, &[K::F(tree::TREE)])?;
+            r.b.push(false, cell(AlignedValue::from(*index))?);
+            r.b.push(true, cell(b32(&ZERO))?);
+            r.b.op(Op::Ins {
+                cached: false,
+                n: 2,
+            });
+            r.b.idx(false, true, &[K::F(tree::FIRST_FREE)])?;
+            r.b.push(false, cell(AlignedValue::from(*index))?);
+            r.b.op(Op::Addi { immediate: 1 });
+            r.b.op(Op::Dup { n: 1 });
+            r.b.op(Op::Dup { n: 1 });
+            r.b.op(Op::Lt);
+            r.b.op(Op::Branch { skip: 2 });
+            r.b.op(Op::Pop);
+            r.b.op(Op::Jmp { skip: 2 });
+            r.b.op(Op::Swap { n: 0 });
+            r.b.op(Op::Pop);
+            r.b.op(Op::Ins {
+                cached: false,
+                n: 1,
+            });
+            r.b.record_root(3)?;
+            // resetHistory(): a history holding the current root alone.
+            r.b.idx(false, true, &g(anon_field::TREE))?;
+            r.b.push(false, cell(AlignedValue::from(tree::HISTORY))?);
+            r.b.push(true, empty_checked_map());
+            r.b.op(Op::Dup { n: 2 });
+            r.b.idx(false, false, &[K::F(tree::TREE)])?;
+            r.b.op(Op::Root);
+            r.b.push(true, StateValue::Null);
+            r.b.op(Op::Ins { cached: true, n: 4 });
+            r.b.increment(&f(field::EPOCH), 1)?;
+            AlignedValue::from(*index)
+        }
+        Action::SetAnonLimit { limit, seq } => {
+            let request = anon_limit_request(*limit, *seq);
+            let adopted = st.prunes.contains(&request);
+            r.b.member(&f(field::PRUNES), request, adopted)?;
+            require(adopted, "change not adopted")?;
+            r.b.read(
+                &g(anon_field::LIMIT_SEQ),
+                AlignedValue::from(st.anon_limit_seq),
+            )?;
+            require(*seq > st.anon_limit_seq, "stale change")?;
+            r.b.insert(
+                &[K::F(2)],
+                AlignedValue::from(anon_field::LIMIT),
+                cell(AlignedValue::from(*limit))?,
+            )?;
+            r.b.insert(
+                &[K::F(2)],
+                AlignedValue::from(anon_field::LIMIT_SEQ),
+                cell(AlignedValue::from(*seq))?,
+            )?;
+            AlignedValue::concat(&[AlignedValue::from(*limit), AlignedValue::from(*seq)])
+        }
+        Action::AnchorAnon {
+            event_id,
+            day,
+            k,
+            anon_secret,
+            path,
+        } => {
+            use anon_field::tree;
+            let start = u64::from(*day) * DAY_SECS;
+            require(block_time >= start, "day is in the future")?;
+            r.b.block_time_lt(start, false)?;
+            let end = start + DAY_SECS;
+            require(block_time < end, "day is over")?;
+            r.b.block_time_lt(end, true)?;
+            r.b.read(&g(anon_field::LIMIT), AlignedValue::from(st.anon_limit))?;
+            require(*k < st.anon_limit, "daily limit reached")?;
+            ensure!(
+                path.path.len() == usize::from(ANON_TREE_HEIGHT),
+                "an anonymous member path has {ANON_TREE_HEIGHT} levels, not {}",
+                path.path.len()
+            );
+            private.push(b32(anon_secret));
+            private.push(anon_path_value(path));
+            // The circuit folds the path's siblings over the leaf of the
+            // secret, whatever leaf the witness names.
+            let root = MerklePath {
+                leaf: anon_leaf(anon_secret),
+                path: path.path.clone(),
+            }
+            .root();
+            let member = st.anon_roots.contains(&root);
+            r.b.op(Op::Dup { n: 0 });
+            r.b.idx(false, false, &g(anon_field::TREE))?;
+            r.b.idx(false, false, &[K::F(tree::HISTORY)])?;
+            r.b.push(false, cell(AlignedValue::from(root))?);
+            r.b.op(Op::Member);
+            r.b.op(Op::Popeq {
+                cached: true,
+                result: AlignedValue::from(member),
+            });
+            require(member, "not an anonymous member")?;
+            let n = anon_nullifier(anon_secret, *day, *k);
+            let used = st.anon_nullifiers.contains(&n);
+            r.b.member(&g(anon_field::NULLIFIERS), n, used)?;
+            require(!used, "already posted with this k today")?;
+            let anchored = st.anon_anchors.contains(event_id);
+            r.b.member(&g(anon_field::ANCHORS), *event_id, anchored)?;
+            require(!anchored, "already anchored")?;
+            r.b.set_insert(&g(anon_field::NULLIFIERS), n)?;
+            r.b.set_insert(&g(anon_field::ANCHORS), *event_id)?;
+            AlignedValue::concat(&[
+                b32(event_id),
+                AlignedValue::from(*day),
+                AlignedValue::from(*k),
+            ])
+        }
     };
     Ok(TeamCall {
         circuit: action.circuit(),
@@ -779,6 +990,9 @@ pub struct TeamGenesis {
     pub payer: Bytes32,
     pub inactive_secs: u64,
     pub notice_secs: u64,
+    /// Anonymous posts per member per day; 0 turns anonymous posting off
+    /// until the leads change it (`set_anon_limit`).
+    pub anon_daily_limit: u8,
 }
 
 fn data_cell(value: AlignedValue) -> StateValue<Db> {
@@ -787,6 +1001,36 @@ fn data_cell(value: AlignedValue) -> StateValue<Db> {
 
 fn empty_map() -> StateValue<Db> {
     StateValue::Map(midnight_storage::storage::HashMap::new())
+}
+
+fn empty_checked_map() -> StateValue<Db, AlignedValueChecked> {
+    StateValue::Map(midnight_storage::storage::HashMap::new())
+}
+
+/// A `Field` cell holding zero (the reserved ledger fields).
+fn zero_field() -> StateValue<Db> {
+    data_cell(AlignedValue::from(
+        midnight_transient_crypto::curve::Fr::from(0u64),
+    ))
+}
+
+/// An empty `HistoricMerkleTree<16, …>`: the blank tree, slot 0 next, and
+/// the blank tree's root in the history.
+fn empty_anon_tree() -> Result<StateValue<Db>> {
+    let tree = MerkleTree::<(), Db>::blank(ANON_TREE_HEIGHT);
+    let root = tree
+        .root()
+        .ok_or_else(|| anyhow!("the blank Merkle tree has no root"))?;
+    let history = midnight_storage::storage::HashMap::new()
+        .insert(AlignedValue::from(root), StateValue::Null);
+    Ok(StateValue::Array(
+        vec![
+            StateValue::BoundedMerkleTree(tree),
+            data_cell(AlignedValue::from(0u64)),
+            StateValue::Map(history),
+        ]
+        .into(),
+    ))
 }
 
 fn one_entry(key: Bytes32, value: AlignedValue) -> StateValue<Db> {
@@ -818,22 +1062,38 @@ pub fn team_initial_state(g: &TeamGenesis) -> Result<StateValue<Db>> {
         data_cell(AlignedValue::from(0u64)),
     ];
     debug_assert_eq!(rest.len(), field::COUNT);
+    let mut anon = vec![
+        empty_anon_tree()?,
+        data_cell(AlignedValue::from(0u64)),
+        empty_map(),
+        empty_map(),
+        data_cell(AlignedValue::from(g.anon_daily_limit)),
+        data_cell(AlignedValue::from(0u64)),
+    ];
+    anon.resize_with(anon_field::COUNT, zero_field);
     Ok(StateValue::Array(
         vec![
             StateValue::Array(vec![data_cell(b32(&g.policy))].into()),
             StateValue::Array(rest.into()),
+            StateValue::Array(anon.into()),
         ]
         .into(),
     ))
 }
 
-/// The team contract as Metis deploys it: the initial state, the 11
+/// The team contract as Metis deploys it: the initial state, the 15
 /// operations with their compiled-in ZKIR v3 verifier keys, and an empty
 /// maintenance authority, so that, like the notary, nobody can ever change
 /// its rules (only the leads, through its own circuits).
 pub fn team_contract(g: &TeamGenesis) -> Result<ContractState<Db>> {
+    team_contract_with(g, &deployed_circuits(g))
+}
+
+/// [`team_contract`] with a given set of operations (the fixture scenario
+/// uses every circuit in one contract).
+pub fn team_contract_with(g: &TeamGenesis, circuits: &[Circuit]) -> Result<ContractState<Db>> {
     let mut operations = midnight_storage::storage::HashMap::new();
-    for c in Circuit::ALL {
+    for c in circuits.iter().copied() {
         operations = operations.insert(
             midnight_onchain_runtime::state::EntryPointBuf(c.name().as_bytes().to_vec()),
             ContractOperation::new(Some(c.verifier_key()?), None),
@@ -844,6 +1104,23 @@ pub fn team_contract(g: &TeamGenesis) -> Result<ContractState<Db>> {
         operations,
         ContractMaintenanceAuthority::new(),
     ))
+}
+
+/// The operations a team's contract gets. All 15 don't fit in a devnet
+/// block (2026-11-21: "would exhaust the block limits"), and the
+/// membership mode is fixed at creation, so a team gets only the circuits
+/// its mode uses: an anonymous team (daily limit above 0) the four
+/// anonymous ones instead of the three on-chain member ones.
+pub fn deployed_circuits(g: &TeamGenesis) -> Vec<Circuit> {
+    let anon = g.anon_daily_limit > 0;
+    Circuit::ALL
+        .into_iter()
+        .filter(|c| {
+            let member = matches!(c, Circuit::AddMember | Circuit::RemoveMember | Circuit::RotateMember);
+            let anonymous = matches!(c, Circuit::AddAnonMember | Circuit::RemoveAnonMember | Circuit::SetAnonLimit | Circuit::AnchorAnon);
+            if anon { !member } else { !anonymous }
+        })
+        .collect()
 }
 
 /// A deploy of a new team contract (random nonce), fees unpaid, and its

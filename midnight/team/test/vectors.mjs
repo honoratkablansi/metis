@@ -17,6 +17,11 @@ const pad32 = (s) => {
   return b;
 };
 const u8 = (n) => Uint8Array.of(Number(n));
+const u32le = (n) => {
+  const b = Buffer.alloc(4);
+  b.writeUInt32LE(Number(n));
+  return new Uint8Array(b);
+};
 const u64le = (n) => {
   const b = Buffer.alloc(8);
   b.writeBigUInt64LE(BigInt(n));
@@ -64,5 +69,17 @@ check('proposal_hash(remove_inactive, inactive=0x0102030405060708, notice=0xf1f2
   pureCircuits.proposal_hash(p2),
   sha256(pad32('metis:team:proposal'), u8(p2.kind), p2.a, p2.b, p2.c, u64le(p2.inactive_secs), u64le(p2.notice_secs), p2.nonce),
   'same layout');
+
+// Anonymous mode (§4.3).
+check('anon_leaf(0x01*32)', pureCircuits.anon_leaf(s1),
+  sha256(pad32('metis:team:anon-leaf'), s1), 'pad32("metis:team:anon-leaf") || secret');
+check('anon_nullifier(0x01*32, day=20833, k=0)', pureCircuits.anon_nullifier(s1, 20833n, 0n),
+  sha256(pad32('metis:team:anon-null'), s1, u32le(20833), u8(0)),
+  'pad32("metis:team:anon-null") || secret || day:u32-LE || k:u8');
+check('anon_nullifier(0x02*32, day=0x01020304, k=0xab)', pureCircuits.anon_nullifier(s2, 0x01020304n, 0xabn),
+  sha256(pad32('metis:team:anon-null'), s2, u32le(0x01020304), u8(0xab)), 'same layout');
+check('anon_limit_request(limit=5, seq=0x0102030405060708)', pureCircuits.anon_limit_request(5n, 0x0102030405060708n),
+  sha256(pad32('metis:team:anon-limit'), u8(5), u64le(0x0102030405060708n)),
+  'pad32("metis:team:anon-limit") || limit:u8 || seq:u64-LE');
 
 process.exit(failed ? 1 : 0);
