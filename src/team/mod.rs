@@ -13,11 +13,13 @@
 pub mod anchor;
 pub mod blob;
 pub mod carrier;
+pub mod chain;
 pub mod cli;
 pub mod contract;
 pub mod crypto;
 pub mod db;
 pub mod event;
+pub mod governance;
 pub mod identity;
 pub mod keystore;
 pub mod policy;
@@ -30,6 +32,8 @@ pub mod view;
 
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, feature = "native"))]
+mod devnet_tests;
 
 use anyhow::{Result, bail, ensure};
 

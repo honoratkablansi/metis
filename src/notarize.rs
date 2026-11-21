@@ -379,6 +379,24 @@ pub struct Endpoints {
     pub proof_server_url: String,
 }
 
+/// The indexer to read a team contract on `network_id` from: the Notarize
+/// settings' (with their overrides) when they're for that network, else the
+/// network's default. Needs no wallet.
+pub fn team_indexer_url(settings: &crate::settings::NotarizeSettings, network_id: &str) -> Result<String, NotaryError> {
+    let network = MidnightNetwork::ALL
+        .into_iter()
+        .find(|n| n.id() == network_id)
+        .ok_or_else(|| NotaryError::Config(format!("unknown network {network_id:?}")))?;
+    if settings.network == network {
+        let current = settings.current();
+        if let Some(url) = non_empty(current.indexer_url.as_deref()) {
+            return Ok(url.to_string());
+        }
+        return Ok(default_endpoints(network, non_empty(settings.blockfrost_token.as_deref()))?.indexer_url);
+    }
+    Ok(default_endpoints(network, None)?.indexer_url)
+}
+
 /// Built-in defaults. Preview's node and indexer were checked live on
 /// 2026-11-19; preprod's are unverified (it goes through Blockfrost).
 fn default_endpoints(
@@ -1305,6 +1323,30 @@ impl Notary {
             return Err(why);
         }
         each!(self, n => n.deploy())
+    }
+
+    /// Deploy a team contract (`docs/TEAMS.md` §3.3) from the Notarize
+    /// wallet. Returns its address. Native backend only.
+    #[cfg(feature = "native")]
+    pub fn team_deploy(&self, genesis: &crate::team::program::TeamGenesis) -> Result<String, NotaryError> {
+        match &self.0 {
+            Engine::Native(n) => n.team_deploy(genesis),
+            Engine::Sidecar(_) => Err(NotaryError::Config("Teams on Midnight need the built-in Notarize engine.".into())),
+        }
+    }
+
+    /// Call a team contract from the Notarize wallet (see
+    /// `native::team_call_synced`). Returns the transaction hash.
+    #[cfg(feature = "native")]
+    pub fn team_call(
+        &self,
+        address: [u8; 32],
+        build: &dyn Fn(u64, &crate::team::contract::TeamState) -> anyhow::Result<crate::team::program::Action>,
+    ) -> Result<String, NotaryError> {
+        match &self.0 {
+            Engine::Native(n) => n.team_call(address, build),
+            Engine::Sidecar(_) => Err(NotaryError::Config("Teams on Midnight need the built-in Notarize engine.".into())),
+        }
     }
 
     /// Stop (the sidecar is asked politely, killed after `grace`). Later

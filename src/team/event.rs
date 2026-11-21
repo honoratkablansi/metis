@@ -253,6 +253,10 @@ pub enum Body {
     },
     #[serde(rename = "notarized")]
     Notarized { task: String, proof: Value },
+    /// A member offers to become a lead: their chain id and next commitment
+    /// for this team's contract (computed with their recovery phrase).
+    #[serde(rename = "lead.offer")]
+    LeadOffer { chain_id: String, next: String },
 }
 
 impl Body {
@@ -274,6 +278,7 @@ impl Body {
             Body::Comment { .. } => "comment",
             Body::Attachment { .. } => "attachment",
             Body::Notarized { .. } => "notarized",
+            Body::LeadOffer { .. } => "lead.offer",
         }
     }
 

@@ -60,6 +60,10 @@ pub struct TeamUi {
     pub inputs: TeamInputs,
     /// Activity view filter: one team, or all.
     pub activity_team: Option<Id>,
+    /// The team contract's last state read from the chain, per team.
+    pub chain: HashMap<Id, crate::team::contract::TeamState>,
+    /// Share with Team: record the team on Midnight.
+    pub on_chain: bool,
 }
 
 impl TeamUi {
@@ -98,6 +102,8 @@ impl TeamUi {
                 folder: input("A shared folder, or a relay's https:// address", window, cx),
             },
             activity_team: None,
+            chain: HashMap::new(),
+            on_chain: true,
         }
     }
 
@@ -217,7 +223,19 @@ impl Workspace {
         }
         let prepared = (|| -> anyhow::Result<_> {
             let row = self.store.team(team)?.ok_or_else(|| anyhow::anyhow!("no such team"))?;
-            let facts = session::local_facts(&self.store, &row)?;
+            let membership = session::local_facts(&self.store, &row)?.membership;
+            // The leads come from the team contract when there is one.
+            let facts = match self.teams.chain.get(&team) {
+                Some(st) => crate::team::chain::facts(&row.uuid, membership, st),
+                None => session::local_facts(&self.store, &row)?,
+            };
+            let chain_source = if row.contract_address.is_empty() {
+                None
+            } else {
+                let settings = cx.global::<crate::settings::Settings>().notarize.clone();
+                Some((crate::notarize::team_indexer_url(&settings, &row.network)?, row.contract_address.clone()))
+            };
+            let uuid = row.uuid.clone();
             let mut s = Session::open(&mut self.store, team, &me)?;
             s.prepare(&facts)?;
             let outgoing = s.outgoing()?;
@@ -243,9 +261,9 @@ impl Workspace {
                     .collect(),
                 _ => vec![],
             };
-            Ok((facts, outgoing, carrier, access))
+            Ok((facts, outgoing, carrier, access, chain_source, uuid, membership))
         })();
-        let (facts, outgoing, carrier, access) = match prepared {
+        let (facts, outgoing, carrier, access, chain_source, uuid, membership) = match prepared {
             Ok(p) => p,
             Err(e) => {
                 self.teams.syncing.remove(&team);
@@ -266,13 +284,25 @@ impl Workspace {
                 published.push(raw);
             }
             let fetched = c.fetch_new()?;
-            anyhow::Ok((published, fetched))
+            drop(c);
+            let state = match chain_source {
+                Some((url, address)) => Some(read_team_state(&url, &address)?),
+                None => None,
+            };
+            anyhow::Ok((published, fetched, state))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.teams.syncing.remove(&team);
-                let applied = result.and_then(|(published, fetched)| {
+                let applied = result.and_then(|(published, fetched, state)| {
+                    let facts = match &state {
+                        Some(st) => crate::team::chain::facts(&uuid, membership, st),
+                        None => facts,
+                    };
+                    if let Some(st) = state {
+                        this.teams.chain.insert(team, st);
+                    }
                     let mut s = Session::open(&mut this.store, team, &me)?;
                     s.mark_published(&published)?;
                     s.ingest(fetched, &facts)
@@ -437,13 +467,83 @@ impl Workspace {
         };
         let name = self.store.project(project).map(|p| p.name.clone()).unwrap_or_default();
         let my_name = self.store.team_identity().ok().flatten().map(|(_, _, n)| n).unwrap_or_default();
-        match session::create_team(&mut self.store, &me, &my_name, project, &name, carrier) {
-            Ok(team) => {
-                self.modal = Some(Modal::TeamSettings(team));
-                self.show_message(format!("“{name}” is now a team project. Invite people from Team Settings."), cx);
-                self.team_sync(team, cx);
-            }
-            Err(e) => self.show_error(e, cx),
+        // On Midnight: the phrase gives the commitment to our next key.
+        let chain = if self.teams.on_chain {
+            let Some(notary) = self.notarize.notary.clone() else {
+                return self.show_message("Turn on Notarize (Preferences → Accounts → Midnight) to record the team on Midnight, or switch that off.", cx);
+            };
+            let phrase = self.teams.inputs.phrase.read(cx).value().trim().to_string();
+            let root = match crate::team::identity::IdentityRoot::from_phrase(&phrase) {
+                Ok(r) if r.id() == me.id => r,
+                Ok(_) => return self.show_message("That recovery phrase belongs to another identity.", cx),
+                Err(e) => return self.show_error(e, cx),
+            };
+            Some((notary, root))
+        } else {
+            None
+        };
+        let team = match session::create_team(&mut self.store, &me, &my_name, project, &name, carrier.clone()) {
+            Ok(t) => t,
+            Err(e) => return self.show_error(e, cx),
+        };
+        self.modal = Some(Modal::TeamSettings(team));
+        let Some((notary, root)) = chain else {
+            self.show_message(format!("“{name}” is now a team project. Invite people from Team Settings."), cx);
+            self.team_sync(team, cx);
+            return cx.notify();
+        };
+        #[cfg(feature = "native")]
+        {
+            let prepared = (|| -> anyhow::Result<_> {
+                let row = self.store.team(team)?.ok_or_else(|| anyhow::anyhow!("no such team"))?;
+                let uuid = uuid::Uuid::parse_str(&row.uuid)?;
+                let transport = crate::team::policy::Transport {
+                    carrier: if carrier.get("relay").is_some() { "relay".into() } else { "folder".into() },
+                    folder: carrier.get("folder").and_then(|v| v.as_str()).map(String::from),
+                    relay: carrier.get("relay").and_then(|v| v.as_str()).map(String::from),
+                };
+                let policy = crate::team::policy::Policy::new(&row.uuid, &name, &me.id, transport);
+                policy.validate()?;
+                let generation = me.key_log.current_generation();
+                let ids = crate::team::chain::ids_from_root(&root, generation, &uuid, crate::team::chain::ChainRole::Lead);
+                let genesis = crate::team::program::TeamGenesis {
+                    policy: policy.hash(),
+                    first_lead: ids.id,
+                    first_next: ids.next,
+                    first_identity: me.id,
+                    payer: crate::team::chain::payer_chain_id(&me, &uuid)?,
+                    inactive_secs: policy.inactive_secs(),
+                    notice_secs: policy.notice_secs(),
+                };
+                self.store.set_team_policy(team, &policy.to_bytes(), &policy.hash())?;
+                Ok(genesis)
+            })();
+            let genesis = match prepared {
+                Ok(g) => g,
+                Err(e) => return self.show_error(e, cx),
+            };
+            let network = notary.config().network.id().to_string();
+            self.show_message(format!("Recording “{name}” on Midnight… This takes a minute and a small DUST fee."), cx);
+            let task = cx.background_executor().spawn(async move { notary.team_deploy(&genesis) });
+            cx.spawn(async move |this, cx| {
+                let result = task.await;
+                let _ = this.update(cx, |this, cx| match result {
+                    Ok(address) => {
+                        if let Err(e) = this.store.set_team_chain(team, &network, &address) {
+                            return this.show_error(e, cx);
+                        }
+                        this.show_message(format!("“{name}” is recorded on Midnight. Invite people from Team Settings."), cx);
+                        this.team_sync(team, cx);
+                    }
+                    Err(e) => this.show_error(anyhow::anyhow!("recording the team on Midnight failed: {e}"), cx),
+                });
+            })
+            .detach();
+        }
+        #[cfg(not(feature = "native"))]
+        {
+            let _ = (notary, root);
+            self.show_message("This build of Metis can't record teams on Midnight.", cx);
         }
         cx.notify();
     }
@@ -917,6 +1017,7 @@ impl Workspace {
 
     pub fn render_team_create(&mut self, project: Id, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx).clone();
+        let on_chain = self.teams.on_chain;
         let name = self.store.project(project).map(|p| p.name.clone()).unwrap_or_default();
         self.dialog_frame("team-create", 520., cx)
             .child(self.dialog_header("Share with Team", "team-create-x", cx))
@@ -958,7 +1059,32 @@ impl Workspace {
                     )
                     .child(div().text_xs().text_color(t.text_muted).child(
                         "A shared folder (Syncthing, Nextcloud, Dropbox, a network share) needs no server: each person writes only their own files, all encrypted. A relay (metis relay, run by anyone on your team) delivers updates within seconds; it stores them encrypted and can't read them.",
-                    )),
+                    ))
+                    .child(
+                        pref_row(
+                            "team-onchain",
+                            "Record on Midnight",
+                            Some("The leads and the team's rules go in a team contract: changes need every lead's approval, and your team can check them. Costs a small DUST fee from your Notarize wallet. Only hashes are public."),
+                            crate::ui::switch("team-onchain-switch", on_chain, cx),
+                            cx,
+                        )
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.teams.on_chain = !this.teams.on_chain;
+                            cx.notify();
+                        })),
+                    )
+                    .when(on_chain, |d| {
+                        d.child(div().text_xs().child(
+                            "Your recovery phrase, once: Metis records a commitment to your next key, so only you can ever replace your key on-chain.",
+                        ))
+                        .child(Input::new(&self.teams.inputs.phrase))
+                        .when(self.notarize.notary.is_none(), |d| {
+                            d.child(div().text_xs().text_color(t.danger).child(
+                                "Notarize is off: turn it on in Preferences → Accounts → Midnight first.",
+                            ))
+                        })
+                    }),
             )
             .child(
                 div().flex().justify_end().gap(px(8.)).p(px(16.)).child(
@@ -1603,6 +1729,20 @@ fn human_size(n: u64) -> String {
         1024..1_048_576 => format!("{:.0} KB", n as f64 / 1024.),
         _ => format!("{:.1} MB", n as f64 / 1_048_576.),
     }
+}
+
+/// Read a team contract's state through an indexer (no wallet needed).
+#[cfg(feature = "native")]
+fn read_team_state(indexer_url: &str, address: &str) -> anyhow::Result<crate::team::contract::TeamState> {
+    let bytes = crate::native::chain::Indexer::new(indexer_url)?
+        .contract_state(address)?
+        .ok_or_else(|| anyhow::anyhow!("the indexer knows no team contract at {address}"))?;
+    crate::team::contract::TeamState::decode(&bytes)
+}
+
+#[cfg(not(feature = "native"))]
+fn read_team_state(_: &str, _: &str) -> anyhow::Result<crate::team::contract::TeamState> {
+    anyhow::bail!("this build of Metis can't read team contracts")
 }
 
 /// Write a file only its owner can read (an invite is a secret until used).

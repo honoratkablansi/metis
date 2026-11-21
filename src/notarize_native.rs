@@ -243,6 +243,35 @@ impl NativeNotary {
         )
     }
 
+    /// Deploy a team contract and wait until the indexer knows it.
+    pub fn team_deploy(&self, genesis: &crate::team::program::TeamGenesis) -> Result<String, NotaryError> {
+        let _one_at_a_time = lock(&self.sending);
+        self.send(
+            "team deploy",
+            |s, hooks| native::team_deploy_synced(s, &self.endpoints, genesis, hooks).map(|d| d.address),
+            |_| {},
+        )
+    }
+
+    /// Call a team contract and wait for its block. Returns the tx hash.
+    pub fn team_call(
+        &self,
+        address: [u8; 32],
+        build: &dyn Fn(u64, &crate::team::contract::TeamState) -> anyhow::Result<crate::team::program::Action>,
+    ) -> Result<String, NotaryError> {
+        let _one_at_a_time = lock(&self.sending);
+        self.send(
+            "team call",
+            |s, hooks| native::team_call_synced(s, &self.endpoints, address, build, hooks).map(|l| l.tx_hash),
+            |_| {},
+        )
+    }
+
+    /// The endpoints, for reading team contracts.
+    pub fn endpoints(&self) -> &native::Endpoints {
+        &self.endpoints
+    }
+
     pub fn notarize(&self, commitment: &[u8; 32]) -> Result<NotarizeOutcome, NotaryError> {
         let _one_at_a_time = lock(&self.sending);
         let contract = self.config.contract_address.as_deref().ok_or_else(|| {

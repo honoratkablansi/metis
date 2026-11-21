@@ -837,6 +837,84 @@ pub fn deploy_synced(
     Ok(Deployed { address, landed })
 }
 
+/// Deploy a team contract (`docs/TEAMS.md` §3.3) from a synced wallet and
+/// wait until the indexer knows it and its state decodes as one.
+pub fn team_deploy_synced(
+    s: &Snapshot,
+    endpoints: &Endpoints,
+    genesis: &crate::team::program::TeamGenesis,
+    hooks: &mut Hooks<'_>,
+) -> Result<Deployed> {
+    let mut rng = StdRng::from_entropy();
+    let ttl = s.now + s.params.global_ttl;
+    let (stx, address) = crate::team::program::deploy(&mut rng, &endpoints.network_id, genesis, ttl)?;
+    let address = to_hex(&address.0.0);
+    (hooks.report)(Progress { step: None, line: &format!("deploying a team contract at {address}") });
+    let landed = send(&stx, s, endpoints, &mut tx::unsigned, Timings::default(), 5, hooks)?.succeeded()?;
+    let state = wait_for_contract(endpoints, &address)?;
+    crate::team::contract::TeamState::decode(&state).context("the deployed contract isn't a team contract")?;
+    Ok(Deployed { address, landed })
+}
+
+/// A team contract's current state from the indexer.
+pub fn wait_for_contract(endpoints: &Endpoints, address: &str) -> Result<Vec<u8>> {
+    let indexer = endpoints.indexer()?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(state) = indexer.contract_state(address)? {
+            return Ok(state);
+        }
+        if Instant::now() > deadline {
+            bail!(Failure::NoContract { address: address.to_string() });
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// Call the team contract at `address` from a synced wallet. `build` makes
+/// the action from the chain's current time (seconds, the tip's) and the
+/// contract's current state, so `now` arguments and branch choices match
+/// what the chain will see.
+pub fn team_call_synced(
+    s: &Snapshot,
+    endpoints: &Endpoints,
+    address: [u8; 32],
+    build: &dyn Fn(u64, &crate::team::contract::TeamState) -> Result<crate::team::program::Action>,
+    hooks: &mut Hooks<'_>,
+) -> Result<Landed> {
+    let indexer = endpoints.indexer()?;
+    let hex = to_hex(&address);
+    let bytes = indexer.contract_state(&hex)?.ok_or_else(|| anyhow!(Failure::NoContract { address: hex.clone() }))?;
+    let state = tx::decode_contract_state(&bytes)?;
+    let team = crate::team::contract::TeamState::from_data(state.data.get_ref())?;
+    let now = s.now.to_secs();
+    let action = build(now, &team)?;
+    (hooks.report)(Progress { step: None, line: &format!("team contract {hex}: {}", action.circuit().name()) });
+    let call = crate::team::program::team_call(&team, &action, now)?;
+    let mut rng = StdRng::from_entropy();
+    let ttl = s.now + s.params.global_ttl;
+    let stx = crate::team::program::call_tx(&mut rng, &endpoints.network_id, &s.params, ContractAddress(HashOutput(address)), &state, call, ttl)?;
+    // The size estimate before proving comes out about 2.7% low for team
+    // calls (devnet, 2026-11-21), which cost a second proof every time:
+    // pay 3% more up front.
+    send(&stx, s, endpoints, &mut tx::unsigned, Timings::default(), 30, hooks)?.succeeded()
+}
+
+/// [`team_deploy_synced`] from a dev config.
+pub fn team_deploy(config: &Config, genesis: &crate::team::program::TeamGenesis, say: impl FnMut(&str)) -> Result<Deployed> {
+    config_send(config, say, |s, hooks| team_deploy_synced(s, &config.endpoints, genesis, hooks))
+}
+
+/// [`team_call_synced`] from a dev config.
+pub fn team_call(
+    config: &Config,
+    address: [u8; 32],
+    build: &dyn Fn(u64, &crate::team::contract::TeamState) -> Result<crate::team::program::Action>,
+    say: impl FnMut(&str),
+) -> Result<Landed> {
+    config_send(config, say, |s, hooks| team_call_synced(s, &config.endpoints, address, build, hooks))
+}
+
 /// Send NIGHT, for `--native --transfer`.
 pub fn transfer(
     config: &Config,
