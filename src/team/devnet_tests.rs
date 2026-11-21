@@ -144,3 +144,140 @@ fn devnet_team_contract() -> Result<()> {
     eprintln!("   done: {address}");
     Ok(())
 }
+
+/// The app's layer on the chain: identities, per-team ids, facts from the
+/// contract, a chain-mode member, anchoring with receipts.
+#[test]
+#[ignore]
+fn devnet_team_session() -> Result<()> {
+    use std::collections::BTreeSet;
+
+    use crate::store::NewItem;
+    use crate::team::carrier::FolderCarrier;
+    use crate::team::chain::{self, ChainRole};
+    use crate::team::event::{Body, ChainIds};
+    use crate::team::identity::IdentityRoot;
+    use crate::team::keystore::MemoryKeyStore;
+    use crate::team::session::{self, Session};
+    use crate::team::verify::{Membership, Role};
+    use crate::team::Identity;
+    use serde_json::json;
+
+    let cfg = config();
+    let shared = std::env::temp_dir().join(format!("metis-devnet-team-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&shared)?;
+    let lead_root = IdentityRoot::generate()?;
+    let lead = Identity::restore(&lead_root.phrase(), 0, &MemoryKeyStore::default())?;
+    let member_root = IdentityRoot::generate()?;
+    let member = Identity::restore(&member_root.phrase(), 0, &MemoryKeyStore::default())?;
+
+    let mut ls = crate::store::tests::store();
+    let project = ls.add_project("Launch", "", "blue")?;
+    let carrier = json!({"folder": shared.display().to_string()});
+    let team = session::create_team(&mut ls, &lead, "Lea", project, "Launch", carrier.clone())?;
+    let uuid_s = ls.team(team)?.unwrap().uuid;
+    let uuid = uuid::Uuid::parse_str(&uuid_s)?;
+    let mut config = ls.team_config(team)?;
+    config["membership"] = json!("chain");
+    ls.set_team_config(team, &config)?;
+
+    eprintln!("1. deploy with the lead's per-team ids");
+    let mut policy = crate::team::policy::Policy::new(&uuid_s, "Launch", &lead.id, crate::team::policy::Transport {
+        carrier: "folder".into(),
+        folder: Some(shared.display().to_string()),
+        relay: None,
+    });
+    policy.membership = crate::team::policy::MembershipMode::Chain;
+    let ids = chain::ids_from_root(&lead_root, 0, &uuid, ChainRole::Lead);
+    let payer_secret = chain::payer_secret(&lead, &uuid)?;
+    let genesis = TeamGenesis {
+        policy: policy.hash(),
+        first_lead: ids.id,
+        first_next: ids.next,
+        first_identity: lead.id,
+        payer: payer_id(&payer_secret),
+        inactive_secs: policy.inactive_secs(),
+        notice_secs: policy.notice_secs(),
+    };
+    let address = native::team_deploy(&cfg, &genesis, say)?.address;
+    let addr = crate::notary::from_hex32(&address)?;
+    ls.set_team_chain(team, "undeployed", &address)?;
+    ls.set_team_policy(team, &policy.to_bytes(), &policy.hash())?;
+    let st = state(&cfg, &address)?;
+    let facts = chain::facts(&uuid_s, Membership::Chain, &st);
+    assert_eq!(facts.leads, BTreeSet::from([lead.id]), "leads come from the chain");
+    assert_eq!(chain::my_generation(&lead, &uuid, &st, ChainRole::Lead), Some(0));
+
+    eprintln!("2. a member joins with their member ids");
+    ls.add_item(NewItem { project_id: project, section_id: None, parent_id: None, content: "Spec", priority: 4, due: None, due_time: None, labels: &[], at_start: false })?;
+    let mut lc = FolderCarrier::new(&shared, &uuid_s)?;
+    Session::open(&mut ls, team, &lead)?.sync(&mut lc, &facts)?;
+    let inv = session::invite(&mut ls, team, carrier)?;
+    assert_eq!(inv.membership, "chain");
+    let mut ms = crate::store::tests::store();
+    let mids = chain::ids_from_root(&member_root, 0, &uuid, ChainRole::Member);
+    let mteam = session::join_with(&mut ms, &member, "Max", &inv, Some(ChainIds { id: crate::team::crypto::to_hex(&mids.id), next: crate::team::crypto::to_hex(&mids.next) }))?;
+    let mut mc = FolderCarrier::new(&shared, &uuid_s)?;
+    Session::open(&mut ms, mteam, &member)?.sync(&mut mc, &facts)?;
+    let out = Session::open(&mut ls, team, &lead)?.sync(&mut lc, &facts)?;
+    let got = out.join_chain_ids.get(&member.id).expect("ids in the join request").clone();
+    assert_eq!(got.id, crate::team::crypto::to_hex(&mids.id));
+
+    eprintln!("3. the lead accepts: certify + key, and add_member on-chain");
+    Session::open(&mut ls, team, &lead)?.accept(&facts, &member.id, "Max")?;
+    let lead_secret = chain::secret_of(&lead, 0, &uuid).unwrap();
+    let (mid, mnext) = (mids.id, mids.next);
+    let member_identity = member.id;
+    native::team_call(&cfg, addr, &move |_, _| Ok(Action::AddMember { id: mid, next: mnext, identity: member_identity, lead_secret }), say)?;
+    let st = settle(&cfg, &address, |s| s.members.contains_key(&mids.id))?;
+    let facts = chain::facts(&uuid_s, Membership::Chain, &st);
+    assert!(facts.chain_members.contains(&member.id));
+    Session::open(&mut ls, team, &lead)?.sync(&mut lc, &facts)?;
+    let out = Session::open(&mut ms, mteam, &member)?.sync(&mut mc, &facts)?;
+    let task = out.view.tasks.keys().next().expect("the task reached the member").clone();
+    {
+        let mut s = Session::open(&mut ms, mteam, &member)?;
+        s.commit(&task)?;
+        s.sync(&mut mc, &facts)?;
+    }
+    let out = Session::open(&mut ls, team, &lead)?.sync(&mut lc, &facts)?;
+    assert_eq!(out.view.tasks[&task].committed, Some(member.id));
+    assert_eq!(out.view.people[&member.id].role, Role::Member);
+
+    eprintln!("4. the payer anchors the batch and posts receipts");
+    let pending = crate::team::anchor::unanchored(&out.view, &st, &policy);
+    assert!(!pending.is_empty(), "governance and commitments are anchored");
+    let batch: Vec<_> = pending.iter().map(|(id, _)| *id).collect();
+    let root = crate::team::anchor::root(&batch)?;
+    let landed = native::team_call(&cfg, addr, &move |_, _| Ok(Action::AnchorBatch { root, payer_secret }), say)?;
+    let st = settle(&cfg, &address, |s| s.anchors.contains(&root))?;
+    Session::open(&mut ls, team, &lead)?.append(
+        &Body::AnchorReceipts {
+            tx_hash: landed.tx_hash,
+            block_height: landed.block_height,
+            block_time_ms: landed.block_time_ms,
+            receipts: crate::team::anchor::receipts(&batch)?,
+        },
+        None,
+    )?;
+    Session::open(&mut ls, team, &lead)?.sync(&mut lc, &facts)?;
+    let out = Session::open(&mut ms, mteam, &member)?.sync(&mut mc, &facts)?;
+    let anchored = crate::team::anchor::verified(&out.view, &st);
+    assert_eq!(anchored.len(), batch.len(), "the member verifies every receipt against the chain");
+    assert!(crate::team::anchor::unanchored(&out.view, &st, &policy).is_empty());
+
+    eprintln!("5. removal: remove_member on-chain; the member's new events stop counting");
+    native::team_call(&cfg, addr, &move |_, _| Ok(Action::RemoveMember { id: mid, lead_secret }), say)?;
+    let st = settle(&cfg, &address, |s| !s.members.contains_key(&mids.id))?;
+    let facts = chain::facts(&uuid_s, Membership::Chain, &st);
+    {
+        let mut s = Session::open(&mut ms, mteam, &member)?;
+        s.comment(&task, "still here?", None)?;
+        s.sync(&mut mc, &facts)?;
+    }
+    let out = Session::open(&mut ls, team, &lead)?.sync(&mut lc, &facts)?;
+    assert!(out.view.pending + out.view.rejected >= 1, "not a member on-chain any more");
+    std::fs::remove_dir_all(&shared)?;
+    eprintln!("   done: {address}");
+    Ok(())
+}
