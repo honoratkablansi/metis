@@ -1,0 +1,20 @@
+{
+  "name": "metis-habit-contract-spike",
+  "version": "0.1.0",
+  "private": true,
+  "description": "H6 spike: execution tests and proving benchmark for midnight/habit/habit.compact",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test test/habit.test.mjs && HABIT_VARIANT=habit_poseidon node --test test/habit.test.mjs",
+    "bench": "node test/bench.mjs"
+  },
+  "dependencies": {
+    "@midnight-ntwrk/compact-runtime": "0.21.0",
+    "@midnightntwrk/ledger-v9": "1.0.2",
+    "@midnightntwrk/zkir-v3": "^3.2.1"
+  }
+}

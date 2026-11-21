@@ -1,0 +1,3 @@
+node_modules/
+managed/*/keys/*.prover
+managed/.check-*

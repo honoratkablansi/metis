@@ -1,0 +1,99 @@
+{
+  "manifest-version": "1",
+  "compiler-version": "0.36.1",
+  "compiler-commit": "7fa3a117c5e7efe9d2c51da04263e5f0b3509144",
+  "language-version": "0.28.0",
+  "runtime-version": "0.21.0",
+  "compiler": {
+    "type": "directory",
+    "contract-info.json": {
+      "type": "file",
+      "size": 6960,
+      "hash": "ce5dc142f96214fc895061c85857e4e9305f66913cf5eef8d8bc599b3092a0d3"
+    }
+  },
+  "contract": {
+    "type": "directory",
+    "index.d.ts": {
+      "type": "file",
+      "size": 4778,
+      "hash": "213b9f2f9f5b036ffec1f4e416a7fab344552692369fbf1ed14072c752c7e2b8"
+    },
+    "index.js": {
+      "type": "file",
+      "size": 67225,
+      "hash": "7a1cfe73911d80f7be088d18c0d47ea07a933910a590844cc7cc6c5e7055e49e"
+    },
+    "index.js.map": {
+      "type": "file",
+      "size": 4111,
+      "hash": "d96cf48904d2c4f5c57a66bc0eb5bec1f477217af002b7d62335e7b43ed332f5"
+    }
+  },
+  "zkir": {
+    "type": "directory",
+    "seal.bzkir": {
+      "type": "file",
+      "size": 1321,
+      "hash": "da5a436124eb1fa5f3e02db1f7fc1c6cfb1244e0298f8ec079f629f20a9dc37c"
+    },
+    "seal.zkir": {
+      "type": "file",
+      "size": 5038,
+      "hash": "74fe3d39a289809c39520b7ad4c2f5e54bf0d245f7264bb0cf898a6fd59becf0"
+    },
+    "streak4.bzkir": {
+      "type": "file",
+      "size": 19156,
+      "hash": "a4da0771e2ce9966a6d8dcbdb2fe6a3162a2bd2da43eb1d72f3cee77a604610b"
+    },
+    "streak4.zkir": {
+      "type": "file",
+      "size": 62980,
+      "hash": "145f75ae526a99cbd03bdd6c9652ce8c52b1134f8c939c8645bacc4916851733"
+    },
+    "streak8.bzkir": {
+      "type": "file",
+      "size": 37674,
+      "hash": "21ddf0d3da164232cd0117d1f04155683e8be0bb55bfe799b6e53f39304eaa30"
+    },
+    "streak8.zkir": {
+      "type": "file",
+      "size": 122466,
+      "hash": "e2e1c951ae6af694428b680940d11d1e205bd815ac76ac153903ea05e49399cd"
+    }
+  },
+  "keys": {
+    "type": "directory",
+    "seal.prover": {
+      "type": "file",
+      "size": 11277881,
+      "hash": "83e207d411779cc941cfa596ac85837f0f4523aac6b5a07e95a3dbf71ad7368a"
+    },
+    "seal.verifier": {
+      "type": "file",
+      "size": 2121,
+      "hash": "79648ede29db41c35d965c2c6d34532ca6a5e726a0c5d5b7c2b75174c63536d0"
+    },
+    "streak4.prover": {
+      "type": "file",
+      "size": 45112294,
+      "hash": "4602c80a98db929ced108f63785092c3ba4b50b03e3974c2e2ca6e3afbc7d7ec"
+    },
+    "streak4.verifier": {
+      "type": "file",
+      "size": 2121,
+      "hash": "1939edc6c439d63fa04cd76088eab855d80837d2049fc8fd1fe343e217b32dc1"
+    },
+    "streak8.prover": {
+      "type": "file",
+      "size": 90219580,
+      "hash": "8efe47aafacbed5fac8fe625a1635d8825a9474660ad5ff547f0114679b1e76d"
+    },
+    "streak8.verifier": {
+      "type": "file",
+      "size": 2121,
+      "hash": "a6df0efbea38a851f6d25323f4aedc8e6ba87075d945b69ee186591d4b7792a1"
+    }
+  }
+}
