@@ -22,6 +22,7 @@ use midnight_zswap::prove::ZswapResolver;
 use rand::rngs::StdRng;
 
 use super::Failure;
+use crate::team::program::Circuit;
 
 /// The circuit the notary contract's `notarize` entry point is proven with,
 /// as compiled into `midnight/contract/managed/notary` (and embedded here).
@@ -36,8 +37,9 @@ pub const NOTARIZE_IR: &[u8] =
 /// Built-in Zswap and DUST keys and the public parameters come from
 /// Midnight's parameter cache (`$MIDNIGHT_PP`, else `~/.cache/midnight/zk-params`),
 /// fetched from <https://srs.midnight.network/> when missing and checked
-/// against the SHA-256 hashes pinned in the ledger crates. The contract's
-/// keys are compiled in.
+/// against the SHA-256 hashes pinned in the ledger crates. The notary's keys
+/// are compiled in; the team contract's prover keys come from
+/// [`super::team_keys`].
 pub struct Keys {
     zswap: ZswapResolver,
     dust: DustResolver,
@@ -102,6 +104,17 @@ impl Resolver for Keys {
                 ir_source: NOTARIZE_IR.to_vec(),
             }));
         }
+        // The team contract's circuits: verifier key and IR built in, the
+        // prover key fetched on first use and checked against its pin.
+        if let Some(circuit) = Circuit::from_name(&key.0) {
+            let prover_key =
+                super::team_keys::load(circuit.name()).map_err(std::io::Error::other)?;
+            return Ok(Some(ProvingKeyMaterial {
+                prover_key,
+                verifier_key: circuit.verifier().to_vec(),
+                ir_source: circuit.ir().to_vec(),
+            }));
+        }
         if let Some(found) = self.zswap.resolve_key(key.clone()).await? {
             return Ok(Some(found));
         }
@@ -128,6 +141,12 @@ enum Ir {
 
 impl Prover<'_> {
     async fn ir(&self, key: &KeyLocation) -> Result<Ir> {
+        // Built in: no need to load the team circuit's prover key for it.
+        if let Some(circuit) = Circuit::from_name(&key.0) {
+            return tagged_deserialize::<zkir_v3::IrSource>(circuit.ir())
+                .map(Ir::V3)
+                .map_err(|e| anyhow!("the built-in '{}' circuit doesn't decode: {e}", key.0));
+        }
         let material = self
             .keys
             .resolve_key(key.clone())

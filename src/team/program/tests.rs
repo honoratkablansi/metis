@@ -647,3 +647,34 @@ fn deploy_shape_and_address() {
         .contains("no `propose` entry point")
     );
 }
+
+/// Proves real calls in-process with the team prover keys, through the
+/// app's prover and key resolver: the smallest circuit and the largest.
+/// Run with the keys at hand:
+/// `METIS_TEAM_KEYS_DIR=midnight/team/managed/team/keys cargo test --bin metis proves_team_calls -- --ignored`.
+#[test]
+#[ignore = "needs the team prover keys (METIS_TEAM_KEYS_DIR, else a download) and the ZK parameters"]
+fn proves_team_calls() {
+    let f = fixture();
+    let keys = crate::native::prover::Keys::new().unwrap();
+    for name in [
+        "anchor_batch by the new payer",
+        "add_lead I (6 leads): adopt",
+    ] {
+        let (data, st, action, time) = call_for(&f, name);
+        let call = team_call(&st, &action, time).unwrap();
+        let stx = transaction(&f, &data, call).unwrap();
+        let mut rng = StdRng::seed_from_u64(11);
+        let sealed = crate::native::tx::prove(
+            &midnight_ledger_v9::structure::Transaction::Standard(stx),
+            &keys,
+            &INITIAL_PARAMETERS,
+            &mut rng,
+        );
+        assert!(
+            sealed.is_ok(),
+            "{name}: {:#}",
+            sealed.err().map(|e| e.to_string()).unwrap_or_default()
+        );
+    }
+}

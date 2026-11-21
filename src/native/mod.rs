@@ -24,6 +24,7 @@ pub mod keys;
 pub mod night;
 pub mod persist;
 pub mod prover;
+pub mod team_keys;
 pub mod tx;
 
 use std::time::{Duration, Instant};
