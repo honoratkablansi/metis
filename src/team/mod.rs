@@ -25,6 +25,12 @@ pub mod keystore;
 pub mod policy;
 #[cfg(feature = "native")]
 pub mod program;
+/// Without the native engine there are no contract calls; the action type
+/// still exists so the app compiles.
+#[cfg(not(feature = "native"))]
+pub mod program {
+    pub use super::contract::Action;
+}
 pub mod relay;
 pub mod session;
 pub mod verify;

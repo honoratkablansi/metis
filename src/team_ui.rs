@@ -73,8 +73,10 @@ pub struct TeamUi {
     /// A team contract call is running, per team.
     pub chain_busy: HashSet<Id>,
     /// Anchoring in progress (fee payer), per team.
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
     anchoring: HashSet<Id>,
     /// Fee requests being paid (fee payer).
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
     sponsoring: HashSet<crate::team::event::EventId>,
     /// Share with Team: `roster` or `chain`.
     pub draft_membership: &'static str,

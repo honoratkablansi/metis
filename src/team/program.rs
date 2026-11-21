@@ -107,58 +107,7 @@ impl Circuit {
 
 // ----- what a call does ------------------------------------------------------------
 
-/// One call of the team contract, with the secrets its witnesses return.
-#[derive(Clone, Debug)]
-pub enum Action {
-    /// `propose(p, now)`, as the lead holding `lead_secret`.
-    Propose {
-        proposal: Proposal,
-        now: u64,
-        lead_secret: Bytes32,
-    },
-    /// `approve(p, now)`.
-    Approve {
-        proposal: Proposal,
-        now: u64,
-        lead_secret: Bytes32,
-    },
-    /// `adopt(p)`: anyone, once every lead approved.
-    Adopt { proposal: Proposal },
-    /// `adopt_inactive_start(p, now)`: anyone.
-    AdoptInactiveStart { proposal: Proposal, now: u64 },
-    /// `adopt_inactive_finish(p)`: anyone.
-    AdoptInactiveFinish { proposal: Proposal },
-    /// `check_in(now)`.
-    CheckIn { now: u64, lead_secret: Bytes32 },
-    /// `rotate_lead(old_id, new_id, new_next)` with the next secret.
-    RotateLead {
-        old_id: Bytes32,
-        new_id: Bytes32,
-        new_next: Bytes32,
-        next_secret: Bytes32,
-    },
-    /// `rotate_member(old_id, new_id, new_next)` with the next secret.
-    RotateMember {
-        old_id: Bytes32,
-        new_id: Bytes32,
-        new_next: Bytes32,
-        next_secret: Bytes32,
-    },
-    /// `add_member(id, next, identity)`, by any lead.
-    AddMember {
-        id: Bytes32,
-        next: Bytes32,
-        identity: Bytes32,
-        lead_secret: Bytes32,
-    },
-    /// `remove_member(id)`, by any lead.
-    RemoveMember { id: Bytes32, lead_secret: Bytes32 },
-    /// `anchor_batch(root)`, by the fee payer.
-    AnchorBatch {
-        root: Bytes32,
-        payer_secret: Bytes32,
-    },
-}
+pub use super::contract::Action;
 
 impl Action {
     pub fn circuit(&self) -> Circuit {
