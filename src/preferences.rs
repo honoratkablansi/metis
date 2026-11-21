@@ -1284,6 +1284,7 @@ impl Workspace {
             Modal::TeamLeadOffer(team) => (self.render_team_lead_offer(team, cx), false),
             Modal::Habit(id) => (self.render_habit_dialog(id, cx), true),
             Modal::DeleteHabit(id) => (self.render_delete_habit(id, cx), false),
+            Modal::SealWeek(start) => (self.render_seal_dialog(start, cx), false),
         };
         Some(
             div()

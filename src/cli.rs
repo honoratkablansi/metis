@@ -1178,9 +1178,28 @@ fn native_command(args: &[String], usage: &str) -> i32 {
             }
         };
     }
-    let Some(target) = parse_target(args) else {
-        eprintln!("{usage}");
-        return 2;
+    let target = match flag_value(args, "--habit-week") {
+        // A week of habits (docs/HABITS.md §9.1); `--habit <id>` picks the
+        // habit whose proof is written.
+        Some(Some(week)) => {
+            let Ok(start) = chrono::NaiveDate::parse_from_str(week, "%Y-%m-%d") else {
+                eprintln!("metis: --habit-week takes YYYY-MM-DD");
+                return 2;
+            };
+            let habit = flag_value(args, "--habit").flatten().and_then(|h| h.parse().ok());
+            DevTarget::HabitWeek { start, habit }
+        }
+        Some(None) => {
+            eprintln!("{usage}");
+            return 2;
+        }
+        None => match parse_target(args) {
+            Some(t) => DevTarget::Notary(t),
+            None => {
+                eprintln!("{usage}");
+                return 2;
+            }
+        },
     };
     let out = match flag_value(args, "--out") {
         Some(Some(out)) => Some(out),
@@ -1284,9 +1303,19 @@ fn parse_night(text: &str) -> anyhow::Result<u128> {
 }
 
 /// Like [`dev_notarize`], with the in-process Rust path instead of the sidecar.
+/// What a dev notarization freezes.
+#[cfg(feature = "native")]
+enum DevTarget {
+    Notary(Target),
+    HabitWeek {
+        start: chrono::NaiveDate,
+        habit: Option<crate::store::Id>,
+    },
+}
+
 #[cfg(feature = "native")]
 fn dev_notarize_native(
-    target: Target,
+    target: DevTarget,
     config: &crate::native::Config,
     out: Option<&str>,
 ) -> anyhow::Result<i32> {
@@ -1300,7 +1329,13 @@ fn dev_notarize_native(
     let mut store =
         Store::open_default().with_context(|| format!("opening {}", Store::db_path().display()))?;
     let network = &config.endpoints.network_id;
-    let pending = notary::prepare_on(&mut store, target, network, &contract)?;
+    let pending = match &target {
+        DevTarget::Notary(t) => notary::prepare_on(&mut store, *t, network, &contract)?,
+        DevTarget::HabitWeek { start, .. } => {
+            let sow = Settings::load().start_week;
+            store.prepare_habit_seal(*start, sow, network, &contract)?
+        }
+    };
     println!(
         "notarization {}: commitment {} on {network}, contract {contract}",
         pending.id,
@@ -1387,7 +1422,17 @@ fn dev_notarize_native(
             1
         }
     };
-    write_proof(&store, pending.id, out)?;
+    match target {
+        DevTarget::HabitWeek { start, habit: Some(habit) } => {
+            let (seal, n) = store.habit_seal(start).context("the seal disappeared")?;
+            let proof = crate::habit_seal::export_habit_proof(&seal, n, habit)?;
+            let path = PathBuf::from(out.unwrap_or("habit.metis-proof.json"));
+            std::fs::write(&path, serde_json::to_vec_pretty(&proof)?)
+                .with_context(|| format!("writing {}", path.display()))?;
+            println!("habit proof written to {}", path.display());
+        }
+        _ => write_proof(&store, pending.id, out)?,
+    }
     Ok(code)
 }
 
@@ -1417,6 +1462,7 @@ mod tests {
             commitment: to_hex(&c),
             snapshot: to_base64(snapshot),
             readme: None,
+            habit: None,
         };
         edit(&mut proof);
         let dir = std::env::temp_dir().join(format!("metis-verify-{}", std::process::id()));

@@ -28,6 +28,8 @@ pub struct HabitsUi {
     pub emoji_input: Entity<InputState>,
     /// Keyboard cursor in the grid: (habit, day index 0..7).
     pub cursor: Option<(Id, usize)>,
+    /// The week an automatic seal was last tried for, this run.
+    pub auto_sealed: Option<NaiveDate>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -54,6 +56,7 @@ impl HabitsUi {
             name_input,
             emoji_input,
             cursor: None,
+            auto_sealed: None,
             _subscriptions: subs,
         }
     }
@@ -162,6 +165,7 @@ impl Workspace {
         if groups.is_empty() {
             return vec![self.render_habits_empty(cx)];
         }
+        let seal = self.store.habit_seal(start).map(|(s, _)| s);
         let mut out = vec![self.render_habits_week_bar(start, today, cx)];
         // Weekday names over the cells.
         out.push(
@@ -189,7 +193,11 @@ impl Workspace {
         for (project, habits) in groups {
             out.push(self.render_habit_group_header(project, cx));
             for h in habits {
-                out.push(self.render_habit_row(&h, days, today, sow, cx));
+                let changed = seal
+                    .as_ref()
+                    .and_then(|s| self.store.habit_changed_after_seal(s, h.id))
+                    .unwrap_or(false);
+                out.push(self.render_habit_row(&h, days, today, sow, changed, cx));
             }
         }
         let (met, total) = self.store.habits_on_track(start);
@@ -236,6 +244,7 @@ impl Workspace {
                     .font_weight(FontWeight::MEDIUM)
                     .child(week_label(start, today)),
             )
+            .children(self.render_seal_badge(start, cx))
             .child(
                 ui::icon_button("habits-next", "chevron-right", cx)
                     .when(current, |b| b.opacity(0.35))
@@ -313,6 +322,7 @@ impl Workspace {
         days: [NaiveDate; 7],
         today: NaiveDate,
         sow: StartOfWeek,
+        changed_after_seal: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = theme(cx).clone();
@@ -416,6 +426,9 @@ impl Workspace {
                                         "Every day".to_string()
                                     } else {
                                         format!("{target}× a week")
+                                    })
+                                    .when(changed_after_seal, |d| {
+                                        d.child(" · changed after seal")
                                     }),
                             ),
                     ),
@@ -463,7 +476,7 @@ impl Workspace {
                         cx,
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        let items = this.habit_menu(id);
+                        let items = this.habit_menu(id, cx);
                         this.open_menu(click_point(window), items, cx);
                     })),
                 ),
@@ -513,7 +526,7 @@ impl Workspace {
     }
 
     /// The row ⋮ menu.
-    pub fn habit_menu(&self, id: Id) -> Vec<MenuItem> {
+    pub fn habit_menu(&self, id: Id, cx: &Context<Self>) -> Vec<MenuItem> {
         let Some(h) = self.store.habit(id) else {
             return vec![];
         };
@@ -544,7 +557,7 @@ impl Workspace {
                 .checked(h.project_id == Some(pid)),
             );
         }
-        items.extend(self.habit_midnight_menu(id));
+        items.extend(self.habit_midnight_menu(id, cx));
         items.push(MenuItem::Separator);
         items.push(
             MenuItem::entry(if archived { "Unarchive" } else { "Archive" }, move |this, _, cx| {
@@ -993,16 +1006,6 @@ impl Workspace {
                 .children(chips)
                 .into_any_element(),
         )
-    }
-
-    /// Midnight entries of a habit's ⋮ menu (`habit_seal.rs`).
-    pub fn habit_midnight_menu(&self, _id: Id) -> Vec<MenuItem> {
-        Vec::new()
-    }
-
-    /// Midnight entries of the Habits view's ⋮ menu (`habit_seal.rs`).
-    pub fn habits_view_midnight_menu(&self, _cx: &Context<Self>) -> Vec<MenuItem> {
-        Vec::new()
     }
 
     // ----- keyboard (§5.6) --------------------------------------------------

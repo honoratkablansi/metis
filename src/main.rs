@@ -13,6 +13,8 @@ mod content;
 mod detail;
 mod habit;
 mod habit_cli;
+mod habit_seal;
+mod habit_seal_ui;
 mod habits_ui;
 mod import;
 mod indexer;

@@ -45,6 +45,10 @@ pub enum Target {
 pub enum SnapshotKind {
     Task,
     Project,
+    /// A week of habits, sealed (`habit_seal.rs`); the proof shows no habit.
+    HabitSeal,
+    /// One habit's week from a seal.
+    HabitWeek,
 }
 
 impl SnapshotKind {
@@ -52,6 +56,8 @@ impl SnapshotKind {
         match self {
             SnapshotKind::Task => "task",
             SnapshotKind::Project => "project",
+            SnapshotKind::HabitSeal => "habit seal",
+            SnapshotKind::HabitWeek => "habit week",
         }
     }
 }
@@ -309,6 +315,9 @@ pub fn changed_since(store: &Store, n: &Notarization) -> Option<bool> {
 /// The task content or project name a snapshot froze.
 pub fn snapshot_title(snapshot: &[u8]) -> Option<String> {
     let v: Value = serde_json::from_slice(snapshot).ok()?;
+    if v.get("schema").and_then(Value::as_str) == Some(crate::habit_seal::SEAL_SCHEMA) {
+        return crate::habit_seal::index_title(&v);
+    }
     v.pointer("/task/content")
         .or_else(|| v.pointer("/project/name"))
         .and_then(Value::as_str)
@@ -349,6 +358,10 @@ pub struct ProofFile {
     pub snapshot: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub readme: Option<String>,
+    /// One habit's opening, when the snapshot is a habit seal's index
+    /// (`habit_seal.rs`). Older versions ignore it and verify the seal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub habit: Option<crate::habit_seal::HabitOpening>,
 }
 
 impl ProofFile {
@@ -373,6 +386,7 @@ pub fn export_proof(n: &Notarization) -> ProofFile {
         commitment: to_hex(&n.commitment),
         snapshot: to_base64(&n.snapshot),
         readme: Some(PROOF_README.to_string()),
+        habit: None,
     }
 }
 
@@ -409,6 +423,34 @@ pub fn verify_offline(proof: &ProofFile) -> Result<VerifiedSnapshot> {
 
     let json: Value = serde_json::from_slice(&snapshot).context("snapshot is not valid JSON")?;
     let schema = json.get("schema").and_then(Value::as_str);
+    if schema == Some(crate::habit_seal::SEAL_SCHEMA) {
+        let (kind, title) = match &proof.habit {
+            Some(o) => {
+                let h = crate::habit_seal::verify_opening(&json, o)?;
+                let week = chrono::NaiveDate::parse_from_str(&h.week_start, "%Y-%m-%d")
+                    .map(|d| d.format("%b %-d, %Y").to_string())
+                    .unwrap_or(h.week_start.clone());
+                (
+                    SnapshotKind::HabitWeek,
+                    format!(
+                        "{}, week of {week}: {}/{} days{}",
+                        h.name,
+                        h.ticks,
+                        h.target,
+                        if h.met { ", target met" } else { "" }
+                    ),
+                )
+            }
+            None => (
+                SnapshotKind::HabitSeal,
+                crate::habit_seal::index_title(&json).context("habit seal without a week")?,
+            ),
+        };
+        return Ok(VerifiedSnapshot { kind, title, commitment: expected });
+    }
+    if proof.habit.is_some() {
+        bail!("a habit opening on a snapshot that isn't a habit seal");
+    }
     if schema != Some(SNAPSHOT_SCHEMA) {
         bail!("unsupported snapshot schema {schema:?} (expected {SNAPSHOT_SCHEMA:?})");
     }

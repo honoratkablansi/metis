@@ -160,6 +160,8 @@ pub struct Settings {
     /// written before Habits existed (missing key = false = not yet).
     #[serde(default)]
     pub habits_view_added: bool,
+    /// Seal last week's habits on Midnight once it's over (needs Notarize).
+    pub habits_auto_seal: bool,
 
     // Appearance
     /// Palette + icon family (Midnight Mono by default).
@@ -388,6 +390,7 @@ impl Default for Settings {
                 .map(String::from)
                 .collect(),
             habits_view_added: true,
+            habits_auto_seal: false,
             style_set: StyleSet::Mono,
             system_appearance: true,
             appearance: Appearance::Dark,

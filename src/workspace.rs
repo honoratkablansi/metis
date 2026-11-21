@@ -226,6 +226,8 @@ pub enum Modal {
     Habit(Option<Id>),
     /// Confirm deleting a habit and its ticks.
     DeleteHabit(Id),
+    /// Confirm sealing a week of habits on Midnight.
+    SealWeek(chrono::NaiveDate),
 }
 
 /// Reminder chosen in the add dialog, applied once the task exists.
@@ -1078,6 +1080,7 @@ impl Workspace {
 
     /// Fire due reminders as desktop notifications and in-app toasts.
     pub fn check_reminders(&mut self, cx: &mut Context<Self>) {
+        self.habits_auto_seal(cx);
         let settings = cx.global::<Settings>();
         let offset = settings.automatic_reminders_enabled.then(|| {
             AUTO_REMINDER_CHOICES[settings
