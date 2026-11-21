@@ -10,7 +10,8 @@
   },
   "scripts": {
     "test": "node --test test/team.test.mjs",
-    "vectors": "node test/vectors.mjs"
+    "vectors": "node test/vectors.mjs",
+    "fixtures": "node test/fixtures.mjs"
   },
   "dependencies": {
     "@midnight-ntwrk/compact-runtime": "0.21.0"
