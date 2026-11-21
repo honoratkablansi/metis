@@ -11,8 +11,8 @@ backup v4), T1 (the team contract and its Rust client; devnet runs pass),
 T2 (shared folder, sync, the app's Teams UI, `metis team …`), T3 (relay,
 encrypted attachments, pruning), T4 (governance in the app, on-chain
 member list, batch anchoring with receipts, the team wallet paying
-members' calls — proven on the devnet). In progress: T5 anonymous mode
-(contract done; Rust client and UI next). A security review was done and
+members' calls — proven on the devnet), T5 (anonymous mode: contract,
+client and app; devnet run passes). A security review was done and
 its findings fixed (§14). §14 lists where the build departs from this
 design. Facts about Midnight and Compact marked ⏳ must be
 checked by compiling and running code before the phase that needs them (see
@@ -657,4 +657,15 @@ parallel; everything after needs both.
   slots keep the 11 original circuits byte-identical; removal zeroes the
   member's slot and resets the root history; the daily limit is changed
   by adopting a `prune` proposal naming `anon_limit_request(limit, seq)`.
+- **Staged deploy.** All 15 operations don't fit one transaction (the node
+  admits up to 75% of the 50,000-byte block budget). A team contract is
+  deployed with as many operations as fit and a one-off maintenance key,
+  then the rest are added and the authority is replaced by an empty
+  committee in a second transaction: the contract ends immutable, as
+  before. Devnet: an update after the end is refused (`KeyNotInCommittee`).
+  The app reads only finished contracts and can resume a deploy that
+  stopped halfway.
+- **Release:** the prover keys of all 15 circuits must be published at
+  `team-keys-v1` (or wherever `METIS_TEAM_KEYS_URL` points) before anyone
+  outside development can use the on-chain features.
 
