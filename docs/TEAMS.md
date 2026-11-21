@@ -231,11 +231,14 @@ circuit anchor_anon(event_id, nullifier)   // Merkle membership proof (§4.3)
   (`fee_quota`: calls per member per day; anonymous posts are limited by
   nullifier, §4.3). The policy also sets a monthly cap; past it the payer
   stops and tells the leads.
-- ⏳ To check in T1: that a third party can add the fee to a contract call
-  someone else proved, and submit it. The DApp connector's
-  `balanceUnsealedTransaction` suggests Midnight supports this; it must be
-  shown working before the design relies on it. If it doesn't hold, the
-  fallback is members paying from their own wallets (as in the first draft).
+- ✔ Checked on the local devnet (2026-11-21, `src/native/sponsor.rs`,
+  test `devnet_sponsored_call`): a member with no NIGHT and no DUST proves
+  and seals `anchor_batch` alone in intent segment 1; the payer proves and
+  seals an intent of DUST spends in segment 2 and merges the two
+  (`Transaction::merge`). Each intent's binding is checked on its own and
+  fees on the whole transaction, so the merged transaction lands with
+  `SUCCESS`. The payer refuses a transaction that calls another contract or
+  an entry point it doesn't pay for.
 - **Public:** one wallet paying all of the team's anchors and member calls.
   That links them to the team (already true through the contract) but not to
   any member.
