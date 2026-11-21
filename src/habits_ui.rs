@@ -30,6 +30,17 @@ pub struct HabitsUi {
     pub cursor: Option<(Id, usize)>,
     /// The week an automatic seal was last tried for, this run.
     pub auto_sealed: Option<NaiveDate>,
+    // Stakes (`habit_stake_ui.rs`).
+    pub stake_amount_input: Entity<InputState>,
+    pub stake_referee_input: Entity<InputState>,
+    pub stake_forfeit_input: Entity<InputState>,
+    pub stake_contract_input: Entity<InputState>,
+    pub stake_weeks: u8,
+    pub stake_lock: bool,
+    #[cfg(feature = "native")]
+    pub stake_view: Option<crate::native::stake::StakeContractView>,
+    pub stake_error: Option<String>,
+    pub stake_busy: Option<&'static str>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -37,6 +48,14 @@ impl HabitsUi {
     pub fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
         let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Habit name"));
         let emoji_input = cx.new(|cx| InputState::new(window, cx).placeholder("🙂"));
+        let input = |p: &str, window: &mut Window, cx: &mut Context<Workspace>| {
+            let p = p.to_string();
+            cx.new(|cx| InputState::new(window, cx).placeholder(p))
+        };
+        let stake_amount_input = input("5", window, cx);
+        let stake_referee_input = input("Referee id", window, cx);
+        let stake_forfeit_input = input("mn_addr_…", window, cx);
+        let stake_contract_input = input("Stake contract address (hex)", window, cx);
         let mut subs = Vec::new();
         for input in [&name_input, &emoji_input] {
             subs.push(cx.subscribe_in(
@@ -57,6 +76,16 @@ impl HabitsUi {
             emoji_input,
             cursor: None,
             auto_sealed: None,
+            stake_amount_input,
+            stake_referee_input,
+            stake_forfeit_input,
+            stake_contract_input,
+            stake_weeks: 4,
+            stake_lock: false,
+            #[cfg(feature = "native")]
+            stake_view: None,
+            stake_error: None,
+            stake_busy: None,
             _subscriptions: subs,
         }
     }
@@ -386,6 +415,10 @@ impl Workspace {
         if changed_after_seal {
             subtitle.push_str(" · changed after seal");
         }
+        if let Some(b) = self.habit_stake_badge(id, cx) {
+            subtitle.push_str(" · ");
+            subtitle.push_str(&b);
+        }
         if let Some(s) = self.habit_shared(id, days[0]) {
             subtitle.push_str(&match (s.vouched, s.doubted) {
                 (0, 0) => " · shared".to_string(),
@@ -567,6 +600,7 @@ impl Workspace {
         }
         items.extend(self.habit_team_menu(id, self.habits_shown_week(cx)));
         items.extend(self.habit_midnight_menu(id, cx));
+        items.extend(self.habit_stake_menu(id, cx));
         items.push(MenuItem::Separator);
         items.push(
             MenuItem::entry(if archived { "Unarchive" } else { "Archive" }, move |this, _, cx| {

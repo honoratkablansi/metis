@@ -268,6 +268,8 @@ impl NotaryBackend {
 pub struct NetworkSettings {
     /// Notary contract address (hex).
     pub contract_address: Option<String>,
+    /// Habit stake contract address (hex, docs/HABITS.md §9.4).
+    pub stake_contract: Option<String>,
     /// Node WebSocket RPC (`wss://…`).
     pub node_url: Option<String>,
     /// Indexer GraphQL over HTTP(S).

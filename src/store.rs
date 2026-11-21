@@ -452,6 +452,7 @@ impl Store {
         crate::team::db::migrate(&conn)?;
         crate::habit::migrate(&conn)?;
         crate::habit_seal::migrate(&conn)?;
+        crate::habit_stake::migrate(&conn)?;
 
         let mut store = Store {
             conn,
@@ -1386,6 +1387,10 @@ impl Store {
                 log::error!("backing up habit seals: {e:#}");
                 serde_json::Value::Null
             }),
+            "habit_stakes": crate::habit_stake::backup_json(&self.conn).unwrap_or_else(|e| {
+                log::error!("backing up habit stakes: {e:#}");
+                serde_json::Value::Null
+            }),
         })
     }
 
@@ -1570,6 +1575,9 @@ impl Store {
             }
             if let Some(seals) = json.get("habit_seals").filter(|s| !s.is_null()) {
                 crate::habit_seal::restore_json(&tx, seals)?;
+            }
+            if let Some(stakes) = json.get("habit_stakes").filter(|s| !s.is_null()) {
+                crate::habit_stake::restore_json(&tx, stakes)?;
             }
         } else {
             tx.execute("UPDATE habits SET project_id = NULL", [])?;

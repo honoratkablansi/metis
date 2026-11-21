@@ -193,6 +193,7 @@ impl Workspace {
                                 .checked(archived),
                             ];
                             items.extend(this.habits_view_midnight_menu(cx));
+                            items.extend(this.habits_view_stake_menu(cx));
                             items.push(MenuItem::Separator);
                             items.push(
                                 MenuItem::entry("Summary & Productivity", |this, window, cx| {

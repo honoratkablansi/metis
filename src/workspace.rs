@@ -228,6 +228,10 @@ pub enum Modal {
     DeleteHabit(Id),
     /// Confirm sealing a week of habits on Midnight.
     SealWeek(chrono::NaiveDate),
+    /// Stake on a habit (`habit_stake_ui.rs`).
+    Stake(Id),
+    /// Stakes: the contract, your stakes, weeks you referee.
+    Stakes,
 }
 
 /// Reminder chosen in the add dialog, applied once the task exists.

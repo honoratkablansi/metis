@@ -1285,6 +1285,8 @@ impl Workspace {
             Modal::Habit(id) => (self.render_habit_dialog(id, cx), true),
             Modal::DeleteHabit(id) => (self.render_delete_habit(id, cx), false),
             Modal::SealWeek(start) => (self.render_seal_dialog(start, cx), false),
+            Modal::Stake(habit) => (self.render_stake_dialog(habit, cx), false),
+            Modal::Stakes => (self.render_stakes_modal(cx), false),
         };
         Some(
             div()

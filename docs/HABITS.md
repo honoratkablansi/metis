@@ -4,10 +4,11 @@
 > ("Run, 3× a week"). You tick the days you did it, and Metis shows how the
 > week is going and how many weeks in a row you met the target.
 
-Status: **design, not started** (2026-11-21; decisions of 2026-11-21 folded in,
-§11). Nothing here is built. Local by default: habits touch the network only
-through the opt-in Midnight features of §9 (sealing weeks, streak proofs,
-partners, stakes). Facts about Midnight and Compact marked ⏳ must be checked
+Status: **built** (2026-11-21, branch `feat/habits`): H1–H5, H7 and H8 are in
+the app; H6 (zero-knowledge streak proofs) was a spike that ended GO and is
+not in the app yet (§9.2). Decisions of 2026-11-21 are folded in (§11). Local
+by default: habits touch the network only through the opt-in Midnight
+features of §9 (sealing weeks, partners, stakes). Facts about Midnight and Compact marked ⏳ must be checked
 by compiling and running code before the phase that needs them, as in
 NOTARIZE.md.
 
@@ -248,9 +249,23 @@ midnight/contract/habit_stake.compact   Midnight: stakes (§9.4)
 | **H3** | Project strip, Productivity row, keyboard, drag & drop | screenshots of a project with habits and of the Productivity panel |
 | **H4** | `metis habit` commands, CHANGELOG, DESIGN.md §4 | CLI tests (ambiguous name, `--day` in the future) |
 | **H5** | Weekly seals and habit proof files (§9.1), on the existing notary contract | golden vectors for `metis.habit-week.v1` and the Merkle root; a week sealed on Preview; a one-habit proof checked by `metis verify-proof` without the other habits; "changed after seal" shown after an edit |
-| **H6** | Streak-proof spike (§9.2) | a small circuit compiled with full keys and run on the devnet: deadline checked at seal time, inclusion proved without revealing the week, N weeks counted; costs written here. Go / no-go for building it |
+| **H6** ✅ spike: GO | Streak-proof spike (§9.2) | a small circuit compiled with full keys and run on the devnet: deadline checked at seal time, inclusion proved without revealing the week, N weeks counted; costs written here. Go / no-go for building it |
 | **H7** | Stakes (§9.4) on Preview | contract compiled and run on the devnet, then Preview: stake, refund on a met target, forfeit after the deadline, referee mode; self-settle mode only if H6 was a go (it needs §9.2's deadline check); security review passed; every ⏳ in §9.4 checked |
 | **H8** | Partners (§9.3) | `habit.week` / `habit.vouch` events, Vouch and Doubt in Activity; unit test: own-week and missing-week vouches not applied |
+
+**As built (2026-11-21), against the "done when" column:**
+- **H1** ✅ Backup went to version **5** (Teams took 4); v1–v4 still restore.
+- **H2** ✅ Screenshots taken in Midnight Mono **light** only (dark not taken).
+- **H3** ✅ Reordering and moving use the row menu instead of drag and drop.
+- **H4** ✅ Also `metis habit add`.
+- **H5** ✅ An index of leaves instead of a Merkle root (§9.1); golden vector for
+  the leaf. Sealed and verified on the **local devnet**, not yet on Preview.
+- **H6** ✅ Spike ended **GO** (Poseidon). Run against the local proof server,
+  not deployed to the devnet; not built into the app.
+- **H7** ✅ Referee mode on the **local devnet** (short-week build for payouts),
+  and a stake from the app; not on Preview. Self-settle not built (needs H6).
+- **H8** ✅ Also checked with two Metis instances sharing a folder: Max shared a
+  week, Lea vouched, Max's row showed "shared, 1 vouched".
 
 ---
 
@@ -420,13 +435,37 @@ the target is met, lose it to a chosen destination if not.
 - The habit's name and days never go on-chain. Public: the amounts, the
   schedule, the wallets, and which weeks were met or missed.
 
-**UI**
-- The habit row shows a coin badge with the amount at stake and the weeks
-  left. Each week cell shows refunded / forfeited / pending once settled.
-- A **Stakes** list in Preferences → Midnight: active and past stakes, totals
-  refunded and forfeited, transaction links.
-- Referees see stakes they judge in the Teams feed with **Met / Missed**
-  buttons for each week.
+**As built (H7)** — contract in `midnight/stake/` (details, verified token
+API, tests, security review and devnet run in `midnight/stake/FINDINGS.md`),
+Rust in `src/stake/` and `src/native/stake.rs`, UI in `src/habit_stake_ui.rs`:
+- Changes from the sketch above: weeks are counted from a per-stake start
+  time (the contract can't know the user's week); **burn became lock** (there
+  is no way to burn unshielded tokens; locked NIGHT stays in a contract whose
+  maintenance authority is final, so nothing can move it); forfeits go only
+  to a user address; grace is set per stake (default 2 days); referee mode
+  only (self-settle waits for H6).
+- Metis refuses to stake into a contract unless its maintenance authority is
+  final and its verifier keys are the ones compiled into Metis.
+- **In the app**: a habit's ⋮ → **Stake on This Habit…** (amount per week,
+  1–52 weeks, the referee's id, missed weeks to an address or locked); the row
+  then reads "staked 20 tNIGHT · 4 of 4 weeks to go". Habits ⋮ → **Stakes…**:
+  the stake contract (Use / Deploy on the local devnet), your stakes with each
+  week's state (ahead, to settle, met, missed, back, or claim once the grace
+  period is over), and **You referee**: your referee id and Met / Missed for
+  each week in its settle window. The referee secret and the stake records are
+  in backups. Mainnet is refused.
+- **Checked on the local devnet**: with a short-week build of the same source
+  (`build.sh --dev`, 180 s weeks), stake 15 tNIGHT, settle met (+5 to the
+  staker), settle missed (+5 to the forfeit address), expire after grace (+5
+  to the staker), contract back to 0, double settle refused. From the app, a
+  20 tNIGHT stake into the production contract landed and showed in the row
+  and in Stakes.
+- **Not verified**: settle and expire with the production (7-day) build on a
+  node, and from the app (the weeks haven't ended); any public network;
+  that staked NIGHT stops generating DUST. Referees settle in **Stakes…**, not
+  yet from the Teams feed; prover keys are read from the local build
+  (`midnight/stake/managed/…/keys`), so stakes need a developer build until
+  the keys are published and downloaded like the team contract's.
 
 **Privacy and trust: what users should know**
 - In self-settle mode a stake is a promise to yourself with a penalty, not
@@ -434,8 +473,9 @@ the target is met, lose it to a chosen destination if not.
 - Stake amounts, dates and outcomes are public and linked to the wallet,
   unlike seals (§9.1), which hide everything but the time.
 - Tokens sent to the contract can only leave through its circuits. A bug in the
-  contract could lock them. H7 must include a security review
-  (`/compact-core:audit-compact`) before anything goes to Preview.
+  contract could lock them. H7 had a security review (own pass plus an
+  independent reviewer: no Critical, High or Medium issue in the contract;
+  `midnight/stake/FINDINGS.md` §5) before anything goes to Preview.
 
 ---
 

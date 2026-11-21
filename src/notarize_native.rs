@@ -298,6 +298,55 @@ impl NativeNotary {
         )
     }
 
+    // ----- habit stakes (docs/HABITS.md §9.4) -----------------------------
+
+    /// Deploy a stake contract (7-day weeks) with a final authority.
+    pub fn stake_deploy(&self) -> Result<String, NotaryError> {
+        let _one_at_a_time = lock(&self.sending);
+        let v = crate::stake::contract::Variant::Production;
+        self.send(
+            "stake deploy",
+            |s, hooks| native::stake::deploy_synced(s, &self.endpoints, v, hooks).map(|d| d.address),
+            |_| {},
+        )
+    }
+
+    /// Stake from the Notarize wallet. Returns the stake id and its call.
+    pub fn stake_create(
+        &self,
+        address: &str,
+        req: &native::stake::StakeRequest,
+    ) -> Result<([u8; 32], native::stake::StakeLanded), NotaryError> {
+        let _one_at_a_time = lock(&self.sending);
+        let v = crate::stake::contract::Variant::Production;
+        self.send(
+            "stake",
+            |s, hooks| native::stake::create_synced(s, &self.endpoints, v, address, req, hooks),
+            |_| {},
+        )
+    }
+
+    /// Settle or expire a week of a stake.
+    pub fn stake_call(
+        &self,
+        address: &str,
+        action: crate::stake::program::Action,
+    ) -> Result<native::stake::StakeLanded, NotaryError> {
+        let _one_at_a_time = lock(&self.sending);
+        let v = crate::stake::contract::Variant::Production;
+        self.send(
+            "stake call",
+            |s, hooks| native::stake::call_synced(s, &self.endpoints, v, address, &|_, _| Ok(action), hooks),
+            |_| {},
+        )
+    }
+
+    /// Read a stake contract (no wallet involved).
+    pub fn stake_view(&self, address: &str) -> Result<native::stake::StakeContractView, NotaryError> {
+        native::stake::view(&self.endpoints, crate::stake::contract::Variant::Production, address)
+            .map_err(native_error)
+    }
+
     /// Pay for a team member's sealed, unpaid call and wait for its block.
     pub fn team_sponsor(&self, member_tx: &[u8], contract: [u8; 32], entry_points: &[&str]) -> Result<String, NotaryError> {
         let _one_at_a_time = lock(&self.sending);

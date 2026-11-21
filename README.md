@@ -32,7 +32,7 @@ About, which asks GitHub for the latest release when you press it.
 - Teams: share a project, see who's doing what, comment and follow
   everything in Activity, end-to-end encrypted (see [Teams](#teams))
 - Habits: a weekly habit tracker with streaks, optionally sealed on
-  Midnight and shared with your team (see [Habits](#habits))
+  Midnight, shared with your team, or staked on (see [Habits](#habits))
 
 | Board | Task details |
 |---|---|
@@ -312,6 +312,30 @@ it); the habit row then reads "shared, 2 vouched".
 
 ![A shared habit week in Activity, with Vouch and Doubt](docs/screenshots/habits-team.png)
 
+### Stake on a habit (optional, test networks)
+
+Put tNIGHT on a habit: **Stake on This Habit…** in its ⋮ menu locks an
+amount per week for 1 to 52 weeks in a stake contract on Midnight. Each
+week your **referee** (someone you trust, with their own Metis) marks it
+met or missed: met, that week's amount comes back to you; missed, it goes
+to an address you chose, or stays locked for good. A week the referee
+doesn't settle within 2 days comes back to you, so an absent referee can't
+take your stake. There's no early withdrawal.
+
+| Stake on a habit | Stakes: your stakes and the weeks you referee |
+|---|---|
+| ![Stake on a habit dialog](docs/screenshots/habits-stake.png) | ![The Stakes window](docs/screenshots/habits-stakes.png) |
+
+**Stakes…** in the Habits view's ⋮ menu shows the stake contract, your
+stakes week by week (claim a week nobody settled), your referee id to give
+to whoever you referee, and Met / Missed for their weeks. Metis only stakes
+into a contract nobody can change (its maintenance authority is final) and
+whose code matches this Metis. Public on Midnight: the amounts, the weeks,
+the wallets, the referee's id and each week's outcome, never the habit.
+Stakes are refused on mainnet, and for now need a developer build (the
+contract's prover keys come from `midnight/stake/`). The contract and its
+review are in [midnight/stake/FINDINGS.md](midnight/stake/FINDINGS.md).
+
 The design, including what's planned next, is in
 [docs/HABITS.md](docs/HABITS.md).
 
@@ -328,6 +352,7 @@ metis notarize --deploy          # deploy a notary contract (local devnet; see -
 metis team …                     # teams: identity, create, invite, join, sync, commit, comment…
 metis habit list                 # this week's habits, ticks and streaks
 metis habit check <name|id>      # tick today (--day YYYY-MM-DD for another day)
+metis stake …                    # habit stakes on a local devnet (see --help)
 metis relay --data <dir>         # run a team relay
 ```
 

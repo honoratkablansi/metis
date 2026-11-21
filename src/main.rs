@@ -15,6 +15,8 @@ mod habit;
 mod habit_cli;
 mod habit_seal;
 mod habit_seal_ui;
+mod habit_stake;
+mod habit_stake_ui;
 mod habit_team_ui;
 mod habits_ui;
 mod import;

@@ -20,6 +20,11 @@ here fails the release. See "Releases" in the README.
     automatically.
   - **Share with your team**: a habit in a team project can share a week
     (name and count, never which days); teammates vouch for it in Activity.
+  - **Stake on a habit** (test networks, developer builds for now): lock
+    tNIGHT per week in a stake contract; a referee marks each week met (it
+    comes back) or missed (it goes to an address you chose, or stays
+    locked). Unsettled weeks come back after 2 days. **Stakes…** shows your
+    stakes and the weeks you referee.
 
   Designed in [docs/HABITS.md](docs/HABITS.md).
 - **Teams.** Share a project with people you choose (Project ⋮ → Share
