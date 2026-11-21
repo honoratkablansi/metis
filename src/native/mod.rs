@@ -28,6 +28,7 @@ pub mod prover;
 // uses it until the team UI does.
 #[cfg_attr(not(test), allow(dead_code))]
 pub mod sponsor;
+pub mod stake;
 pub mod team_keys;
 pub mod tx;
 

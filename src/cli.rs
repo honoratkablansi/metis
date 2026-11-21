@@ -17,6 +17,7 @@
 //! metis notarize --native --dev-config <file> --deploy
 //! metis notarize --register-dust
 //! metis notarize --deploy [--on-public-network]
+//! metis stake --new-referee | --native --dev-config <file> --deploy|--create|--settle|--expire|--show …
 //! ```
 
 use std::io::{BufRead as _, IsTerminal as _, Write as _};
@@ -73,6 +74,8 @@ Usage:
 
 Habits (docs/HABITS.md):
 {HABIT_HELP}
+Habit stakes (docs/HABITS.md §9.4; local Midnight devnet for now):
+{STAKE_HELP}
 Teams (docs/TEAMS.md):
 {TEAM_HELP}  metis relay --data <dir> [--listen 127.0.0.1:8787]
                                               run a team relay (put HTTPS in front of it)
@@ -98,6 +101,11 @@ Development (local Midnight devnet only, see docs/NOTARIZE.md):
                              wallets only)
 ";
 
+#[cfg(feature = "native")]
+const STAKE_HELP: &str = crate::stake::cli::HELP;
+#[cfg(not(feature = "native"))]
+const STAKE_HELP: &str = "  (needs a build with the `native` feature)\n";
+
 /// Handle CLI arguments. `None` means "no command: start the GUI".
 pub fn run(args: &[String]) -> Option<i32> {
     let (cmd, rest) = args.split_first()?;
@@ -107,6 +115,7 @@ pub fn run(args: &[String]) -> Option<i32> {
                 "{}",
                 HELP.replace("{TEAM_HELP}", crate::team::cli::HELP)
                     .replace("{HABIT_HELP}", crate::habit_cli::HELP)
+                    .replace("{STAKE_HELP}", STAKE_HELP)
             );
             0
         }
@@ -121,6 +130,13 @@ pub fn run(args: &[String]) -> Option<i32> {
         "notarize" => notarize(rest),
         "team" => crate::team::cli::run(rest),
         "habit" => crate::habit_cli::run(rest),
+        #[cfg(feature = "native")]
+        "stake" => crate::stake::cli::run(rest),
+        #[cfg(not(feature = "native"))]
+        "stake" => {
+            eprintln!("metis: stakes need a build with the `native` feature (the default)");
+            2
+        }
         "relay" => crate::team::relay::run(rest),
         // Unknown arguments (e.g. from a desktop launcher) start the app.
         _ => return None,
@@ -546,7 +562,7 @@ fn parse_target(args: &[String]) -> Option<Target> {
 
 /// The value after `flag`: `None` if the flag is absent, `Some(None)` if it
 /// has no value.
-fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<Option<&'a str>> {
+pub(crate) fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<Option<&'a str>> {
     args.iter()
         .position(|a| a == flag)
         .map(|at| args.get(at + 1).map(String::as_str))
@@ -1035,7 +1051,11 @@ fn read_dev_config(config_path: &Path, flag: &str) -> anyhow::Result<Value> {
 
 /// [`read_dev_config`], allowing Preview or Preprod when `public` (the user
 /// passed `--on-public-network`).
-fn read_dev_config_on(config_path: &Path, flag: &str, public: bool) -> anyhow::Result<Value> {
+pub(crate) fn read_dev_config_on(
+    config_path: &Path,
+    flag: &str,
+    public: bool,
+) -> anyhow::Result<Value> {
     let config: Value = serde_json::from_slice(
         &std::fs::read(config_path)
             .with_context(|| format!("reading {}", config_path.display()))?,
@@ -1274,7 +1294,7 @@ fn native_register(config: &crate::native::Config) -> i32 {
 
 /// tNIGHT as typed (`12`, `0.5`) in STAR (6 decimals).
 #[cfg_attr(not(feature = "native"), allow(dead_code))]
-fn parse_night(text: &str) -> anyhow::Result<u128> {
+pub(crate) fn parse_night(text: &str) -> anyhow::Result<u128> {
     let bad = || anyhow!("{text:?} is not an amount of tNIGHT (up to 6 decimals)");
     let (whole, frac) = text.trim().split_once('.').unwrap_or((text.trim(), ""));
     if whole.is_empty() && frac.is_empty()

@@ -10,7 +10,8 @@
   },
   "scripts": {
     "test": "node --test test/stake.test.mjs",
-    "zkcheck": "node test/zkcheck.mjs"
+    "zkcheck": "node test/zkcheck.mjs",
+    "fixtures": "node test/fixtures.mjs"
   },
   "dependencies": {
     "@midnight-ntwrk/compact-runtime": "0.21.0"

@@ -330,9 +330,38 @@ Sketch (every point ⏳):
 - The output is a proof file a verifier checks against the contract, or a
   public "streak attestation" recorded on-chain.
 
-H6 is a spike: build the smallest version, measure proving time and fees, and
-decide whether to build it. Seals from §9.1 should carry over if the leaf
-format is chosen with this in mind, which is why H5 fixes it now.
+**Spike result (2026-11-21): GO, with Poseidon leaves** (`midnight/habit/`,
+details and exact commands in `midnight/habit/SPIKE.md`):
+- **Leaf v2** = hash(domain, per-habit secret key, the week's first day as
+  days since 1970-01-01, ticks, target). Days, not seconds: week starts are
+  604800 ± 3600 s apart across daylight-saving changes.
+- **`seal(day)`** accepts a seal from the week's start until 7 days + 2 days
+  of grace (block time), computes the leaf in the circuit and inserts it into
+  one shared `HistoricMerkleTree<20, Bytes<32>>`. A leaf in the tree is itself
+  proof its week was sealed in time.
+- **`streak4` / `streak8`** prove N consecutive met weeks (week i is first
+  day + 7i, one key for all, every path to a root the contract knows),
+  disclosing the count, a minimum target, a "not before" day, the verifier's
+  nonce and a tag that is stable per habit and nonce. Not disclosed: the
+  habit, its key, which weeks, days or ticks.
+- Compiled with full keys, 34 execution tests (gap week, other habit, unmet
+  week, borrowed path, late seal, unknown root all refused), proved on the
+  local proof server with tampered inputs refused.
+
+| Circuit (Poseidon) | k | Prover key | Proving time |
+|---|---|---|---|
+| seal | 9 | 0.45 MB | 0.5–0.6 s |
+| streak4 | 12 | 3.6 MB | 2.1–2.5 s |
+| streak8 | 13 | 7.1 MB | 3.9–5.0 s |
+
+The SHA-256 version works too but is marginal (streak8: 90 MB key, ~30 s).
+**v1 seals (§9.1) can't carry over**: opening JSON with SHA-256 in a circuit
+isn't realistic, and the notary's `Set` reveals its element. A v2 seal would
+be sent next to the v1 one. Not verified: fees and acceptance on a node
+(nothing deployed), Poseidon stability across compiler versions, verifying a
+proof outside a transaction. Open before building: one seal per habit or
+batched, streaks longer than 8 weeks, proof as a transaction or a file, and
+backing up each habit's secret key (lose it and past seals can't be proved).
 
 ### 9.3 Partners (H8)
 

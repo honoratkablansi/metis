@@ -34,6 +34,8 @@ mod seed;
 mod settings;
 mod sidebar;
 mod sidecar;
+#[cfg(feature = "native")]
+mod stake;
 mod status_bar;
 mod store;
 mod team;
