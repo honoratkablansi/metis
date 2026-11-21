@@ -112,7 +112,10 @@ rules and the public sees only that the rules exist and when they changed.
            "comment":false, "attachment":false, "notarized":true},
  "retention":{"prune_allowed":true, "min_age_days":365},
  "attachments":{"max_mb":25},
- "inactive_lead":{"inactive_days":90, "notice_days":30}}
+ "inactive_lead":{"inactive_days":90, "notice_days":30},
+ "fee_payer":{"who":"<lead identity id> | relay", "fee_quota":50, "monthly_cap_dust":"…"},
+ "anchor_batch":{"minutes":10, "max_ids":256},
+ "anon":{"daily_posts":20}}
 ```
 
 - The **New Team Project** dialog asks for every field, with defaults and
@@ -150,6 +153,9 @@ membership mode or carrier, and pruning (§7).
   block time (`blockTimeGte`/`blockTimeLt`), not read it: recording "last
   seen" and enforcing the notice must be built from those comparisons and
   checked in T1.
+- **At most 7 leads.** The policy dialog and the contract both refuse an
+  eighth. The cap keeps the "every lead approved" check a fixed-size loop in
+  the circuit.
 - **One-lead teams:** that lead's approval is enough, but it still goes
   on-chain and members still see it.
 
@@ -160,11 +166,11 @@ before T1.
 
 ```
 ledger policy:      Bytes<32>                    // hash of the active policy
-ledger leads:       Map<Bytes<32>, Bytes<32>>    // lead id -> next-secret commitment
+ledger leads:       Map<Bytes<32>, Bytes<32>>    // lead id -> next-secret commitment; at most 7
 ledger members:     Map<Bytes<32>, Bytes<32>>    // member id -> next-secret commitment (mode "chain")
 ledger bindings:    Map<Bytes<32>, Bytes<32>>    // id -> hash of current signing key
 ledger proposals:   Map<Bytes<32>, Set<Bytes<32>>>   // proposal hash -> approving lead ids
-ledger anchors:     Set<Bytes<32>>               // anchored event ids (§6.3)
+ledger anchors:     Set<Bytes<32>>               // batch roots of anchored event ids (§6.3)
 ledger tree:        HistoricMerkleTree<…>        // anonymous mode (§4.3)
 ledger nullifiers:  Set<Bytes<32>>               // anonymous mode
 ledger epoch:       Counter
@@ -177,26 +183,55 @@ circuit adopt_inactive(h)   // all other leads approved, notice period over, tar
 circuit add_member(id, next), remove_member(id)   // any one lead (mode "chain")
 circuit rotate(new_id, new_next)   // witness: next secret; hash matches stored next commitment
 circuit bind(key_hash)      // witness: own chain secret; records id -> key_hash
-circuit anchor(event_id)    // witness: own chain secret; author is lead or member
+circuit anchor_batch(root)  // witness: own chain secret; caller is lead or member; root of up to 256 ids
 circuit anchor_anon(event_id, nullifier)   // Merkle membership proof (§4.3)
 ```
 
 - Every authorization uses a hash of a secret, never the caller's public key.
   That shortcut is a known insecure pattern in Compact.
 - ⏳ To check: counting approvals against the current lead set inside a
-  circuit (loop bounds and maximum number of leads), nested Map/Set, and
+  circuit (a loop bounded by 7), nested Map/Set, and
   `HistoricMerkleTree` path checks.
 
 ### 3.4 What this costs
 
 - **Leads** need Notarize set up (wallet and DUST): a fee for deploying,
   proposing, approving, adopting and rotating.
-- **Members** need only to read the chain through the indexer, so no wallet.
-  The exception is chain or anonymous membership, where members pay to bind,
-  rotate and anchor.
+- **Members** need no wallet in any mode. They read the chain through the
+  indexer, and their contract calls (bind, rotate, anonymous posts) and all
+  anchor batches are paid by the **team wallet** (§3.5).
 - So every team, even one on a shared folder, needs internet access to check
   the policy. Events still flow without it, and Metis rechecks the policy
   when it's back online.
+
+### 3.5 Team wallet (fee payer)
+
+- A Midnight wallet that belongs to the team, not to a person. The leads fund
+  it with tNIGHT; its NIGHT generates the DUST that pays fees.
+- **Held by one fee payer**, named in the policy: a lead's Metis, or a relay
+  started with `metis relay --fee-payer`. Its seed lives in that machine's
+  keyring, like the Notarize seed. Changing the fee payer is a policy change
+  (every lead approves), and the new payer gets a new wallet the leads fund.
+  Members never hold the seed, so a removed member can't spend it.
+- **What it pays:** anchor batches (§6.3), members' bind and rotate calls,
+  and anonymous posts (§4.3). A member's Metis builds and proves the call, then
+  sends the proven, unpaid transaction to the fee payer through the carrier.
+  The payer adds the DUST fee and submits it. Leads' governance calls
+  (propose, approve, adopt, check-in) stay on each lead's own wallet, so they
+  are attributable.
+- **What it refuses:** anything that isn't a call to this team's contract
+  with a valid proof, and anything over the policy's quota
+  (`fee_quota`: calls per member per day; anonymous posts are limited by
+  nullifier, §4.3). The policy also sets a monthly cap; past it the payer
+  stops and tells the leads.
+- ⏳ To check in T1: that a third party can add the fee to a contract call
+  someone else proved, and submit it. The DApp connector's
+  `balanceUnsealedTransaction` suggests Midnight supports this; it must be
+  shown working before the design relies on it. If it doesn't hold, the
+  fallback is members paying from their own wallets (as in the first draft).
+- **Public:** one wallet paying all of the team's anchors and member calls.
+  That links them to the team (already true through the contract) but not to
+  any member.
 
 ---
 
@@ -232,11 +267,19 @@ Hidden behind **Advanced** in the New Team Project dialog.
 - The feed shows such events as **Anonymous member**. A nullifier per
   (member, task, kind) can limit actions to one each, for example one vote
   per sign-off.
-- **Every anonymous event costs a fee**, since the chain does the check.
-- ⚠ **The paying wallet is public and links posts.** If one member pays
-  every fee from one wallet, their posts become linkable to each other and to
-  that wallet. Anonymous mode is only truly anonymous with a fresh wallet per
-  post or a shared fee payer. ⏳ Decide which before T5.
+- **Every anonymous event costs a fee**, since the chain does the check. The
+  **team wallet** pays it (§3.5), so the paying wallet is the same for every
+  member and links no post to anyone.
+- **Quota without identity:** the nullifier is `hash(secret, day, k)` with
+  `k` below the policy's daily limit, so each member can post at most that
+  many anonymous events a day and nobody learns who posted which. ⏳ Check in
+  T5.
+- ⚠ **The carrier can still reveal the sender.** Anonymous posts don't go in
+  the author's own folder directory. They go to a shared `anon/` directory
+  under random file names, or to the relay's anonymous endpoint. A relay
+  still sees IP addresses, and a sync provider may see which device wrote a
+  file. The dialog says so; real anonymity against the relay needs Tor or
+  similar.
 
 ---
 
@@ -321,14 +364,23 @@ trait Carrier {
 
 ### 6.3 Anchoring (ids only)
 
-- `anchor(event_id)` records the id in the contract. Anyone holding the event
-  can then prove it existed by that block, and nobody, not even a lead, can
-  quietly drop it.
+- **In batches.** The fee payer (§3.5) collects the ids of events the policy
+  says to anchor, every `batch_minutes` (default 10) or at 256 ids, whichever
+  comes first. It builds a SHA-256 Merkle tree of them and calls
+  `anchor_batch(root)`: **one fee per batch, not per event**.
+- It then publishes an **anchor receipt** for each event through the carrier:
+  `{event id, root, index, path, tx hash}`. Receipts are unsigned; anyone
+  checks one by recomputing the root and finding it in the contract.
+- Anyone holding the event can then prove it existed by that block, and
+  nobody, not even a lead, can quietly drop it. Only roots go on-chain, so
+  not even the number of events per batch is public.
 - Anchored events show the block time in the feed. A missing anchor that the
   policy requires is flagged ("not anchored yet" while pending, an error after
   an hour).
-- ⏳ Fee per anchor, measured on devnet before T4. Anchoring comments is off
-  by default for that reason.
+- A missed batch (payer offline) is retried; events wait as "not anchored
+  yet". Any lead can stand in as payer only through a policy change.
+- ⏳ Fee per batch, measured on devnet before T4. With batching, anchoring
+  comments becomes affordable, but it stays off by default.
 
 ### 6.4 Attachments: only encrypted
 
@@ -442,21 +494,82 @@ Backups include all team tables and team keys. They don't include signing keys
 | Phase | Content | Done when |
 |---|---|---|
 | **T0** | Identity, recovery phrase, pre-rotation, event format, signing, encryption, hash chains, verification rules, tables | unit tests: golden vectors, tampering, gaps, forks, rotation with `last_good_seq`, thief's events after rotation rejected |
-| **T1** | Team contract: policy hash, leads, propose/approve/adopt, rotate, bind | compiled with full keys and executed; devnet end-to-end with 2 leads, including a stolen-key rotation and removing a lead |
+| **T1** | Team contract: policy hash, up to 7 leads, propose/approve/adopt, inactive-lead removal, rotate, bind, `anchor_batch`; team wallet paying for someone else's proven call | compiled with full keys and executed; devnet end-to-end with 2 leads, including a stolen-key rotation and removing a lead |
 | **T2** | Signed roster + folder + commit, status, comments + task thread + feed + governance in feed | two Metis instances sharing a folder against devnet: create, invite, commit, comment, propose, approve, adopt, rotate, remove (headless screenshots) |
 | **T3** | Relay, encrypted attachments, pruning | same scenario through a local relay; relay refuses unsigned, non-member and unapproved prunes; plaintext never leaves the machine (test asserts it) |
-| **T4** | On-chain list mode and anchoring | fees measured and written here; anchored events show block time |
-| **T5** | Anonymous mode (advanced) | Merkle proof and nullifiers on devnet; fee-payer decision of §4.3 implemented |
+| **T4** | On-chain list mode and batch anchoring with receipts | fees per batch measured and written here; anchored events show block time; receipts verify |
+| **T5** | Anonymous mode (advanced) | Merkle proof, nullifier quota and team-wallet payment on devnet; posts from different members unlinkable on-chain |
+
+### 11.1 Implementation steps
+
+Each phase ends with its tests green and a commit. T0 and T1 can run in
+parallel; everything after needs both.
+
+**T0. Identities and events (Rust only, no network).**
+1. `src/team/identity.rs`: identity root ↔ 24-word phrase, derivation of
+   signing key *n*, exchange key *n*, chain secret *n* (domain-separated
+   SHA-256 / HKDF), next-key commitments, identity id.
+2. `src/team/event.rs`: event and body types, canonical bytes, Ed25519
+   signing, XChaCha20-Poly1305 bodies per epoch, event id, hash chain.
+3. `src/team/verify.rs`: acceptance rules: signature, known author and key
+   generation, chain continuity, forks, revocation `last_good_seq`, rotation
+   `last_good_seq`, epoch keys, lead-only kinds.
+4. `src/team/rotate.rs`: `key.rotate` build and check; team-key epochs
+   wrapped per member (X25519 + XChaCha20-Poly1305).
+5. Store: the §8 tables (migration), backup/restore v4 including them.
+6. Tests: golden vectors, tampering, gaps, forks, stolen-key rotation,
+   wrong epoch, revoked author, backup round trip.
+
+**T1. Team contract.**
+1. `midnight/team/team.compact` with the §3.3 circuits, at most 7 leads;
+   `build.sh --check` like the notary.
+2. Prove on the local devnet that a third party can pay for a call someone
+   else proved (§3.5), or switch to the fallback and say so here.
+3. Rust: deploy and call through `src/native/` (generalise the notary call
+   path to any compiled contract and circuit), state reads through the
+   indexer, decoding of the team contract's ledger.
+4. `metis team deploy|propose|approve|adopt|check-in|rotate|bind|anchor`
+   for tests.
+5. Devnet end-to-end: 2 leads, adopt a change, stolen-key rotation, remove
+   a lead, inactive-lead notice cancelled and then run out.
+
+**T2. First usable version (roster + folder).**
+1. Folder carrier (§6.1) with a watcher and rescans.
+2. Team sync engine: fetch, verify, store, apply to items (`team_uuid`),
+   publish local changes; policy check against the chain.
+3. Team setup: Make Team Project dialog, invite file, join, leave.
+4. Tasks: publish/edit, I'll Do This/Release, status, comments.
+5. UI: details thread, Sidebar → Activity with filters and unread, team
+   settings page with proposals, notifications, status bar.
+6. Two-instance end-to-end on devnet with headless screenshots.
+
+**T3. Relay, attachments, pruning.**
+1. `metis relay` (HTTP, long-poll, signature and membership checks).
+2. Encrypted attachment blobs (64 KB chunks) on both carriers.
+3. Prune requests, adoption, relay and folder deletion.
+4. Tests: refusals, and an assertion that no plaintext reaches a carrier.
+
+**T4. On-chain list and batch anchoring.**
+1. Members in the contract: add/remove/bind through the team wallet.
+2. Fee payer service: quotas, monthly cap, batching every 10 min or 256 ids,
+   receipts.
+3. Feed: block times, "not anchored yet", receipt checks.
+4. Fees measured on devnet and written in §6.3.
+
+**T5. Anonymous mode.**
+1. Merkle leaves, `anchor_anon`, nullifier quota.
+2. `anon/` folder drop and the relay's anonymous endpoint.
+3. Devnet end-to-end; posts unlinkable on-chain.
+
+**Release.** Preview run, README Teams section, CHANGELOG, security review.
 
 ---
 
 ## 12. Open questions
 
-- Maximum number of leads (it bounds the approval check in the circuit).
-- Anonymous mode fee payer: fresh wallet per post, or a team-funded payer.
-- Fee per anchor and whether to batch ids (one anchor for many events).
+- None open. New ones go here as phases uncover them.
 
-## 13. Decisions (2026-11-20)
+## 13. Decisions (2026-11-20, 2026-11-21)
 
 - Everyone can replace a compromised key → pre-rotation (§2.2).
 - Chain carries event ids only (§6.3).
@@ -468,3 +581,7 @@ Backups include all team tables and team keys. They don't include signing keys
   members (§3, §7).
 - A lead inactive for `inactive_days` can be removed by all the other leads
   after a visible notice period that the lead can cancel by acting (§3.2).
+- At most 7 leads (§3.2).
+- A shared team wallet pays anonymous posts, members' calls and anchor
+  batches (§3.5, §4.3).
+- Event ids are anchored in batches (§6.3).
