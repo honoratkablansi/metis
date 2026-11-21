@@ -8,12 +8,15 @@
 
 #![allow(dead_code)] // The UI and sync engine that use all of this come in T2.
 
+pub mod carrier;
 pub mod crypto;
 pub mod db;
 pub mod event;
 pub mod identity;
 pub mod keystore;
+pub mod session;
 pub mod verify;
+pub mod view;
 
 #[cfg(test)]
 mod tests;

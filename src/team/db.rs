@@ -72,7 +72,8 @@ pub fn migrate(conn: &Connection) -> Result<()> {
             read INTEGER NOT NULL DEFAULT 0,
             anchored_block INTEGER,
             anchored_time_ms INTEGER,
-            received_at TEXT NOT NULL
+            received_at TEXT NOT NULL,
+            published INTEGER NOT NULL DEFAULT 1
          );
          CREATE INDEX IF NOT EXISTS team_events_by_team ON team_events (team_id, time);
          CREATE TABLE IF NOT EXISTS team_proposals (
@@ -276,8 +277,8 @@ impl Store {
     pub fn add_own_team_event(&mut self, team: Id, ev: &Event) -> Result<()> {
         let tx = self.conn.transaction()?;
         tx.execute(
-            "INSERT OR IGNORE INTO team_events (id, team_id, author, seq, raw, time, received_at, read)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1)",
+            "INSERT OR IGNORE INTO team_events (id, team_id, author, seq, raw, time, received_at, read, published)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, 0)",
             params![&ev.id()[..], team, ev.author.id().map(|a| a.to_vec()), ev.seq as i64, ev.to_bytes(), ev.time, now_string()],
         )?;
         tx.execute(
@@ -285,6 +286,18 @@ impl Store {
             params![team, ev.seq as i64, &ev.id()[..]],
         )?;
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Our events the carrier hasn't taken yet, in order.
+    pub fn unpublished_team_events(&self, team: Id) -> Result<Vec<Vec<u8>>> {
+        let mut st = self.conn.prepare("SELECT raw FROM team_events WHERE team_id = ?1 AND published = 0 ORDER BY seq")?;
+        let v = st.query_map(params![team], |r| r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(v)
+    }
+
+    pub fn mark_team_event_published(&mut self, id: &EventId) -> Result<()> {
+        self.conn.execute("UPDATE team_events SET published = 1 WHERE id = ?1", params![&id[..]])?;
         Ok(())
     }
 
