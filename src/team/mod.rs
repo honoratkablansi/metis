@@ -8,6 +8,7 @@
 
 #![allow(dead_code)] // The UI and sync engine that use all of this come in T2.
 
+pub mod anchor;
 pub mod blob;
 pub mod carrier;
 pub mod cli;
@@ -16,6 +17,7 @@ pub mod db;
 pub mod event;
 pub mod identity;
 pub mod keystore;
+pub mod policy;
 pub mod relay;
 pub mod session;
 pub mod verify;
