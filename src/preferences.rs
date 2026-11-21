@@ -1280,6 +1280,8 @@ impl Workspace {
             Modal::TeamCreate(project) => (self.render_team_create(project, cx), false),
             Modal::TeamJoin(path) => (self.render_team_join(path, cx), false),
             Modal::TeamSettings(team) => (self.render_team_settings(team, cx), false),
+            Modal::TeamPropose(team) => (self.render_team_propose(team, cx), false),
+            Modal::TeamLeadOffer(team) => (self.render_team_lead_offer(team, cx), false),
         };
         Some(
             div()

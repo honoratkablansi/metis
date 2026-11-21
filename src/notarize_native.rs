@@ -267,11 +267,6 @@ impl NativeNotary {
         )
     }
 
-    /// The endpoints, for reading team contracts.
-    pub fn endpoints(&self) -> &native::Endpoints {
-        &self.endpoints
-    }
-
     pub fn notarize(&self, commitment: &[u8; 32]) -> Result<NotarizeOutcome, NotaryError> {
         let _one_at_a_time = lock(&self.sending);
         let contract = self.config.contract_address.as_deref().ok_or_else(|| {

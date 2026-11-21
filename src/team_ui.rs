@@ -35,6 +35,9 @@ use crate::workspace::{Modal, PrefPage, View, Workspace};
 const SYNC_EVERY: Duration = Duration::from_secs(20);
 
 pub struct TeamInputs {
+    pub inactive_days: Entity<InputState>,
+    pub notice_days: Entity<InputState>,
+    pub retention_days: Entity<InputState>,
     pub name: Entity<InputState>,
     pub phrase: Entity<InputState>,
     pub comment: Entity<InputState>,
@@ -64,6 +67,11 @@ pub struct TeamUi {
     pub chain: HashMap<Id, crate::team::contract::TeamState>,
     /// Share with Team: record the team on Midnight.
     pub on_chain: bool,
+    /// Propose dialog switches.
+    pub draft_prune_allowed: bool,
+    pub draft_anchor_comments: bool,
+    /// A team contract call is running, per team.
+    pub chain_busy: HashSet<Id>,
 }
 
 impl TeamUi {
@@ -86,6 +94,9 @@ impl TeamUi {
             busy: false,
             ticking: false,
             inputs: TeamInputs {
+                inactive_days: input("Days without activity before a lead counts as inactive (30 or more)", window, cx),
+                notice_days: input("Notice period in days (7 or more)", window, cx),
+                retention_days: input("Days before old updates may be pruned", window, cx),
                 name: input("Your name, as your team will see it", window, cx),
                 phrase: cx.new(|cx| {
                     InputState::new(window, cx)
@@ -104,6 +115,9 @@ impl TeamUi {
             activity_team: None,
             chain: HashMap::new(),
             on_chain: true,
+            draft_prune_allowed: true,
+            draft_anchor_comments: false,
+            chain_busy: HashSet::new(),
         }
     }
 
@@ -305,7 +319,9 @@ impl Workspace {
                     }
                     let mut s = Session::open(&mut this.store, team, &me)?;
                     s.mark_published(&published)?;
-                    s.ingest(fetched, &facts)
+                    let out = s.ingest(fetched, &facts)?;
+                    this.team_apply_governance(team, &out.view, cx);
+                    Ok(out)
                 });
                 match applied {
                     Ok(out) => {
@@ -322,6 +338,50 @@ impl Workspace {
             });
         })
         .detach();
+    }
+
+    /// After a sync of an on-chain team: keep the adopted policy, and carry
+    /// out adopted prunes on our own events (once each).
+    fn team_apply_governance(&mut self, team: Id, view: &TeamView, cx: &mut Context<Self>) {
+        let Some(state) = self.teams.chain.get(&team).cloned() else { return };
+        let Ok(Some(row)) = self.store.team(team) else { return };
+        if let Some(p) = crate::team::governance::active_policy(view, &state, row.policy.as_deref())
+            && row.policy.as_deref() != Some(&p.to_bytes()[..])
+            && let Err(e) = self.store.set_team_policy(team, &p.to_bytes(), &p.hash())
+        {
+            log::error!("storing the adopted policy: {e:#}");
+        }
+        let mut config = self.store.team_config(team).unwrap_or_default();
+        let done: Vec<String> = config
+            .get("pruned")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            .unwrap_or_default();
+        let todo: Vec<_> = crate::team::governance::adopted_prunes(view, &state)
+            .into_iter()
+            .filter(|r| !done.contains(&to_hex(&r.hash())))
+            .collect();
+        let (Some(me), Some(carrier)) = (self.teams.identity.clone(), self.teams.carriers.get(&team).cloned()) else { return };
+        for r in todo {
+            let hash = to_hex(&r.hash());
+            let mut list = done.clone();
+            list.push(hash);
+            config["pruned"] = serde_json::Value::from(list);
+            let _ = self.store.set_team_config(team, &config);
+            let before = r.before.clone();
+            let carrier = carrier.clone();
+            let id = me.id;
+            cx.background_executor()
+                .spawn(async move {
+                    if let Ok(mut c) = carrier.lock() {
+                        match c.prune_before(&id, &before) {
+                            Ok(n) => log::info!("pruned {n} of our events from before {before}"),
+                            Err(e) => log::warn!("pruning: {e:#}"),
+                        }
+                    }
+                })
+                .detach();
+        }
     }
 
     /// Desktop notifications for new comments and status changes by others
@@ -396,6 +456,7 @@ impl Workspace {
     /// phrase (a new computer).
     fn team_apply_phrase(&mut self, cx: &mut Context<Self>) {
         let phrase = self.teams.inputs.phrase.read(cx).value().trim().to_string();
+        let phrase_for_chain = phrase.clone();
         let current = self.teams.identity.clone();
         let stored = self.store.team_identity().ok().flatten();
         self.teams.busy = true;
@@ -428,6 +489,12 @@ impl Workspace {
                         }
                     }
                     Ok((me, rotated))
+                })
+                .map(|(me, rotated)| {
+                    if rotated {
+                        this.team_rotate_on_chain(&me, &phrase_for_chain, cx);
+                    }
+                    (me, rotated)
                 });
                 match done {
                     Ok((me, rotated)) => {
@@ -451,6 +518,29 @@ impl Workspace {
             });
         })
         .detach();
+    }
+
+    /// After a key replacement: rotate our lead id in every on-chain team
+    /// where the chain knows an older generation of ours (needs the phrase).
+    fn team_rotate_on_chain(&mut self, me: &Identity, phrase: &str, cx: &mut Context<Self>) {
+        let Ok(root) = crate::team::identity::IdentityRoot::from_phrase(phrase) else { return };
+        let teams: Vec<(Id, String)> = self.store.teams().unwrap_or_default().into_iter().map(|t| (t.id, t.uuid)).collect();
+        for (team, uuid) in teams {
+            let (Some(state), Ok(uuid)) = (self.teams.chain.get(&team), uuid::Uuid::parse_str(&uuid)) else { continue };
+            let Some(from) = crate::team::chain::my_generation(me, &uuid, state, crate::team::chain::ChainRole::Lead) else { continue };
+            if from >= me.key_log.current_generation() {
+                continue;
+            }
+            match crate::team::chain::rotation(&root, from, &uuid, crate::team::chain::ChainRole::Lead) {
+                Ok((old_id, new_id, new_next, next_secret)) => self.team_chain_call(
+                    team,
+                    "Replacing your lead key on Midnight",
+                    move |_, _| Ok(crate::team::program::Action::RotateLead { old_id, new_id, new_next, next_secret }),
+                    cx,
+                ),
+                Err(e) => log::error!("on-chain rotation: {e:#}"),
+            }
+        }
     }
 
     // ----- team actions -----------------------------------------------------
@@ -736,6 +826,239 @@ impl Workspace {
             });
         })
         .detach();
+    }
+
+    // ----- team contract actions --------------------------------------------
+
+    /// Run a team contract call from the Notarize wallet in the background,
+    /// then sync. `build` makes the action from the chain's time and state.
+    #[cfg(feature = "native")]
+    fn team_chain_call(
+        &mut self,
+        team: Id,
+        what: &'static str,
+        build: impl Fn(u64, &crate::team::contract::TeamState) -> anyhow::Result<crate::team::program::Action> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(notary) = self.notarize.notary.clone() else {
+            return self.show_message("Turn on Notarize (Preferences → Accounts → Midnight): team decisions are recorded with its wallet.", cx);
+        };
+        let Some(row) = self.store.team(team).ok().flatten() else { return };
+        let Ok(address) = crate::notary::from_hex32(&row.contract_address) else {
+            return self.show_message("This team isn't recorded on Midnight.", cx);
+        };
+        if notary.config().network.id() != row.network {
+            return self.show_message(format!("This team is on {}; switch Notarize to that network first.", row.network), cx);
+        }
+        if !self.teams.chain_busy.insert(team) {
+            return self.show_message("Another decision for this team is still being recorded.", cx);
+        }
+        self.show_message(format!("{what}: recording on Midnight…"), cx);
+        let task = cx.background_executor().spawn(async move { notary.team_call(address, &build) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.teams.chain_busy.remove(&team);
+                match result {
+                    Ok(_) => {
+                        this.show_message(format!("{what}: recorded."), cx);
+                        this.team_sync(team, cx);
+                    }
+                    Err(e) => this.show_error(anyhow::anyhow!("{what}: {e}"), cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    #[cfg(not(feature = "native"))]
+    fn team_chain_call(
+        &mut self,
+        _team: Id,
+        _what: &'static str,
+        _build: impl Fn(u64, &crate::team::contract::TeamState) -> anyhow::Result<crate::team::program::Action> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_message("This build of Metis can't record team decisions on Midnight.", cx);
+    }
+
+    /// Our lead secret in a team's contract (the generation the chain knows).
+    fn team_lead_secret(&self, team: Id) -> anyhow::Result<[u8; 32]> {
+        let me = self.teams.identity.as_ref().ok_or_else(|| anyhow::anyhow!("no team identity"))?;
+        let row = self.store.team(team)?.ok_or_else(|| anyhow::anyhow!("no such team"))?;
+        let uuid = uuid::Uuid::parse_str(&row.uuid)?;
+        let state = self.teams.chain.get(&team).ok_or_else(|| anyhow::anyhow!("the team contract hasn't been read yet; sync first"))?;
+        let generation = crate::team::chain::my_generation(me, &uuid, state, crate::team::chain::ChainRole::Lead)
+            .ok_or_else(|| anyhow::anyhow!("you aren't a lead in this team's contract"))?;
+        crate::team::chain::secret_of(me, generation, &uuid).ok_or_else(|| anyhow::anyhow!("this device lacks that key generation"))
+    }
+
+    /// Propose on-chain and share the proposal's contents with the team.
+    fn team_propose(&mut self, team: Id, doc: crate::team::governance::ProposalDoc, cx: &mut Context<Self>) {
+        let secret = match self.team_lead_secret(team) {
+            Ok(s) => s,
+            Err(e) => return self.show_error(e, cx),
+        };
+        let proposal = match doc.proposal() {
+            Ok(p) => p,
+            Err(e) => return self.show_error(e, cx),
+        };
+        let body = doc.body();
+        // The contents first: they're encrypted, and the chain call may take a minute.
+        self.team_with_session(team, cx, move |s, _| s.append(&body, None).map(drop));
+        self.team_chain_call(
+            team,
+            "Proposal",
+            move |now, _| Ok(crate::team::program::Action::Propose { proposal, now, lead_secret: secret }),
+            cx,
+        );
+    }
+
+    fn team_approve(&mut self, team: Id, proposal: crate::team::contract::Proposal, cx: &mut Context<Self>) {
+        let secret = match self.team_lead_secret(team) {
+            Ok(s) => s,
+            Err(e) => return self.show_error(e, cx),
+        };
+        self.team_chain_call(
+            team,
+            "Approval",
+            move |now, _| Ok(crate::team::program::Action::Approve { proposal, now, lead_secret: secret }),
+            cx,
+        );
+    }
+
+    fn team_adopt(&mut self, team: Id, pending: crate::team::governance::Pending, cx: &mut Context<Self>) {
+        use crate::team::contract::ProposalKind;
+        let proposal = pending.proposal;
+        let policy_bytes = pending.doc.new_policy().ok().flatten().map(|p| (p.to_bytes(), p.hash()));
+        match proposal.kind {
+            ProposalKind::RemoveInactive => {
+                let finish = matches!(pending.stage, crate::team::governance::Stage::Notice { .. });
+                self.team_chain_call(
+                    team,
+                    if finish { "Removing the inactive lead" } else { "Starting the notice period" },
+                    move |now, _| {
+                        Ok(if finish {
+                            crate::team::program::Action::AdoptInactiveFinish { proposal }
+                        } else {
+                            crate::team::program::Action::AdoptInactiveStart { proposal, now }
+                        })
+                    },
+                    cx,
+                );
+            }
+            _ => {
+                if let Some((bytes, hash)) = policy_bytes
+                    && let Err(e) = self.store.set_team_policy(team, &bytes, &hash)
+                {
+                    return self.show_error(e, cx);
+                }
+                self.team_chain_call(team, "Adopting", move |_, _| Ok(crate::team::program::Action::Adopt { proposal }), cx);
+            }
+        }
+    }
+
+    fn team_check_in(&mut self, team: Id, cx: &mut Context<Self>) {
+        let secret = match self.team_lead_secret(team) {
+            Ok(s) => s,
+            Err(e) => return self.show_error(e, cx),
+        };
+        self.team_chain_call(team, "Check-in", move |now, _| Ok(crate::team::program::Action::CheckIn { now, lead_secret: secret }), cx);
+    }
+
+    fn team_submit_policy_change(&mut self, team: Id, cx: &mut Context<Self>) {
+        let result = (|| -> anyhow::Result<crate::team::governance::ProposalDoc> {
+            let state = self.teams.chain.get(&team).ok_or_else(|| anyhow::anyhow!("sync the team first"))?;
+            let view = self.teams.views.get(&team).cloned().unwrap_or_default();
+            let row = self.store.team(team)?.ok_or_else(|| anyhow::anyhow!("no such team"))?;
+            let mut policy = crate::team::governance::active_policy(&view, state, row.policy.as_deref())
+                .ok_or_else(|| anyhow::anyhow!("this device doesn't have the team's current policy"))?;
+            let num = |e: &Entity<InputState>, cx: &Context<Self>| e.read(cx).value().trim().parse::<u32>().ok();
+            if let Some(n) = num(&self.teams.inputs.inactive_days, cx) {
+                policy.inactive_lead.inactive_days = n;
+            }
+            if let Some(n) = num(&self.teams.inputs.notice_days, cx) {
+                policy.inactive_lead.notice_days = n;
+            }
+            if let Some(n) = num(&self.teams.inputs.retention_days, cx) {
+                policy.retention.min_age_days = n;
+            }
+            policy.retention.prune_allowed = self.teams.draft_prune_allowed;
+            policy.anchor.comment = self.teams.draft_anchor_comments;
+            policy.validate()?;
+            anyhow::ensure!(policy.hash() != state.policy, "nothing changed");
+            let p = crate::team::contract::Proposal::set_policy(
+                policy.hash(),
+                state.payer,
+                policy.inactive_secs(),
+                policy.notice_secs(),
+                crate::team::governance::nonce()?,
+            );
+            let mut doc = crate::team::governance::ProposalDoc::new(&p);
+            doc.policy = Some(crate::team::crypto::to_b64(&policy.to_bytes()));
+            Ok(doc)
+        })();
+        match result {
+            Ok(doc) => {
+                self.modal = Some(Modal::TeamSettings(team));
+                self.team_propose(team, doc, cx);
+            }
+            Err(e) => self.show_error(e, cx),
+        }
+    }
+
+    fn team_request_prune(&mut self, team: Id, cx: &mut Context<Self>) {
+        let result = (|| -> anyhow::Result<crate::team::governance::ProposalDoc> {
+            let state = self.teams.chain.get(&team).ok_or_else(|| anyhow::anyhow!("sync the team first"))?;
+            let view = self.teams.views.get(&team).cloned().unwrap_or_default();
+            let row = self.store.team(team)?.ok_or_else(|| anyhow::anyhow!("no such team"))?;
+            let policy = crate::team::governance::active_policy(&view, state, row.policy.as_deref())
+                .ok_or_else(|| anyhow::anyhow!("this device doesn't have the team's current policy"))?;
+            anyhow::ensure!(policy.retention.prune_allowed, "the team's policy doesn't allow pruning");
+            let before = (chrono::Utc::now() - chrono::Duration::days(i64::from(policy.retention.min_age_days))).format("%Y-%m-%d").to_string();
+            let req = crate::team::governance::PruneRequest { team: row.uuid.clone(), before };
+            let p = crate::team::contract::Proposal::prune(req.hash(), crate::team::governance::nonce()?);
+            let mut doc = crate::team::governance::ProposalDoc::new(&p);
+            doc.prune = Some(req);
+            Ok(doc)
+        })();
+        match result {
+            Ok(doc) => self.team_propose(team, doc, cx),
+            Err(e) => self.show_error(e, cx),
+        }
+    }
+
+    /// A member's offer to lead: their chain ids for this team, from the phrase.
+    fn team_send_lead_offer(&mut self, team: Id, cx: &mut Context<Self>) {
+        let Some(me) = self.teams.identity.clone() else { return };
+        let phrase = self.teams.inputs.phrase.read(cx).value().trim().to_string();
+        let result = (|| -> anyhow::Result<Body> {
+            let root = crate::team::identity::IdentityRoot::from_phrase(&phrase)?;
+            anyhow::ensure!(root.id() == me.id, "that recovery phrase belongs to another identity");
+            let row = self.store.team(team)?.ok_or_else(|| anyhow::anyhow!("no such team"))?;
+            let uuid = uuid::Uuid::parse_str(&row.uuid)?;
+            let ids = crate::team::chain::ids_from_root(&root, me.key_log.current_generation(), &uuid, crate::team::chain::ChainRole::Lead);
+            Ok(Body::LeadOffer { chain_id: to_hex(&ids.id), next: to_hex(&ids.next) })
+        })();
+        match result {
+            Ok(body) => {
+                self.modal = Some(Modal::TeamSettings(team));
+                self.team_with_session(team, cx, move |s, _| s.append(&body, None).map(drop));
+                self.show_message("Offer sent. A lead can now propose you as a co-lead; every lead must approve.", cx);
+            }
+            Err(e) => self.show_error(e, cx),
+        }
+    }
+
+    fn team_propose_co_lead(&mut self, team: Id, member: IdentityId, chain_id: [u8; 32], next: [u8; 32], name: String, cx: &mut Context<Self>) {
+        let nonce = match crate::team::governance::nonce() {
+            Ok(n) => n,
+            Err(e) => return self.show_error(e, cx),
+        };
+        let p = crate::team::contract::Proposal::add_lead(chain_id, next, member, nonce);
+        let mut doc = crate::team::governance::ProposalDoc::new(&p);
+        doc.name = Some(name);
+        self.team_propose(team, doc, cx);
     }
 
     // ----- menus ------------------------------------------------------------
@@ -1233,6 +1556,9 @@ impl Workspace {
         if !rows.is_empty() {
             sections.push(group(Some("People"), rows, cx).into_any_element());
         }
+        if let Some(section) = self.team_chain_section(team, &view, lead, cx) {
+            sections.push(section);
+        }
         if let Some(e) = self.teams.errors.get(&team) {
             sections.push(div().px(px(4.)).text_xs().text_color(t.danger).child(e.clone()).into_any_element());
         }
@@ -1290,6 +1616,291 @@ impl Workspace {
                     .children(sections),
             )
             .child(buttons)
+            .into_any_element()
+    }
+
+    /// Team Settings' "On Midnight" part: contract, policy, leads, proposals.
+    fn team_chain_section(&self, team: Id, view: &TeamView, lead: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use crate::team::governance::{self, Stage};
+        let row = self.store.team(team).ok().flatten()?;
+        if row.contract_address.is_empty() {
+            return None;
+        }
+        let t = theme(cx).clone();
+        let busy = self.teams.chain_busy.contains(&team);
+        let Some(state) = self.teams.chain.get(&team).cloned() else {
+            return Some(
+                div()
+                    .px(px(4.))
+                    .text_xs()
+                    .text_color(t.text_muted)
+                    .child(format!("On Midnight ({}): contract {}…, not read yet.", row.network, &row.contract_address[..12]))
+                    .into_any_element(),
+            );
+        };
+        let policy = governance::active_policy(view, &state, row.policy.as_deref());
+        let mut rows: Vec<AnyElement> = vec![];
+        rows.push(
+            pref_row(
+                "tm-chain",
+                "Team contract",
+                Some(
+                    format!(
+                        "{} · {}… · {}",
+                        row.network,
+                        &row.contract_address[..12],
+                        match &policy {
+                            Some(_) => "policy matches the chain",
+                            None => "this device doesn't have the policy the chain names",
+                        }
+                    )
+                    .as_str(),
+                ),
+                div(),
+                cx,
+            )
+            .into_any_element(),
+        );
+        for id in state.current_leads() {
+            let identity = state.lead_identity.get(id).copied().unwrap_or_default();
+            let seen = state.last_seen.get(id).copied().unwrap_or(0);
+            let seen = if seen == 0 {
+                "not seen on-chain yet".to_string()
+            } else {
+                chrono::DateTime::from_timestamp(seen as i64, 0)
+                    .map(|d| format!("last seen {}", d.with_timezone(&chrono::Local).format("%-d %b %Y")))
+                    .unwrap_or_default()
+            };
+            rows.push(
+                pref_row(
+                    SharedString::from(format!("tm-lead-{}", to_hex(id))),
+                    format!("Lead · {}", view.name_of(&identity)),
+                    Some(seen.as_str()),
+                    div(),
+                    cx,
+                )
+                .into_any_element(),
+            );
+        }
+
+        // Proposals.
+        for p in governance::proposals(view, &state).into_iter().filter(|p| p.stage != Stage::Adopted).take(10) {
+            let what = match p.proposal.kind {
+                crate::team::contract::ProposalKind::SetPolicy => {
+                    let diff = match (&policy, p.doc.new_policy().ok().flatten()) {
+                        (Some(old), Some(new)) => old.diff(&new).join("; "),
+                        _ => "a new policy".into(),
+                    };
+                    format!("Change the rules: {diff}")
+                }
+                crate::team::contract::ProposalKind::AddLead => format!("Add {} as a lead", p.doc.name.clone().unwrap_or_else(|| "someone".into())),
+                crate::team::contract::ProposalKind::RemoveLead => "Remove a lead".into(),
+                crate::team::contract::ProposalKind::Prune => format!(
+                    "Prune updates from before {}",
+                    p.doc.prune.as_ref().map(|r| r.before.clone()).unwrap_or_default()
+                ),
+                crate::team::contract::ProposalKind::RemoveInactive => "Remove an inactive lead (after a notice period)".into(),
+            };
+            let stage = match &p.stage {
+                Stage::Open { approved, missing } => format!("{approved} approved, waiting for {}", missing.len()),
+                Stage::Ready => "every lead approved".into(),
+                Stage::Notice { deadline } => format!(
+                    "notice period until {}",
+                    chrono::DateTime::from_timestamp(*deadline as i64, 0).map(|d| d.format("%-d %b %Y").to_string()).unwrap_or_default()
+                ),
+                Stage::NotOnChain => "not on the chain yet".into(),
+                Stage::Adopted => "adopted".into(),
+            };
+            let my_secret = self.team_lead_secret(team).ok();
+            let i_approved = my_secret.is_some_and(|s| {
+                state.approvals.get(&p.proposal.hash()).is_some_and(|a| a.contains(&crate::team::contract::lead_id(&s)))
+            });
+            let key = to_hex(&p.event);
+            let proposal = p.proposal;
+            let pending = p.clone();
+            rows.push(
+                div()
+                    .id(SharedString::from(format!("tm-prop-{key}")))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(12.))
+                    .py(px(8.))
+                    .child(icon("activity", px(16.), t.text))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_sm().whitespace_normal().child(what))
+                            .child(div().text_xs().text_color(t.text_muted).child(format!(
+                                "{} · proposed by {}",
+                                stage,
+                                p.by.map(|b| view.name_of(&b)).unwrap_or_default()
+                            ))),
+                    )
+                    .when(lead && !i_approved && matches!(p.stage, Stage::Open { .. }), |d| {
+                        d.child(
+                            Button::new(SharedString::from(format!("tm-approve-{key}")))
+                                .label("Approve")
+                                .small()
+                                .primary()
+                                .disabled(busy)
+                                .on_click(cx.listener(move |this, _, _, cx| this.team_approve(team, proposal, cx))),
+                        )
+                    })
+                    .when(matches!(p.stage, Stage::Ready | Stage::Notice { .. }), |d| {
+                        d.child(
+                            Button::new(SharedString::from(format!("tm-adopt-{key}")))
+                                .label(if matches!(p.stage, Stage::Notice { .. }) { "Finish" } else { "Adopt" })
+                                .small()
+                                .primary()
+                                .disabled(busy)
+                                .on_click(cx.listener(move |this, _, _, cx| this.team_adopt(team, pending.clone(), cx))),
+                        )
+                    })
+                    .into_any_element(),
+            );
+        }
+
+        // Lead offers (for leads to act on).
+        if lead {
+            for (id, body) in &view.bodies {
+                let Body::LeadOffer { chain_id, next } = body else { continue };
+                let Some(f) = view.feed.iter().find(|f| f.id == *id) else { continue };
+                let Some(author) = f.author else { continue };
+                let (Ok(cid), Ok(nx)) = (crate::team::crypto::from_hex_n::<32>(chain_id), crate::team::crypto::from_hex_n::<32>(next)) else {
+                    continue;
+                };
+                if state.is_lead(&cid) || view.is_lead(&author) {
+                    continue;
+                }
+                let name = view.name_of(&author);
+                let key = to_hex(id);
+                rows.push(
+                    div()
+                        .id(SharedString::from(format!("tm-offer-{key}")))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .px(px(12.))
+                        .py(px(8.))
+                        .child(icon("crown", px(16.), t.text))
+                        .child(div().flex_1().text_sm().child(format!("{name} offers to lead")))
+                        .child(
+                            Button::new(SharedString::from(format!("tm-colead-{key}")))
+                                .label("Propose as Lead")
+                                .small()
+                                .outline()
+                                .disabled(busy)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.team_propose_co_lead(team, author, cid, nx, name.clone(), cx)
+                                })),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
+
+        let mut actions = div().flex().flex_wrap().gap(px(6.)).px(px(12.)).py(px(8.));
+        if lead {
+            actions = actions
+                .child(Button::new("tm-propose").label("Propose Change…").small().outline().disabled(busy).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.modal = Some(Modal::TeamPropose(team));
+                        cx.notify();
+                    },
+                )))
+                .child(Button::new("tm-checkin").label("Check In").small().ghost().disabled(busy).on_click(cx.listener(
+                    move |this, _, _, cx| this.team_check_in(team, cx),
+                )))
+                .when(policy.as_ref().is_some_and(|p| p.retention.prune_allowed), |d| {
+                    d.child(Button::new("tm-prune").label("Request Prune").small().ghost().disabled(busy).on_click(cx.listener(
+                        move |this, _, _, cx| this.team_request_prune(team, cx),
+                    )))
+                });
+        } else {
+            actions = actions.child(Button::new("tm-offer").label("Offer to Lead…").small().ghost().on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.modal = Some(Modal::TeamLeadOffer(team));
+                    cx.notify();
+                },
+            )));
+        }
+        rows.push(actions.into_any_element());
+        Some(group(Some("On Midnight"), rows, cx).into_any_element())
+    }
+
+    pub fn render_team_propose(&mut self, team: Id, cx: &mut Context<Self>) -> AnyElement {
+        let t = theme(cx).clone();
+        let prune = self.teams.draft_prune_allowed;
+        let comments = self.teams.draft_anchor_comments;
+        let field = |label: &'static str, input: &Entity<InputState>| {
+            div().flex().flex_col().gap(px(4.)).child(div().text_xs().text_color(t.text_muted).child(label)).child(Input::new(input))
+        };
+        self.dialog_frame("team-propose", 520., cx)
+            .child(self.dialog_header("Propose a Change", "team-propose-x", cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .px(px(16.))
+                    .child(div().text_sm().child(
+                        "Every lead must approve on Midnight before a change takes effect. Members see the proposal and each approval. Leave a field empty to keep it.",
+                    ))
+                    .child(field("A lead counts as inactive after (days)", &self.teams.inputs.inactive_days))
+                    .child(field("Notice period before removing an inactive lead (days)", &self.teams.inputs.notice_days))
+                    .child(field("Updates may be pruned after (days)", &self.teams.inputs.retention_days))
+                    .child(
+                        pref_row("tp-prune", "Allow pruning", Some("Old updates can be deleted from the folder or relay once every lead agrees"), crate::ui::switch("tp-prune-s", prune, cx), cx)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.teams.draft_prune_allowed = !this.teams.draft_prune_allowed;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        pref_row("tp-comments", "Anchor comments on Midnight", Some("Each comment's id goes into the next batch: a block time for every comment, a little more in fees"), crate::ui::switch("tp-comments-s", comments, cx), cx)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.teams.draft_anchor_comments = !this.teams.draft_anchor_comments;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div().flex().justify_end().gap(px(8.)).p(px(16.)).child(
+                    Button::new("team-propose-go")
+                        .label("Propose")
+                        .primary()
+                        .on_click(cx.listener(move |this, _, _, cx| this.team_submit_policy_change(team, cx))),
+                ),
+            )
+            .into_any_element()
+    }
+
+    pub fn render_team_lead_offer(&mut self, team: Id, cx: &mut Context<Self>) -> AnyElement {
+        self.dialog_frame("team-lead-offer", 480., cx)
+            .child(self.dialog_header("Offer to Lead", "team-offer-x", cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .px(px(16.))
+                    .child(div().text_sm().child(
+                        "Your recovery phrase, once: Metis computes your lead id for this team and a commitment to your next key, and sends them to the leads. Every lead must approve you on Midnight.",
+                    ))
+                    .child(Input::new(&self.teams.inputs.phrase)),
+            )
+            .child(
+                div().flex().justify_end().gap(px(8.)).p(px(16.)).child(
+                    Button::new("team-offer-go")
+                        .label("Send Offer")
+                        .primary()
+                        .on_click(cx.listener(move |this, _, _, cx| this.team_send_lead_offer(team, cx))),
+                ),
+            )
             .into_any_element()
     }
 

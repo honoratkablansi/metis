@@ -35,6 +35,12 @@ pub trait Carrier: Send {
     fn set_access(&mut self, _member: &[u8; 32], _role: &str) -> Result<()> {
         Ok(())
     }
+    /// Pruning (§7): remove our own events claimed before `before`
+    /// (YYYY-MM-DD). Only ours: every member prunes their own.
+    fn prune_before(&mut self, author: &[u8; 32], before: &str) -> Result<usize> {
+        let before = before.to_string();
+        self.prune_own(author, &move |ev| ev.time.as_str() >= before.as_str())
+    }
     /// Remove our own event files (pruning, §7). Only our directory.
     fn prune_own(&mut self, _author: &[u8; 32], _keep: &dyn Fn(&Event) -> bool) -> Result<usize> {
         Ok(0)

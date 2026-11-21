@@ -201,6 +201,10 @@ pub enum Modal {
     /// Join a team from an invite file.
     TeamJoin(PathBuf),
     TeamSettings(Id),
+    /// Propose a change to a team's policy (every lead must approve).
+    TeamPropose(Id),
+    /// Offer to become a lead of a team (needs the recovery phrase).
+    TeamLeadOffer(Id),
 }
 
 /// Reminder chosen in the add dialog, applied once the task exists.

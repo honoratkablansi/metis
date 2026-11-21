@@ -901,11 +901,13 @@ pub fn team_call_synced(
 }
 
 /// [`team_deploy_synced`] from a dev config.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn team_deploy(config: &Config, genesis: &crate::team::program::TeamGenesis, say: impl FnMut(&str)) -> Result<Deployed> {
     config_send(config, say, |s, hooks| team_deploy_synced(s, &config.endpoints, genesis, hooks))
 }
 
 /// [`team_call_synced`] from a dev config.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn team_call(
     config: &Config,
     address: [u8; 32],

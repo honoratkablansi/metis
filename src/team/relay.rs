@@ -148,6 +148,30 @@ impl Relay {
                 let wait = query_param(query, "wait").and_then(|v| v.parse::<u64>().ok()).map(Duration::from_secs).unwrap_or_default();
                 self.get_events(team, after, wait.min(MAX_WAIT))
             }
+            ("DELETE", ["events", "mine"]) => {
+                // Pruning (`docs/TEAMS.md` §7): an author removes their own
+                // events claimed before a date, once the leads adopted it.
+                let who = self.authorize(team, method, url, auth, false)?;
+                let before = query_param(query, "before").unwrap_or("");
+                if before.len() < 10 {
+                    return err(400, "before=YYYY-MM-DD is required");
+                }
+                let db = self.db.lock().expect("relay db");
+                let rows: Vec<(i64, Vec<u8>)> = {
+                    let mut st = db.prepare("SELECT n, raw FROM events WHERE team = ?1 AND author = ?2")?;
+                    st.query_map(params![team, &who[..]], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
+                };
+                let mut removed = 0;
+                for (n, raw) in rows {
+                    if let Ok(ev) = Event::from_bytes(&raw)
+                        && ev.time.as_str() < before
+                    {
+                        db.execute("DELETE FROM events WHERE n = ?1", params![n])?;
+                        removed += 1;
+                    }
+                }
+                Ok(("application/json", json!({"removed": removed}).to_string().into_bytes()))
+            }
             ("POST", ["access"]) => {
                 self.authorize(team, method, url, auth, true)?;
                 let v: Value = serde_json::from_slice(body).map_err(|e| HttpError(400, e.to_string()))?;
@@ -453,6 +477,16 @@ impl Carrier for RelayCarrier {
         RelayCarrier::set_access(self, member, role)
     }
 
+    fn prune_before(&mut self, _author: &[u8; 32], before: &str) -> Result<usize> {
+        let (url, path) = self.url(&format!("events/mine?before={before}"));
+        let mut resp = self.agent.delete(&url).header("Metis-Auth", &self.auth("DELETE", &path)).call().context("reaching the relay")?;
+        let status = resp.status().as_u16();
+        let body = resp.body_mut().read_to_vec()?;
+        Self::check(status, &body, "pruning")?;
+        let v: Value = serde_json::from_slice(&body)?;
+        Ok(v.get("removed").and_then(Value::as_u64).unwrap_or(0) as usize)
+    }
+
     fn describe(&self) -> String {
         format!("relay {}", self.base)
     }
@@ -560,6 +594,14 @@ mod tests {
         assert!(mc.fetch_new().unwrap().is_empty(), "refused reads come back empty");
         let out = Session::open(&mut ls, team, &lead).unwrap().sync(&mut lc, &facts).unwrap();
         assert_eq!(out.view.people[&member.id].role, Role::Member, "relay access is separate from team membership");
+
+        // Pruning removes only the caller's own events.
+        let total = RelayCarrier::new(&base, &uuid, lead.id, lead.current().clone()).unwrap().fetch_new().unwrap().len();
+        let removed = lc.prune_before(&lead.id, "2999-01-01").unwrap();
+        assert!(removed > 0);
+        let left = RelayCarrier::new(&base, &uuid, lead.id, lead.current().clone()).unwrap().fetch_new().unwrap();
+        assert_eq!(left.len(), total - removed);
+        assert!(left.iter().all(|raw| Event::from_bytes(raw).unwrap().author == Author::Id(member.id)));
     }
 
     #[test]
