@@ -8,6 +8,7 @@
 
 #![allow(dead_code)] // The UI and sync engine that use all of this come in T2.
 
+pub mod blob;
 pub mod carrier;
 pub mod cli;
 pub mod crypto;

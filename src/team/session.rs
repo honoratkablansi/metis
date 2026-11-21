@@ -485,6 +485,31 @@ impl<'a> Session<'a> {
         self.append(&Body::Comment { task: task.into(), text: text.into(), reply_to, replaces: None }, None)
     }
 
+    /// The key new events and attachments are encrypted with.
+    pub fn current_key(&self) -> Result<TeamKey> {
+        self.store
+            .team_keys(self.team.id)?
+            .into_iter()
+            .max_by(|a, b| a.epoch.cmp(&b.epoch).then(b.id().cmp(&a.id())))
+            .context("no team key yet: a lead hasn't accepted you")
+    }
+
+    /// Record an attachment whose encrypted blob is already on the carrier
+    /// (see [`seal_attachment`]).
+    pub fn record_attachment(&mut self, task: &str, a: &SealedAttachment) -> Result<()> {
+        self.append(
+            &Body::Attachment {
+                task: task.into(),
+                name: a.name.clone(),
+                size: a.size,
+                sha256: to_hex(&a.sha256),
+                blob: to_hex(&a.id),
+            },
+            None,
+        )
+        .map(drop)
+    }
+
     /// After our key was rotated: vouch for our events in this team.
     pub fn announce_rotation(&mut self) -> Result<()> {
         let body = self.team.position.rotation_body();
@@ -585,6 +610,38 @@ impl<'a> Session<'a> {
     }
 }
 
+/// A file read and encrypted, ready for a carrier.
+pub struct SealedAttachment {
+    pub id: [u8; 32],
+    pub name: String,
+    pub size: u64,
+    pub sha256: [u8; 32],
+    pub blob: Vec<u8>,
+}
+
+/// Read and encrypt a file with the team key. Runs anywhere (the app does
+/// it in the background); nothing is stored or sent.
+pub fn seal_attachment(key: &TeamKey, path: &std::path::Path) -> Result<SealedAttachment> {
+    let plain = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let id = super::crypto::random32()?;
+    let blob = super::blob::seal(key, &id, &plain)?;
+    Ok(SealedAttachment {
+        id,
+        name: path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into()),
+        size: plain.len() as u64,
+        sha256: super::blob::sha256(&plain),
+        blob,
+    })
+}
+
+/// Fetch and decrypt an attachment from its event's fields.
+pub fn open_attachment(carrier: &mut dyn Carrier, keys: &[TeamKey], blob_hex: &str, sha256_hex: &str) -> Result<Vec<u8>> {
+    let id: [u8; 32] = from_hex_n(blob_hex)?;
+    let expected: [u8; 32] = from_hex_n(sha256_hex)?;
+    let blob = carrier.get_blob(&id)?.context("the file isn't on the carrier (yet)")?;
+    super::blob::open(keys, &id, &blob, &expected)
+}
+
 fn now_string_utc() -> String {
     chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
 }
@@ -603,6 +660,15 @@ mod tests {
     use crate::team::identity::IdentityRoot;
     use crate::team::keystore::MemoryKeyStore;
     use crate::team::verify::Membership;
+
+    fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut out = vec![];
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() { out.extend(walk(&p)) } else { out.push(p) }
+        }
+        out
+    }
 
     fn person(b: u8) -> (Store, Identity) {
         let me = Identity::restore(&IdentityRoot::from_bytes([b; 32]).phrase(), 0, &MemoryKeyStore::default()).unwrap();
@@ -678,6 +744,24 @@ mod tests {
         assert_eq!((it.content.as_str(), it.priority, it.project_id), ("Write spec", 2, mp));
         assert_eq!(ms.section(it.section_id.unwrap()).unwrap().name, "Docs");
 
+        // An attachment: encrypted before it reaches the folder.
+        let file = shared.join("..").join(format!("secret-notes-{}.txt", uuid::Uuid::new_v4()));
+        std::fs::write(&file, b"TOP SECRET launch date: 12 December").unwrap();
+        {
+            let key = Session::open(&mut ms, mteam, &member).unwrap().current_key().unwrap();
+            let sealed = seal_attachment(&key, &file).unwrap();
+            mc.put_blob(&sealed.id, &sealed.blob).unwrap();
+            let mut s = Session::open(&mut ms, mteam, &member).unwrap();
+            s.record_attachment(&task_uuid, &sealed).unwrap();
+            s.sync(&mut mc, &facts).unwrap();
+        }
+        std::fs::remove_file(&file).unwrap();
+        for entry in walk(&shared) {
+            let bytes = std::fs::read(&entry).unwrap();
+            assert!(!bytes.windows(10).any(|w| w == b"TOP SECRET"), "plaintext in {}", entry.display());
+            assert!(!String::from_utf8_lossy(&bytes).contains("secret-notes"), "file name in {}", entry.display());
+        }
+
         // The lead's feed shows it all, verified.
         {
             let mut s = Session::open(&mut ls, team, &lead).unwrap();
@@ -686,8 +770,16 @@ mod tests {
             assert_eq!(t.committed, Some(member.id));
             assert_eq!(t.status, Some(TaskStatus::InProgress));
             let kinds: Vec<_> = out.view.feed.iter().map(|f| f.kind).collect();
-            assert_eq!(&kinds[..3], &["comment", "task.status", "task.commit"]);
+            assert_eq!(&kinds[..4], &["attachment", "comment", "task.status", "task.commit"]);
             assert_eq!(out.view.rejected, 0);
+            // The lead opens the attachment.
+            let (blob, sha) = out.view.bodies.values().find_map(|b| match b {
+                Body::Attachment { blob, sha256, .. } => Some((blob.clone(), sha256.clone())),
+                _ => None,
+            }).expect("an attachment event");
+            let keys = s.store.team_keys(team).unwrap();
+            let plain = open_attachment(&mut lc, &keys, &blob, &sha).unwrap();
+            assert_eq!(plain, b"TOP SECRET launch date: 12 December");
 
             // Removal: revoke and a new key the member doesn't get.
             s.remove(&facts, &member.id, None).unwrap();

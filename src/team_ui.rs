@@ -541,6 +541,103 @@ impl Workspace {
         self.team_with_session(team, cx, move |s, _| s.comment(&uuid, &text, None).map(drop));
     }
 
+    /// Attach a file to a team task: read and encrypted in the background,
+    /// the encrypted blob put on the carrier, then the event recorded.
+    fn team_attach(&mut self, item: Id, cx: &mut Context<Self>) {
+        let Some((team, uuid)) = self.team_task_of(item) else { return };
+        let Some(me) = self.teams.identity.clone() else { return };
+        let receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Attach a file for the team".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            let prepared = this.update(cx, |this, _| -> anyhow::Result<_> {
+                let row = this.store.team(team)?.ok_or_else(|| anyhow::anyhow!("no such team"))?;
+                let key = Session::open(&mut this.store, team, &me)?.current_key()?;
+                let carrier = match this.teams.carriers.get(&team) {
+                    Some(c) => c.clone(),
+                    None => {
+                        let c = Arc::new(Mutex::new(session::carrier_for(&this.store, &row, &me)?));
+                        this.teams.carriers.insert(team, c.clone());
+                        c
+                    }
+                };
+                Ok((key, carrier))
+            });
+            let Ok(Ok((key, carrier))) = prepared else {
+                let _ = this.update(cx, |this, cx| this.show_message("This team has no key yet, so nothing can be attached.", cx));
+                return;
+            };
+            let sent = cx
+                .background_executor()
+                .spawn(async move {
+                    let sealed = session::seal_attachment(&key, &path)?;
+                    carrier.lock().map_err(|_| anyhow::anyhow!("carrier lock poisoned"))?.put_blob(&sealed.id, &sealed.blob)?;
+                    anyhow::Ok(sealed)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let recorded = sent.and_then(|sealed| {
+                    Session::open(&mut this.store, team, &me)?.record_attachment(&uuid, &sealed)?;
+                    Ok(sealed.name)
+                });
+                match recorded {
+                    Ok(name) => {
+                        this.show_message(format!("{name} attached, encrypted for the team."), cx);
+                        this.team_sync(team, cx);
+                    }
+                    Err(e) => this.show_error(e, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Fetch, decrypt and save a team attachment.
+    fn team_save_attachment(&mut self, team: Id, blob: String, sha: String, name: String, cx: &mut Context<Self>) {
+        let Some(me) = self.teams.identity.clone() else { return };
+        let prepared = (|| -> anyhow::Result<_> {
+            let row = self.store.team(team)?.ok_or_else(|| anyhow::anyhow!("no such team"))?;
+            let keys = self.store.team_keys(team)?;
+            let carrier = match self.teams.carriers.get(&team) {
+                Some(c) => c.clone(),
+                None => {
+                    let c = Arc::new(Mutex::new(session::carrier_for(&self.store, &row, &me)?));
+                    self.teams.carriers.insert(team, c.clone());
+                    c
+                }
+            };
+            Ok((keys, carrier))
+        })();
+        let (keys, carrier) = match prepared {
+            Ok(p) => p,
+            Err(e) => return self.show_error(e, cx),
+        };
+        let dir = dirs::download_dir().or_else(dirs::document_dir).unwrap_or_else(|| Self::backup_dir(cx));
+        let receiver = cx.prompt_for_new_path(&dir, Some(&name));
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(path))) = receiver.await else { return };
+            let saved = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut c = carrier.lock().map_err(|_| anyhow::anyhow!("carrier lock poisoned"))?;
+                    let plain = session::open_attachment(&mut **c, &keys, &blob, &sha)?;
+                    std::fs::write(&path, plain)?;
+                    anyhow::Ok(path)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| match saved {
+                Ok(path) => this.show_message(format!("Saved to {}", path.display()), cx),
+                Err(e) => this.show_error(e, cx),
+            });
+        })
+        .detach();
+    }
+
     // ----- menus ------------------------------------------------------------
 
     /// Project ⋮ menu entries.
@@ -1170,11 +1267,16 @@ impl Workspace {
                     Body::TaskCommit { .. } if f.applied => "took this task".into(),
                     Body::TaskCommit { .. } => "wanted to take this task (already taken)".into(),
                     Body::TaskRelease { .. } => "released this task".into(),
-                    Body::Attachment { name, .. } => format!("attached {name}"),
+                    Body::Attachment { name, size, .. } => format!("attached {name} ({})", human_size(*size)),
                     Body::Notarized { .. } => "notarized the result".into(),
                     _ => return None,
                 };
                 let comment = matches!(body, Body::Comment { .. });
+                let save = match body {
+                    Body::Attachment { blob, sha256, name, .. } => Some((blob.clone(), sha256.clone(), name.clone())),
+                    _ => None,
+                };
+                let entry_id = to_hex(id);
                 Some(
                     div()
                         .flex()
@@ -1197,6 +1299,19 @@ impl Workspace {
                                 .when(!comment, |d| d.text_color(t.text_muted))
                                 .child(text),
                         )
+                        .when_some(save, |d, (blob, sha, name)| {
+                            d.child(
+                                div().child(
+                                    Button::new(SharedString::from(format!("team-save-{entry_id}")))
+                                        .label("Save…")
+                                        .small()
+                                        .ghost()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.team_save_attachment(team, blob.clone(), sha.clone(), name.clone(), cx)
+                                        })),
+                                ),
+                            )
+                        })
                         .into_any_element(),
                 )
             })
@@ -1208,7 +1323,13 @@ impl Workspace {
             .gap(px(6.))
             .child(Input::new(&self.teams.inputs.comment))
             .child(
-                div().flex().justify_end().child(
+                div().flex().justify_end().gap(px(6.)).child(
+                    Button::new("team-attach")
+                        .label("Attach File…")
+                        .small()
+                        .ghost()
+                        .on_click(cx.listener(move |this, _, _, cx| this.team_attach(item, cx))),
+                ).child(
                     Button::new("team-comment-send")
                         .label("Comment")
                         .small()
@@ -1473,6 +1594,14 @@ impl Workspace {
                 .on_click(cx.listener(|this, _, window, cx| this.navigate(View::Activity, window, cx)))
                 .into_any_element(),
         )
+    }
+}
+
+fn human_size(n: u64) -> String {
+    match n {
+        0..1024 => format!("{n} B"),
+        1024..1_048_576 => format!("{:.0} KB", n as f64 / 1024.),
+        _ => format!("{:.1} MB", n as f64 / 1_048_576.),
     }
 }
 
