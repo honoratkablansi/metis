@@ -7,6 +7,22 @@ here fails the release. See "Releases" in the README.
 
 ## Unreleased
 
+- **Teams.** Share a project with people you choose (Project ⋮ → Share
+  with Team). Members commit to tasks (**I'll Do This**), set a status
+  (in progress, blocked, done), comment and attach files in the task's
+  new **Team** section; leads follow everything in the new **Activity**
+  view, and see who's doing what on list rows and board cards. Every
+  update is signed and end-to-end encrypted, and checked before it's
+  shown. Updates travel through a folder your team already shares
+  (Syncthing, Nextcloud…) or a relay you run yourself (`metis relay`).
+  Set up your team identity in Preferences → Accounts → Teams; its
+  recovery phrase is the only way to replace a stolen key, and teams stop
+  accepting the old one. Optionally, record the team on Midnight: the
+  leads (up to 7) and the team's rules live in a team contract, every
+  change needs every lead's approval, an inactive lead can be removed
+  after a notice period, members can be listed on-chain, and updates are
+  anchored in batches. `metis team …` does it all from the command line.
+  Designed in [docs/TEAMS.md](docs/TEAMS.md).
 - **Icon & Color Sets.** Preferences → Appearance has a new choice of
   three Midnight sets, inspired by the Midnight brand colours (black, white
   and blue). Each comes with its own isometric icons, drawn in the same

@@ -151,6 +151,38 @@ While Notarize is on, Metis talks to the Midnight node and indexer of the
 chosen network (and once to `srs.midnight.network` for the parameters). Turn
 it off and it stops.
 
+## Teams (optional)
+
+Share a project with a team: **Project ⋮ → Share with Team**. Members
+commit to tasks, post status updates, comments and encrypted attachments;
+leads follow everything in **Activity**. Nothing is shared until you set
+up a team identity (Preferences → Accounts → Teams) and share a project.
+
+- **Private.** Every update is signed by its author and end-to-end
+  encrypted with the team key; a removed member doesn't get the next key.
+  Updates that can't be verified are counted, never shown.
+- **Where updates travel.** A folder your team already shares (each
+  person writes only their own files, all encrypted), or a relay:
+  `metis relay --data <dir>` behind HTTPS. The relay stores ciphertext and
+  can't read it.
+- **Your keys.** The recovery phrase (shown once) replaces a stolen key:
+  updates signed with the old key after your last real one are refused.
+  Keep it offline.
+- **On Midnight (optional, needs Notarize).** The leads (up to 7) and a
+  hash of the team's rules go in a team contract. Changing the rules,
+  adding or removing a lead and pruning old updates need every lead's
+  approval on-chain; a lead inactive for the policy's period can be
+  removed after a notice period they can cancel by acting. Members can be
+  listed on-chain instead of signed in by a lead. The policy's fee payer
+  anchors update ids in batches, so updates get a block time nobody can
+  rewrite. Only hashes and ids are public.
+
+Team contract prover keys (151 MB) aren't in the repository: Metis
+downloads each on first use and checks it against the hashes in
+`midnight/team/managed/team/keys/provers.sha256`
+(`METIS_TEAM_KEYS_DIR` points at a local copy). The design is in
+[docs/TEAMS.md](docs/TEAMS.md).
+
 ## Command line
 
 ```sh
@@ -161,6 +193,8 @@ metis verify-proof <file>        # check a .metis-proof.json notarization proof
 metis notarize --task <id>       # notarize with the app's Notarize settings
 metis notarize --register-dust   # register the Notarize wallet's NIGHT for DUST
 metis notarize --deploy          # deploy a notary contract (local devnet; see --help)
+metis team …                     # teams: identity, create, invite, join, sync, commit, comment…
+metis relay --data <dir>         # run a team relay
 ```
 
 `metis verify-proof` checks the proof file itself, then asks the public
