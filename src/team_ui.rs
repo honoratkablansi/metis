@@ -158,6 +158,8 @@ fn verb(kind: &str) -> &'static str {
         "comment" => "commented on",
         "attachment" => "attached a file to",
         "notarized" => "notarized",
+        "habit.week" => "shared a habit week:",
+        "habit.vouch" => "replied to a habit week:",
         _ => "posted",
     }
 }
@@ -1010,7 +1012,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn team_with_session(
+    pub(crate) fn team_with_session(
         &mut self,
         team: Id,
         cx: &mut Context<Self>,
@@ -2762,6 +2764,8 @@ impl Workspace {
                             "task.status" => "activity",
                             "identity" | "member.certify" | "member.revoke" => "users",
                             "key.rotate" => "key-round",
+                            "habit.week" => "target",
+                            "habit.vouch" => "circle-check",
                             _ => "circle-dot",
                         },
                         px(16.),
@@ -2775,6 +2779,7 @@ impl Workspace {
                             .min_w_0()
                             .gap(px(2.))
                             .child(div().text_sm().child(line))
+                            .children(self.habit_feed_extra(team.id, view, &f.id, f.author, cx))
                             .when_some(extra, |d, x| {
                                 d.child(div().text_sm().text_color(t.text_muted).whitespace_normal().line_clamp(3).child(x))
                             })

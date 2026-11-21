@@ -136,7 +136,7 @@ impl Workspace {
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_board(cx))),
                 )
             })
-            .child(
+            .when(!self.in_habits_view(), |d| d.child(
                 ui::icon_button("sort", "arrow-down-wide-narrow", cx).on_click(cx.listener(
                     move |this, _, window, cx| {
                         let pos = click_point(window);
@@ -173,11 +173,36 @@ impl Workspace {
                         this.open_menu(pos, items, cx);
                     },
                 )),
-            )
+            ))
             .child(
                 ui::icon_button("more", "ellipsis-vertical", cx).on_click(cx.listener(
                     |this, _, window, cx| {
                         let pos = click_point(window);
+                        if this.in_habits_view() {
+                            let archived = this.habits.show_archived;
+                            let mut items = vec![
+                                MenuItem::entry("Add Habit", |this, window, cx| {
+                                    this.open_habit_dialog(None, None, window, cx)
+                                })
+                                .icon("plus", None)
+                                .shortcut("A"),
+                                MenuItem::entry("Show Archived Habits", |this, _, cx| {
+                                    this.habits.show_archived = !this.habits.show_archived;
+                                    cx.notify();
+                                })
+                                .checked(archived),
+                            ];
+                            items.extend(this.habits_view_midnight_menu(cx));
+                            items.extend(this.habits_view_stake_menu(cx));
+                            items.push(MenuItem::Separator);
+                            items.push(
+                                MenuItem::entry("Summary & Productivity", |this, window, cx| {
+                                    this.open_modal(Modal::Productivity, window, cx)
+                                })
+                                .icon("chart-column", None),
+                            );
+                            return this.open_menu(pos, items, cx);
+                        }
                         let mut items = vec![
                             MenuItem::entry("Add Task", |this, window, cx| {
                                 let (project, section) = this.current_target();
@@ -201,6 +226,12 @@ impl Workspace {
                                 })
                                 .icon("list", None)
                                 .shortcut("S"),
+                            );
+                            items.push(
+                                MenuItem::entry("Add Habit", move |this, window, cx| {
+                                    this.open_habit_dialog(None, Some(project), window, cx)
+                                })
+                                .icon("target", None),
                             );
                             if let Some(entry) = this
                                 .notarize_menu_entry(crate::notary::Target::Project(project), cx)
@@ -278,7 +309,13 @@ impl Workspace {
                 .into_any_element()
         } else {
             let rows: Vec<AnyElement> = match self.view.clone() {
-                View::Project(id) => self.render_project_body(id, cx),
+                View::Project(id) => {
+                    let mut rows = self.render_project_body(id, cx);
+                    if let Some(strip) = self.render_project_habits(id, cx) {
+                        rows.insert(0, strip);
+                    }
+                    rows
+                }
                 View::Label(id) => {
                     let items: Vec<Item> = self
                         .store
@@ -347,6 +384,9 @@ impl Workspace {
                     .hover(|s| s.opacity(0.9))
                     .child(icon("plus", px(22.), t.on_accent))
                     .on_click(cx.listener(|this, _, window, cx| {
+                        if this.in_habits_view() {
+                            return this.open_habit_dialog(None, None, window, cx);
+                        }
                         let (project, section) = this.current_target();
                         this.open_modal(
                             Modal::QuickAdd {
@@ -508,6 +548,7 @@ impl Workspace {
                 out
             }
             "labels" => self.render_labels_list(cx),
+            "habits" => self.render_habits_body(cx),
             "pinboard" => {
                 let items = self
                     .store

@@ -38,6 +38,14 @@ impl Workspace {
         let best = per_day.iter().map(|(_, n)| *n).max().unwrap_or(0);
         let open = self.store.open_items().count();
         let overdue = self.store.overdue_count();
+        // Habits this week (docs/HABITS.md §5.5); their ticks never count above.
+        let (habits_met, habits_total) = self.store.habits_on_track(week_start);
+        let longest = self
+            .store
+            .active_habits()
+            .map(|h| (self.store.habit_streak(h.id, today, s.start_week), h.id))
+            .max_by_key(|(n, _)| *n)
+            .filter(|(n, _)| *n > 0);
 
         let tile = |icon_name: &'static str,
                     title: &'static str,
@@ -231,7 +239,19 @@ impl Workspace {
                             "nothing overdue".into()
                         },
                         None,
-                    )),
+                    ))
+                    .when(habits_total > 0, |d| {
+                        d.child(tile(
+                            "history",
+                            "Habits",
+                            format!("{habits_met} / {habits_total}"),
+                            match &longest {
+                                Some((n, _)) => format!("on track · top streak {n} wk"),
+                                None => "on track this week".into(),
+                            },
+                            Some(habits_met as f32 / habits_total as f32 * 100.),
+                        ))
+                    }),
             )
             .child(
                 div()

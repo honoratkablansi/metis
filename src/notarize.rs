@@ -1375,6 +1375,47 @@ impl Notary {
         }
     }
 
+    /// Habit stakes (docs/HABITS.md §9.4): deploy a stake contract.
+    #[cfg(feature = "native")]
+    pub fn stake_deploy(&self) -> Result<String, NotaryError> {
+        match &self.0 {
+            Engine::Native(n) => n.stake_deploy(),
+            Engine::Sidecar(_) => Err(NotaryError::Config("Stakes need the built-in Notarize engine.".into())),
+        }
+    }
+
+    #[cfg(feature = "native")]
+    pub fn stake_create(
+        &self,
+        address: &str,
+        req: &crate::native::stake::StakeRequest,
+    ) -> Result<([u8; 32], crate::native::stake::StakeLanded), NotaryError> {
+        match &self.0 {
+            Engine::Native(n) => n.stake_create(address, req),
+            Engine::Sidecar(_) => Err(NotaryError::Config("Stakes need the built-in Notarize engine.".into())),
+        }
+    }
+
+    #[cfg(feature = "native")]
+    pub fn stake_call(
+        &self,
+        address: &str,
+        action: crate::stake::program::Action,
+    ) -> Result<crate::native::stake::StakeLanded, NotaryError> {
+        match &self.0 {
+            Engine::Native(n) => n.stake_call(address, action),
+            Engine::Sidecar(_) => Err(NotaryError::Config("Stakes need the built-in Notarize engine.".into())),
+        }
+    }
+
+    #[cfg(feature = "native")]
+    pub fn stake_view(&self, address: &str) -> Result<crate::native::stake::StakeContractView, NotaryError> {
+        match &self.0 {
+            Engine::Native(n) => n.stake_view(address),
+            Engine::Sidecar(_) => Err(NotaryError::Config("Stakes need the built-in Notarize engine.".into())),
+        }
+    }
+
     /// Pay for a team member's sealed, unpaid call (`native::sponsor`), if it
     /// only calls `contract`'s `entry_points`. Returns the tx hash.
     #[cfg(feature = "native")]

@@ -258,6 +258,8 @@ pub struct Store {
     pub reminders: Vec<Reminder>,
     pub attachments: Vec<Attachment>,
     pub notarizations: Vec<Notarization>,
+    pub habits: Vec<crate::habit::Habit>,
+    pub habit_checks: crate::habit::Checks,
 }
 
 pub fn today() -> NaiveDate {
@@ -448,6 +450,9 @@ impl Store {
         )?;
 
         crate::team::db::migrate(&conn)?;
+        crate::habit::migrate(&conn)?;
+        crate::habit_seal::migrate(&conn)?;
+        crate::habit_stake::migrate(&conn)?;
 
         let mut store = Store {
             conn,
@@ -458,6 +463,8 @@ impl Store {
             reminders: vec![],
             attachments: vec![],
             notarizations: vec![],
+            habits: vec![],
+            habit_checks: Default::default(),
         };
         store.reload()?;
         if !store.projects.iter().any(|p| p.is_inbox) {
@@ -625,6 +632,11 @@ impl Store {
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
+        drop(stmt);
+        // Field by field: earlier statements still borrow `self.conn`.
+        let (habits, checks) = crate::habit::load(&self.conn)?;
+        self.habits = habits;
+        self.habit_checks = checks;
         Ok(())
     }
 
@@ -1320,9 +1332,10 @@ impl Store {
                     .collect::<rusqlite::Result<_>>()
             })
             .unwrap_or_default();
+        let (habits, habit_checks) = crate::habit::backup_json(self);
         serde_json::json!({
             "app": "metis",
-            "version": 4,
+            "version": 5,
             "date": now_string(),
             "projects": self.projects.iter().map(|p| serde_json::json!({
                 "id": p.id, "name": p.name, "description": p.description, "color": p.color,
@@ -1368,6 +1381,16 @@ impl Store {
                 log::error!("backing up teams: {e:#}");
                 serde_json::Value::Null
             }),
+            "habits": habits,
+            "habit_checks": habit_checks,
+            "habit_seals": crate::habit_seal::backup_json(&self.conn).unwrap_or_else(|e| {
+                log::error!("backing up habit seals: {e:#}");
+                serde_json::Value::Null
+            }),
+            "habit_stakes": crate::habit_stake::backup_json(&self.conn).unwrap_or_else(|e| {
+                log::error!("backing up habit stakes: {e:#}");
+                serde_json::Value::Null
+            }),
         })
     }
 
@@ -1407,7 +1430,10 @@ impl Store {
         unreachable!("an unused backup name always exists")
     }
 
-    /// Replace every row with the contents of a Metis backup (v1 to v4).
+    /// Replace every row with the contents of a Metis backup (v1 to v5).
+    ///
+    /// Habits are replaced only by a v5 backup. With an older one they are
+    /// kept and made global (project ids change).
     ///
     /// Teams are replaced only by a v4 backup. With an older one they are
     /// kept, but unlinked from projects (project ids change).
@@ -1418,7 +1444,7 @@ impl Store {
     /// since every task and project is replaced.
     pub fn restore_from_json(&mut self, json: &serde_json::Value) -> Result<()> {
         let version = json.get("version").and_then(|v| v.as_i64()).unwrap_or(0);
-        if !(1..=4).contains(&version) || json.get("projects").is_none() {
+        if !(1..=5).contains(&version) || json.get("projects").is_none() {
             bail!("not a Metis backup file");
         }
         let arr = |key: &str| {
@@ -1541,6 +1567,21 @@ impl Store {
                 ],
             )?;
         }
+        if version >= 5 {
+            let project_ids = projects.iter().filter_map(|p| i(p, "id")).collect();
+            let report = crate::habit::restore_json(&tx, json, &project_ids)?;
+            if report != Default::default() {
+                log::warn!("restoring habits: {report:?}");
+            }
+            if let Some(seals) = json.get("habit_seals").filter(|s| !s.is_null()) {
+                crate::habit_seal::restore_json(&tx, seals)?;
+            }
+            if let Some(stakes) = json.get("habit_stakes").filter(|s| !s.is_null()) {
+                crate::habit_stake::restore_json(&tx, stakes)?;
+            }
+        } else {
+            tx.execute("UPDATE habits SET project_id = NULL", [])?;
+        }
         match json.get("teams").filter(|t| version >= 4 && !t.is_null()) {
             Some(teams) => crate::team::db::restore_json(&tx, teams)?,
             None => {
@@ -1569,6 +1610,7 @@ impl Store {
             "DELETE FROM auto_reminders_fired; DELETE FROM reminders; DELETE FROM attachments; DELETE FROM item_labels;
              DELETE FROM items; DELETE FROM sections; DELETE FROM labels; DELETE FROM projects;
              UPDATE teams SET project_id = NULL;
+             DELETE FROM habit_checks; DELETE FROM habits;
              INSERT INTO projects (name,color,emoji,is_inbox,child_order) VALUES ('Inbox','blue','',1,0);",
         )?;
         tx.commit()?;
@@ -1863,7 +1905,7 @@ pub(crate) mod tests {
             .unwrap();
         let before = s.notarization(notarized).unwrap().clone();
         let json = s.to_backup_json();
-        assert_eq!(json["version"], 4);
+        assert_eq!(json["version"], 5);
         let count = s.items.len();
         s.add_item(NewItem::new(inbox, "added after backup"))
             .unwrap();

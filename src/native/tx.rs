@@ -759,6 +759,76 @@ pub fn registration(
     standard(network_id, intent)
 }
 
+/// `stx`, whose segment-1 intent holds one contract call, with an
+/// unshielded offer spending `inputs` and making NIGHT `outputs` (value,
+/// owner), for a call that moves NIGHT (receives it from the caller, or pays
+/// it to user addresses). The ledger balances each section on its own and
+/// matches a call's claimed spends with outputs of the same section, so the
+/// offer goes where `add_calls` put the transcript with the call's NIGHT
+/// effects: the guaranteed offer for a guaranteed transcript, else the
+/// fallible one. Add it before paying fees and signing: `sign` signs the
+/// inputs, and the signatures cover the whole intent.
+pub fn with_call_offer(
+    stx: &Stx,
+    inputs: Vec<UtxoSpend>,
+    outputs: Vec<(u128, UserAddress)>,
+) -> Result<Stx> {
+    use midnight_onchain_runtime::transcript::Transcript;
+    let mut intent = stx
+        .intents
+        .get(&SEGMENT)
+        .map(|i| (*i).clone())
+        .context("the transaction has no segment-1 intent")?;
+    let moves_night = |t: &Transcript<Db>| {
+        let e = &t.effects;
+        !(e.unshielded_inputs.is_empty()
+            && e.unshielded_outputs.is_empty()
+            && e.claimed_unshielded_spends.is_empty())
+    };
+    let guaranteed = {
+        let mut calls = intent.calls();
+        let call = calls
+            .next()
+            .context("the transaction has no contract call")?;
+        if calls.next().is_some() {
+            bail!("an unshielded offer for one call, but the intent has several");
+        }
+        match (&call.guaranteed_transcript, &call.fallible_transcript) {
+            (Some(g), _) if moves_night(g) => true,
+            (_, Some(f)) if moves_night(f) => false,
+            _ => bail!("the call moves no unshielded tokens: it needs no offer"),
+        }
+    };
+    let offer = Sp::new(offer(
+        inputs,
+        outputs
+            .into_iter()
+            .map(|(value, owner)| night_output(value, owner))
+            .collect(),
+    ));
+    let slot = if guaranteed {
+        &mut intent.guaranteed_unshielded_offer
+    } else {
+        &mut intent.fallible_unshielded_offer
+    };
+    if slot.is_some() {
+        bail!("the intent has an unshielded offer in that section already");
+    }
+    *slot = Some(offer);
+    Ok(stx.set_intent(SEGMENT, intent))
+}
+
+/// Which sections of the segment-1 intent hold an unshielded offer:
+/// `(guaranteed, fallible)`.
+pub fn offer_sections(stx: &Stx) -> (bool, bool) {
+    stx.intents.get(&SEGMENT).map_or((false, false), |i| {
+        (
+            i.guaranteed_unshielded_offer.is_some(),
+            i.fallible_unshielded_offer.is_some(),
+        )
+    })
+}
+
 /// Inputs plus outputs that still fit the guaranteed offer
 /// (midnight-node's toolkit, `MAX_GUARANTEED_INPUTS_OUTPUTS`).
 const MAX_GUARANTEED_INPUTS_OUTPUTS: usize = 3;

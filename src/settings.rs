@@ -66,7 +66,7 @@ pub const AUTO_REMINDER_CHOICES: [(&str, i64); 7] = [
 ];
 
 /// Every view that can appear in the sidebar's filter area.
-pub const ALL_VIEWS: [&str; 10] = [
+pub const ALL_VIEWS: [&str; 11] = [
     "inbox",
     "today",
     "scheduled",
@@ -77,6 +77,7 @@ pub const ALL_VIEWS: [&str; 10] = [
     "anytime",
     "unlabeled",
     "all-items",
+    "habits",
 ];
 
 pub fn view_title(view: &str) -> &'static str {
@@ -91,6 +92,7 @@ pub fn view_title(view: &str) -> &'static str {
         "anytime" => "Anytime",
         "unlabeled" => "Unlabeled",
         "all-items" => "All Tasks",
+        "habits" => "Habits",
         _ => "Unknown",
     }
 }
@@ -107,6 +109,7 @@ pub fn view_icon(view: &str) -> &'static str {
         "anytime" => "layout-grid",
         "unlabeled" => "tag",
         "all-items" => "list",
+        "habits" => "target",
         _ => "inbox",
     }
 }
@@ -153,6 +156,12 @@ pub struct Settings {
     pub filters_list_view: bool,
     /// Visible views, in display order.
     pub views_order_visible: Vec<String>,
+    /// Whether "habits" was added to `views_order_visible` once, for settings
+    /// written before Habits existed (missing key = false = not yet).
+    #[serde(default)]
+    pub habits_view_added: bool,
+    /// Seal last week's habits on Midnight once it's over (needs Notarize).
+    pub habits_auto_seal: bool,
 
     // Appearance
     /// Palette + icon family (Midnight Mono by default).
@@ -259,6 +268,8 @@ impl NotaryBackend {
 pub struct NetworkSettings {
     /// Notary contract address (hex).
     pub contract_address: Option<String>,
+    /// Habit stake contract address (hex, docs/HABITS.md §9.4).
+    pub stake_contract: Option<String>,
     /// Node WebSocket RPC (`wss://…`).
     pub node_url: Option<String>,
     /// Indexer GraphQL over HTTP(S).
@@ -376,10 +387,12 @@ impl Default for Settings {
             show_tasks_count: true,
             pane_position: 260.0,
             filters_list_view: false,
-            views_order_visible: ["inbox", "today", "scheduled", "labels"]
+            views_order_visible: ["inbox", "today", "scheduled", "labels", "habits"]
                 .into_iter()
                 .map(String::from)
                 .collect(),
+            habits_view_added: true,
+            habits_auto_seal: false,
             style_set: StyleSet::Mono,
             system_appearance: true,
             appearance: Appearance::Dark,
@@ -422,12 +435,25 @@ impl Settings {
     }
 
     pub fn load() -> Self {
-        match std::fs::read_to_string(Self::path()) {
+        let mut s: Settings = match std::fs::read_to_string(Self::path()) {
             Ok(text) => serde_json::from_str(&text).unwrap_or_else(|err| {
                 log::warn!("settings.json is invalid ({err}); using defaults");
                 Settings::default()
             }),
             Err(_) => Settings::default(),
+        };
+        s.add_habits_view_once();
+        s
+    }
+
+    /// Show the Habits card once to people whose settings predate it. If
+    /// they hide it later, it stays hidden.
+    pub fn add_habits_view_once(&mut self) {
+        if !self.habits_view_added {
+            if !self.is_view_visible("habits") {
+                self.views_order_visible.push("habits".into());
+            }
+            self.habits_view_added = true;
         }
     }
 
@@ -476,6 +502,24 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn habits_card_is_added_once_to_older_settings() {
+        // Settings written before Habits: no `habits_view_added` key.
+        let mut old: Settings =
+            serde_json::from_str(r#"{"views_order_visible": ["inbox", "today"]}"#).unwrap();
+        assert!(!old.habits_view_added);
+        old.add_habits_view_once();
+        assert_eq!(old.views_order_visible, ["inbox", "today", "habits"]);
+        // Hidden afterwards: stays hidden.
+        old.toggle_view("habits");
+        old.add_habits_view_once();
+        assert!(!old.is_view_visible("habits"));
+        // New installs have it from the start.
+        let mut new = Settings::default();
+        new.add_habits_view_once();
+        assert_eq!(new.views_order_visible.iter().filter(|v| *v == "habits").count(), 1);
+    }
 
     #[test]
     fn notarize_is_off_by_default_and_old_files_still_load() {

@@ -649,6 +649,7 @@ pub fn filter_color_for(set: StyleSet, dark: bool, view: &str) -> Hsla {
             "anytime" => 0x6f8396,
             "unlabeled" => 0x77767b,
             "all-items" => 0x1c71d8,
+            "habits" => 0x26a269,
             _ => 0x3584e4,
         },
         StyleSet::Mono => mono(dark),
@@ -665,6 +666,7 @@ pub fn filter_color_for(set: StyleSet, dark: bool, view: &str) -> Hsla {
                 "anytime" => (0xa0a0d0, 0x55557e),
                 "unlabeled" => (0x8a8ab0, 0x6a6a90),
                 "all-items" => (0x8f9bff, 0x2b3ae0),
+                "habits" => (0x8cc8ff, 0x1f5fd1),
                 _ => (0x8080ff, MIDNIGHT_BLUE),
             };
             if dark { d } else { l }

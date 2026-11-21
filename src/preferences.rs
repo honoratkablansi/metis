@@ -1282,6 +1282,11 @@ impl Workspace {
             Modal::TeamSettings(team) => (self.render_team_settings(team, cx), false),
             Modal::TeamPropose(team) => (self.render_team_propose(team, cx), false),
             Modal::TeamLeadOffer(team) => (self.render_team_lead_offer(team, cx), false),
+            Modal::Habit(id) => (self.render_habit_dialog(id, cx), true),
+            Modal::DeleteHabit(id) => (self.render_delete_habit(id, cx), false),
+            Modal::SealWeek(start) => (self.render_seal_dialog(start, cx), false),
+            Modal::Stake(habit) => (self.render_stake_dialog(habit, cx), false),
+            Modal::Stakes => (self.render_stakes_modal(cx), false),
         };
         Some(
             div()

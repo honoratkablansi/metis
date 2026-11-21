@@ -497,7 +497,7 @@ impl Workspace {
         }
     }
 
-    fn notarize_submit(&mut self, id: Id, commitment: [u8; 32], cx: &mut Context<Self>) {
+    pub(crate) fn notarize_submit(&mut self, id: Id, commitment: [u8; 32], cx: &mut Context<Self>) {
         let Some(notary) = self.notarize.notary.clone() else {
             return;
         };
@@ -563,6 +563,12 @@ impl Workspace {
             Err(e) => return self.show_error(e.into(), cx),
         };
         let name = proof_file_name(n);
+        self.save_proof_file(json, name, cx);
+    }
+
+    /// Ask where to save a proof file (suggesting `name`), then write it.
+    /// Without a file dialog (no portal), it goes next to the backups.
+    pub(crate) fn save_proof_file(&mut self, json: Vec<u8>, name: String, cx: &mut Context<Self>) {
         let fallback_dir = Self::backup_dir(cx).join("proofs");
         let dir = dirs::document_dir().unwrap_or_else(|| fallback_dir.clone());
         let receiver = cx.prompt_for_new_path(&dir, Some(&name));

@@ -1,0 +1,235 @@
+// Metis habit stakes (docs/HABITS.md §9.4, phase H7). One contract holds
+// every stake; each stake keeps its own accounting, so one stake can never
+// pay out another's NIGHT.
+//
+// A stake locks per_week * weeks unshielded NIGHT for `weeks` consecutive
+// 7-day weeks starting at `start` (UNIX seconds; the client picks the start
+// of its local week, the contract knows no time zone). Week k (0-based)
+// covers [start + 7d*k, start + 7d*(k+1)). Each week is paid out exactly
+// once, as per_week NIGHT:
+//
+//   settle(id, k, met)  the referee, during the grace period after week k
+//                       ends: met -> staker, missed -> forfeit destination
+//   expire(id, k)       anyone, once the grace period is over and the week
+//                       was not settled: referee mode counts it as met
+//
+// Authorization is proved knowledge of a secret, never ownPublicKey():
+//
+//   referee id = persistentHash([pad(32, "metis:stake:referee"), secret])
+//
+// On-chain and public: the stake id (random, chosen by the client), the
+// staker's refund address, the referee id, the forfeit destination, the
+// amounts, the schedule, and every week's outcome. Never on-chain: the
+// habit, its name, its days, the referee's secret.
+//
+// Tokens: the contract only ever handles NIGHT (nativeToken(), the all-zero
+// unshielded token type). See FINDINGS.md for what a transaction calling
+// stake / settle / expire must contain.
+pragma language_version >= 0.28;
+
+import CompactStandardLibrary;
+
+// Fixed when staking.
+export enum SettleMode {
+  // a referee decides each week; an unsettled week counts as met
+  referee,
+  // refunds against weekly seals (§9.1 / §9.2). Not available yet: it needs
+  // the H6 deadline-checked seal contract. stake() refuses it.
+  // TODO(H6): add claim(id, k, ...) checking the seal and its deadline.
+  self_settle
+}
+
+// Where a missed week's NIGHT goes, fixed when staking.
+export enum Forfeit {
+  // sent to forfeit_to (a charity, the referee, ...)
+  address,
+  // kept in this contract for good. No circuit can move it (each stake pays
+  // out at most its own weeks, once each) and the contract is deployed with
+  // an empty maintenance committee, so its circuits can never be replaced.
+  // This is the only verifiable "burn": unshielded tokens have no burn
+  // address (FINDINGS.md §2.5).
+  lock
+}
+
+export enum Outcome {
+  met,
+  missed,
+  // not settled within the grace period; paid as the mode's default
+  expired
+}
+
+export struct Stake {
+  // refund address (met weeks)
+  staker: UserAddress,
+  // referee id (see above)
+  referee: Bytes<32>,
+  mode: SettleMode,
+  forfeit: Forfeit,
+  // destination of missed weeks when forfeit == address; zero otherwise
+  forfeit_to: UserAddress,
+  // NIGHT (in STAR, its smallest unit) paid out per week
+  per_week: Uint<64>,
+  // start of week 0, UNIX seconds
+  start: Uint<64>,
+  // number of weeks, 1..52
+  weeks: Uint<8>,
+  // seconds after a week's end during which the referee may settle it
+  grace: Uint<32>
+}
+
+// 0: stake id -> stake
+export ledger stakes: Map<Bytes<32>, Stake>;
+
+// 1: stake id -> week index -> outcome; a week is in the inner map once paid
+export ledger outcomes: Map<Bytes<32>, Map<Uint<8>, Outcome>>;
+
+// The referee's secret (settle only).
+witness referee_secret(): Bytes<32>;
+
+export pure circuit WEEK_SECS(): Uint<64> {
+  return 604800;
+}
+
+export pure circuit MAX_WEEKS(): Uint<8> {
+  return 52;
+}
+
+// Grace period bounds: 1 hour .. 14 days (the client's default is 2 days).
+export pure circuit MIN_GRACE_SECS(): Uint<32> {
+  return 3600;
+}
+
+export pure circuit MAX_GRACE_SECS(): Uint<32> {
+  return 1209600;
+}
+
+// A stake may start at most 8 weeks after the block it is made in.
+export pure circuit MAX_LEAD_SECS(): Uint<64> {
+  return 4838400;
+}
+
+// Upper bound for `start` (2^40 s, ~ year 36812): keeps every deadline
+// below 2^64, so the deadline casts in settle / expire can never fail and
+// lock a stake's NIGHT.
+export pure circuit MAX_START(): Uint<64> {
+  return 1099511627776;
+}
+
+export pure circuit referee_id(secret: Bytes<32>): Bytes<32> {
+  return persistentHash<Vector<2, Bytes<32>>>([pad(32, "metis:stake:referee"), secret]);
+}
+
+// The NIGHT a stake locks.
+export pure circuit total_of(per_week: Uint<64>, weeks: Uint<8>): Uint<128> {
+  return (per_week * weeks) as Uint<128>;
+}
+
+// End of week k (exclusive). Cannot overflow: start <= 2^40, k < 52.
+pure circuit week_end(s: Stake, k: Uint<8>): Uint<64> {
+  return (s.start + ((k as Uint<64>) + 1) * WEEK_SECS()) as Uint<64>;
+}
+
+// End of week k's grace period.
+pure circuit grace_end(s: Stake, k: Uint<8>): Uint<64> {
+  return (week_end(s, k) + s.grace) as Uint<64>;
+}
+
+pure circuit is_zero(x: Bytes<32>): Boolean {
+  return x == default<Bytes<32>>;
+}
+
+// The stake `id` and an unpaid week k of it.
+circuit open_week(id: Bytes<32>, k: Uint<8>): Stake {
+  assert(stakes.member(id), "no such stake");
+  const s = stakes.lookup(id);
+  assert(k < s.weeks, "no such week");
+  assert(!outcomes.lookup(id).member(k), "week already settled");
+  return s;
+}
+
+// Pay week k of stake s: to the staker (met) or the forfeit destination.
+circuit pay_week(id: Bytes<32>, s: Stake, k: Uint<8>, met: Boolean, outcome: Outcome): [] {
+  outcomes.lookup(id).insert(k, outcome);
+  if (met) {
+    sendUnshielded(nativeToken(),
+                   s.per_week,
+                   right<ContractAddress, UserAddress>(s.staker));
+  } else {
+    if (s.forfeit == Forfeit.address) {
+      sendUnshielded(nativeToken(),
+                     s.per_week,
+                     right<ContractAddress, UserAddress>(s.forfeit_to));
+    }
+    // Forfeit.lock: the NIGHT stays in the contract.
+  }
+}
+
+// Lock per_week * weeks NIGHT from the caller's unshielded inputs.
+export circuit stake(id: Bytes<32>,
+                     staker: UserAddress,
+                     referee: Bytes<32>,
+                     mode: SettleMode,
+                     forfeit: Forfeit,
+                     forfeit_to: UserAddress,
+                     per_week: Uint<64>,
+                     start: Uint<64>,
+                     weeks: Uint<8>,
+                     grace: Uint<32>
+                     ): [] {
+  const i = disclose(id);
+  const s = disclose(Stake { staker: staker,
+                             referee: referee,
+                             mode: mode,
+                             forfeit: forfeit,
+                             forfeit_to: forfeit_to,
+                             per_week: per_week,
+                             start: start,
+                             weeks: weeks,
+                             grace: grace });
+
+  assert(!is_zero(i), "zero stake id");
+  assert(!stakes.member(i), "stake id taken");
+  // TODO(H6): allow self_settle once claim() exists.
+  assert(s.mode == SettleMode.referee, "self-settle mode not available");
+  assert(!is_zero(s.referee), "zero referee");
+  assert(!is_zero(s.staker.bytes), "zero staker address");
+  assert(s.forfeit == Forfeit.lock || !is_zero(s.forfeit_to.bytes), "zero forfeit address");
+  assert(s.forfeit == Forfeit.address || is_zero(s.forfeit_to.bytes),
+         "forfeit address given with lock");
+  // per_week > 0 also matters for payouts: the ledger rejects zero-value
+  // outputs, so a zero payout could never be made.
+  assert(s.per_week > 0, "zero amount");
+  assert(s.weeks >= 1 && s.weeks <= MAX_WEEKS(), "weeks must be 1..52");
+  assert(s.grace >= MIN_GRACE_SECS() && s.grace <= MAX_GRACE_SECS(), "grace out of range");
+  assert(s.start >= MAX_LEAD_SECS() && s.start <= MAX_START(), "start out of range");
+  assert(blockTimeGte(s.start - MAX_LEAD_SECS()), "start too far ahead");
+  assert(blockTimeLt(week_end(s, 0)), "first week already over");
+
+  stakes.insert(i, s);
+  outcomes.insert(i, default<Map<Uint<8>, Outcome>>);
+  receiveUnshielded(nativeToken(), total_of(s.per_week, s.weeks));
+}
+
+// The referee settles week k after it ends, before its grace period ends.
+export circuit settle(id: Bytes<32>, k: Uint<8>, met: Boolean): [] {
+  const i = disclose(id);
+  const w = disclose(k);
+  const m = disclose(met);
+  const s = open_week(i, w);
+  assert(s.mode == SettleMode.referee, "not a referee stake");
+  assert(disclose(referee_id(referee_secret()) == s.referee), "not the referee");
+  assert(blockTimeGte(week_end(s, w)), "week not over");
+  assert(blockTimeLt(grace_end(s, w)), "grace period over");
+  pay_week(i, s, w, m, m ? Outcome.met : Outcome.missed);
+}
+
+// Anyone pays out week k once its grace period is over unsettled.
+export circuit expire(id: Bytes<32>, k: Uint<8>): [] {
+  const i = disclose(id);
+  const w = disclose(k);
+  const s = open_week(i, w);
+  assert(blockTimeGte(grace_end(s, w)), "grace period not over");
+  // Referee mode: an absent referee can't take the stake.
+  // TODO(H6): self_settle counts an unclaimed week as missed.
+  pay_week(i, s, w, s.mode == SettleMode.referee, Outcome.expired);
+}

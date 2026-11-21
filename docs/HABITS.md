@@ -4,10 +4,11 @@
 > ("Run, 3× a week"). You tick the days you did it, and Metis shows how the
 > week is going and how many weeks in a row you met the target.
 
-Status: **design, not started** (2026-11-21; decisions of 2026-11-21 folded in,
-§11). Nothing here is built. Local by default: habits touch the network only
-through the opt-in Midnight features of §9 (sealing weeks, streak proofs,
-partners, stakes). Facts about Midnight and Compact marked ⏳ must be checked
+Status: **built** (2026-11-21, branch `feat/habits`): H1–H5, H7 and H8 are in
+the app; H6 (zero-knowledge streak proofs) was a spike that ended GO and is
+not in the app yet (§9.2). Decisions of 2026-11-21 are folded in (§11). Local
+by default: habits touch the network only through the opt-in Midnight
+features of §9 (sealing weeks, partners, stakes). Facts about Midnight and Compact marked ⏳ must be checked
 by compiling and running code before the phase that needs them, as in
 NOTARIZE.md.
 
@@ -133,11 +134,13 @@ struct Habit { id, project_id: Option<Id>, name, emoji, color,
 
 ### 4.1 Backup and restore
 
-- Backup **version 4** adds `habits` and `habit_checks` arrays.
-- Restoring version ≤ 3 works as today and leaves no habits.
-- Restore is strict like the rest: a check pointing to a missing habit, or a
-  habit pointing to a missing project, is reported. The project link is
-  dropped (habit becomes global); the orphan check is skipped and counted.
+- Backup **version 5** (Teams took version 4) adds `habits`, `habit_checks`
+  and `habit_seals` (each seal's leaves with their salts, §9.1).
+- Restoring version ≤ 4 keeps the current habits, made global (project ids
+  change), and leaves their ticks alone.
+- A habit without a name makes the restore fail, with nothing changed. A habit
+  pointing to a missing project is made global, and a check pointing to a
+  missing habit (or with a bad date) is skipped; both are counted in the log.
 - Planify has no habits, so the importer is unchanged.
 
 ---
@@ -169,9 +172,10 @@ like the other cards (Preferences → Sidebar).
 - `‹ ›` change week, **Today** jumps back. The header shows the date range.
 - A met week shows a check in the habit's colour. The streak cell's tooltip
   shows the best streak.
-- Row ⋮ menu: Edit, Move to Project, Archive, Delete (with confirmation:
-  "deletes N ticks").
-- Drag rows to reorder, or onto a sidebar project to move them there.
+- Row ⋮ menu: Edit, Move Up / Move Down, Move to Project, Share This Week with
+  the Team (team projects, §9.3), Export Proof (sealed weeks, §9.1), Archive,
+  Delete (with confirmation: "deletes N ticked days").
+- As built, reordering and moving go through the menu, not drag and drop.
 - Archived habits: a "Show archived" toggle in the view's ⋮ menu.
 - Empty state: a short line and an **Add Habit** button.
 
@@ -186,17 +190,19 @@ Opened from `+` in the Habits header, or from a project's ⋮ menu → Add Habit
 
 A project with habits shows a slim **Habits** strip above its tasks: each
 habit's emoji, `2/3` and today's cell, clickable. A link opens the Habits view.
-It can be turned off per project (⋮ → Show Habits).
+As built, the strip shows whenever the project has active habits (no per-project
+switch), and the project's ⋮ menu has **Add Habit**.
 
 ### 5.5 Summary & Productivity
 
-A **Habits** row: "4 of 6 on track this week", and the longest current streak.
-Habit ticks don't count towards the task goals, the daily streak or the chart.
+A **Habits** tile next to Today, This week, Streak and Open: "2 / 5" on track
+this week with a progress bar, and the top current streak. Habit ticks don't
+count towards the task goals, the daily streak or the chart.
 
 ### 5.6 Keyboard
 
 In the Habits view: arrow keys move between cells, `Space` ticks, `[` / `]`
-change week, `T` goes to this week, `N` adds a habit.
+change week, `T` goes to this week, `A` (and the floating **+**) adds a habit.
 
 ---
 
@@ -204,6 +210,7 @@ change week, `T` goes to this week, `N` adds a habit.
 
 ```
 metis habit list [--week YYYY-MM-DD]
+metis habit add <name> [--days N] [--project <name>]
 metis habit check <name|id> [--day YYYY-MM-DD]     # default: today
 metis habit uncheck <name|id> [--day YYYY-MM-DD]
 ```
@@ -221,8 +228,13 @@ src/store.rs      habits / habit_checks tables, cache, API, streak maths, backup
 src/sidebar.rs    Habits filter card
 src/settings.rs   "habits" view id, title, icon; sidebar visibility
 src/productivity.rs  Habits row
-src/cli.rs        metis habit …, metis verify-proof (habit proofs)
-src/habit_seal.rs Midnight: week snapshots, Merkle root, habit proof files (§9.1)
+src/habit.rs      tables, cache, store API, week and streak maths, backup
+src/habits_ui.rs  Habits view, project strip, add/edit dialog, keyboard
+src/habit_cli.rs  metis habit …
+src/cli.rs        verify-proof (habit proofs), notarize --habit-week (devnet)
+src/habit_seal.rs Midnight: week snapshots, leaves, the seal index, proofs (§9.1)
+src/habit_seal_ui.rs  Midnight: seal menu, dialog, badge, export, automatic seals
+src/habit_team_ui.rs  Teams: share a week, vouch (§9.3)
 midnight/contract/habit_stake.compact   Midnight: stakes (§9.4)
 ```
 
@@ -237,9 +249,23 @@ midnight/contract/habit_stake.compact   Midnight: stakes (§9.4)
 | **H3** | Project strip, Productivity row, keyboard, drag & drop | screenshots of a project with habits and of the Productivity panel |
 | **H4** | `metis habit` commands, CHANGELOG, DESIGN.md §4 | CLI tests (ambiguous name, `--day` in the future) |
 | **H5** | Weekly seals and habit proof files (§9.1), on the existing notary contract | golden vectors for `metis.habit-week.v1` and the Merkle root; a week sealed on Preview; a one-habit proof checked by `metis verify-proof` without the other habits; "changed after seal" shown after an edit |
-| **H6** | Streak-proof spike (§9.2) | a small circuit compiled with full keys and run on the devnet: deadline checked at seal time, inclusion proved without revealing the week, N weeks counted; costs written here. Go / no-go for building it |
+| **H6** ✅ spike: GO | Streak-proof spike (§9.2) | a small circuit compiled with full keys and run on the devnet: deadline checked at seal time, inclusion proved without revealing the week, N weeks counted; costs written here. Go / no-go for building it |
 | **H7** | Stakes (§9.4) on Preview | contract compiled and run on the devnet, then Preview: stake, refund on a met target, forfeit after the deadline, referee mode; self-settle mode only if H6 was a go (it needs §9.2's deadline check); security review passed; every ⏳ in §9.4 checked |
-| **H8** | Partners (§9.3) | after Teams T2: weekly events, attestations, a referee settling a stake from the feed |
+| **H8** | Partners (§9.3) | `habit.week` / `habit.vouch` events, Vouch and Doubt in Activity; unit test: own-week and missing-week vouches not applied |
+
+**As built (2026-11-21), against the "done when" column:**
+- **H1** ✅ Backup went to version **5** (Teams took 4); v1–v4 still restore.
+- **H2** ✅ Screenshots taken in Midnight Mono **light** only (dark not taken).
+- **H3** ✅ Reordering and moving use the row menu instead of drag and drop.
+- **H4** ✅ Also `metis habit add`.
+- **H5** ✅ An index of leaves instead of a Merkle root (§9.1); golden vector for
+  the leaf. Sealed and verified on the **local devnet**, not yet on Preview.
+- **H6** ✅ Spike ended **GO** (Poseidon). Run against the local proof server,
+  not deployed to the devnet; not built into the app.
+- **H7** ✅ Referee mode on the **local devnet** (short-week build for payouts),
+  and a stake from the app; not on Preview. Self-settle not built (needs H6).
+- **H8** ✅ Also checked with two Metis instances sharing a folder: Max shared a
+  week, Lea vouched, Max's row showed "shared, 1 vouched".
 
 ---
 
@@ -266,11 +292,16 @@ someone else (a coach, a therapist, a partner).
   `metis.snapshot.v1`: week start, start-of-week setting, and per habit its
   name, emoji, target, the seven days as booleans, and met / not met.
 - **One commitment per week for all habits**: each habit is a leaf
-  `SHA-256(salt_h ‖ "metis:habit:leaf:v1" ‖ digest_h)` with its own salt; the
-  commitment is the Merkle root of the leaves, committed with the domain
-  `metis:habit:v1` and the same format as NOTARIZE.md §2. One transaction a
-  week, and one habit can be shared **without revealing the others** (the
-  proof carries the sibling hashes only).
+  `SHA-256(salt_h ‖ pad32("metis:habit:leaf:v1") ‖ SHA-256(snapshot_h))` with
+  its own salt. As built, the leaves go in a canonical **index**
+  (`metis.habit-seal.v1`: week start, start of the week, the sorted leaves,
+  `taken_at`), and the index is notarized exactly like a task snapshot:
+  `SHA-256(salt ‖ pad32("metis:notary:v1") ‖ SHA-256(index))`. One transaction
+  a week, and one habit can be shared **without revealing the others**: they
+  are salted hashes in the index. Compared with a Merkle root, the index shows
+  the number of habits (a Merkle path shows its depth, about the same) and
+  lets the whole existing Notarize pipeline (records, submission, resume,
+  lookup, `verify-proof`) carry seals with no change.
 - **The existing notary contract is used unchanged.** It accepts any 32-byte
   commitment (`midnight/contract/notary.compact`).
 - **Sealing**: "Seal this week…" in the Habits view's ⋮, or an opt-in
@@ -278,10 +309,18 @@ someone else (a coach, a therapist, a partner).
   closed). A sealed week shows a small seal in the header. Editing a sealed
   week is allowed but shows **"changed after seal"** on that habit, and the
   proof file still holds the sealed version.
-- **Proof file** `<habit>.metis-habit-proof.json`: the habit's snapshot,
-  salt, Merkle path and transaction reference, for one week or a range of
-  weeks. `metis verify-proof` checks it like a task proof and prints the weeks,
-  their seal times and the streak they show.
+- **Proof file** `<habit>-<week>.metis-proof.json`: a normal proof file of the
+  index (`metis.proof.v1`) plus a `habit` field with that habit's snapshot and
+  leaf salt. `metis verify-proof` checks the leaf is in the sealed index, then
+  the commitment on-chain, and prints e.g. *"Run, week of Nov 16, 2026: 3/3
+  days, target met" existed in this form no later than block 20298*. Older
+  Metis versions ignore the `habit` field and verify the seal itself. One week
+  per file.
+- **Checked on the local devnet** (2026-11-21, `metis notarize --habit-week
+  2026-11-16 --habit 1 --native --dev-config …`): sealed in block 20298 in
+  23 s (6.6 s proving), the one-habit proof verified on-chain and doesn't
+  contain the other habit's name, and an edited tick count is rejected. Not
+  yet tried on Preview.
 - **Cost**: one DUST fee per sealed week.
 - **Public**: a random-looking value per week, its time, the paying wallet.
   A seal every Sunday from one wallet shows that it tracks *something* weekly.
@@ -306,16 +345,50 @@ Sketch (every point ⏳):
 - The output is a proof file a verifier checks against the contract, or a
   public "streak attestation" recorded on-chain.
 
-H6 is a spike: build the smallest version, measure proving time and fees, and
-decide whether to build it. Seals from §9.1 should carry over if the leaf
-format is chosen with this in mind, which is why H5 fixes it now.
+**Spike result (2026-11-21): GO, with Poseidon leaves** (`midnight/habit/`,
+details and exact commands in `midnight/habit/SPIKE.md`):
+- **Leaf v2** = hash(domain, per-habit secret key, the week's first day as
+  days since 1970-01-01, ticks, target). Days, not seconds: week starts are
+  604800 ± 3600 s apart across daylight-saving changes.
+- **`seal(day)`** accepts a seal from the week's start until 7 days + 2 days
+  of grace (block time), computes the leaf in the circuit and inserts it into
+  one shared `HistoricMerkleTree<20, Bytes<32>>`. A leaf in the tree is itself
+  proof its week was sealed in time.
+- **`streak4` / `streak8`** prove N consecutive met weeks (week i is first
+  day + 7i, one key for all, every path to a root the contract knows),
+  disclosing the count, a minimum target, a "not before" day, the verifier's
+  nonce and a tag that is stable per habit and nonce. Not disclosed: the
+  habit, its key, which weeks, days or ticks.
+- Compiled with full keys, 34 execution tests (gap week, other habit, unmet
+  week, borrowed path, late seal, unknown root all refused), proved on the
+  local proof server with tampered inputs refused.
 
-### 9.3 Partners (H8, after Teams T2)
+| Circuit (Poseidon) | k | Prover key | Proving time |
+|---|---|---|---|
+| seal | 9 | 0.45 MB | 0.5–0.6 s |
+| streak4 | 12 | 3.6 MB | 2.1–2.5 s |
+| streak8 | 13 | 7.1 MB | 3.9–5.0 s |
 
-A habit in a team project posts a signed weekly event (met / not met, details
-encrypted) to the team feed (TEAMS.md §5). A partner can **attest** a week
-("I saw it"). This is the only option that adds evidence beyond the user's own
-word. It reuses Teams events and needs no new chain logic.
+The SHA-256 version works too but is marginal (streak8: 90 MB key, ~30 s).
+**v1 seals (§9.1) can't carry over**: opening JSON with SHA-256 in a circuit
+isn't realistic, and the notary's `Set` reveals its element. A v2 seal would
+be sent next to the v1 one. Not verified: fees and acceptance on a node
+(nothing deployed), Poseidon stability across compiler versions, verifying a
+proof outside a transaction. Open before building: one seal per habit or
+batched, streaks longer than 8 weeks, proof as a transaction or a file, and
+backing up each habit's secret key (lose it and past seals can't be proved).
+
+### 9.3 Partners (H8)
+
+A habit in a team project can **share a week** with the team: a signed
+`habit.week` event (the habit's share id, name, week start, ticks and target;
+the days stay on this computer), sealed with the team key like other team
+events (TEAMS.md §5). Teammates see it in **Activity** with **Vouch** and
+**Doubt** buttons, which post `habit.vouch` (the shared event's id, met or
+not). A vouch is applied only for a shared week that exists and isn't the
+voucher's own. The habit row shows "shared, 2 vouched". This is the only
+option that adds evidence beyond the user's own word, and it needs no new
+chain logic. Older Metis versions show these events as "posted".
 
 ### 9.4 Stakes (H7)
 
@@ -362,13 +435,37 @@ the target is met, lose it to a chosen destination if not.
 - The habit's name and days never go on-chain. Public: the amounts, the
   schedule, the wallets, and which weeks were met or missed.
 
-**UI**
-- The habit row shows a coin badge with the amount at stake and the weeks
-  left. Each week cell shows refunded / forfeited / pending once settled.
-- A **Stakes** list in Preferences → Midnight: active and past stakes, totals
-  refunded and forfeited, transaction links.
-- Referees see stakes they judge in the Teams feed with **Met / Missed**
-  buttons for each week.
+**As built (H7)** — contract in `midnight/stake/` (details, verified token
+API, tests, security review and devnet run in `midnight/stake/FINDINGS.md`),
+Rust in `src/stake/` and `src/native/stake.rs`, UI in `src/habit_stake_ui.rs`:
+- Changes from the sketch above: weeks are counted from a per-stake start
+  time (the contract can't know the user's week); **burn became lock** (there
+  is no way to burn unshielded tokens; locked NIGHT stays in a contract whose
+  maintenance authority is final, so nothing can move it); forfeits go only
+  to a user address; grace is set per stake (default 2 days); referee mode
+  only (self-settle waits for H6).
+- Metis refuses to stake into a contract unless its maintenance authority is
+  final and its verifier keys are the ones compiled into Metis.
+- **In the app**: a habit's ⋮ → **Stake on This Habit…** (amount per week,
+  1–52 weeks, the referee's id, missed weeks to an address or locked); the row
+  then reads "staked 20 tNIGHT · 4 of 4 weeks to go". Habits ⋮ → **Stakes…**:
+  the stake contract (Use / Deploy on the local devnet), your stakes with each
+  week's state (ahead, to settle, met, missed, back, or claim once the grace
+  period is over), and **You referee**: your referee id and Met / Missed for
+  each week in its settle window. The referee secret and the stake records are
+  in backups. Mainnet is refused.
+- **Checked on the local devnet**: with a short-week build of the same source
+  (`build.sh --dev`, 180 s weeks), stake 15 tNIGHT, settle met (+5 to the
+  staker), settle missed (+5 to the forfeit address), expire after grace (+5
+  to the staker), contract back to 0, double settle refused. From the app, a
+  20 tNIGHT stake into the production contract landed and showed in the row
+  and in Stakes.
+- **Not verified**: settle and expire with the production (7-day) build on a
+  node, and from the app (the weeks haven't ended); any public network;
+  that staked NIGHT stops generating DUST. Referees settle in **Stakes…**, not
+  yet from the Teams feed; prover keys are read from the local build
+  (`midnight/stake/managed/…/keys`), so stakes need a developer build until
+  the keys are published and downloaded like the team contract's.
 
 **Privacy and trust: what users should know**
 - In self-settle mode a stake is a promise to yourself with a penalty, not
@@ -376,8 +473,9 @@ the target is met, lose it to a chosen destination if not.
 - Stake amounts, dates and outcomes are public and linked to the wallet,
   unlike seals (§9.1), which hide everything but the time.
 - Tokens sent to the contract can only leave through its circuits. A bug in the
-  contract could lock them. H7 must include a security review
-  (`/compact-core:audit-compact`) before anything goes to Preview.
+  contract could lock them. H7 had a security review (own pass plus an
+  independent reviewer: no Critical, High or Medium issue in the contract;
+  `midnight/stake/FINDINGS.md` §5) before anything goes to Preview.
 
 ---
 

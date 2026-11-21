@@ -4,7 +4,7 @@
 use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div, prelude::*, px, relative};
 
 use crate::settings::{Settings, view_icon, view_title};
-use crate::store::Id;
+use crate::store::{Id, today};
 use crate::theme::{filter_color, item_color};
 use crate::ui::{self, icon, theme};
 use crate::workspace::{DraggedTasks, Modal, View, Workspace};
@@ -153,7 +153,10 @@ impl Workspace {
         let settings = cx.global::<Settings>();
         let color = filter_color(view);
         let selected = self.view == View::Filter(view.to_string());
-        let count = self.store.view_count(view);
+        let count = match view {
+            "habits" => self.store.habits_short(today(), settings.start_week),
+            _ => self.store.view_count(view),
+        };
         let view_owned = view.to_string();
         div()
             .id(SharedString::from(format!("filter-{view}")))
@@ -225,7 +228,10 @@ impl Workspace {
         let t = theme(cx).clone();
         let settings = cx.global::<Settings>();
         let selected = self.view == View::Filter(view.to_string());
-        let count = self.store.view_count(view);
+        let count = match view {
+            "habits" => self.store.habits_short(today(), settings.start_week),
+            _ => self.store.view_count(view),
+        };
         let view_owned = view.to_string();
         nav_row(
             SharedString::from(format!("filter-row-{view}")),

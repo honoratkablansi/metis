@@ -293,6 +293,20 @@ pub enum Body {
         block_time_ms: i64,
         receipts: Vec<super::anchor::Receipt>,
     },
+    /// A member shares one week of a habit (`docs/HABITS.md` §9.3). `habit`
+    /// is the habit's share id; days stay private, only the count travels.
+    #[serde(rename = "habit.week")]
+    HabitWeek {
+        habit: String,
+        name: String,
+        week_start: String,
+        ticks: u8,
+        target: u8,
+    },
+    /// Another member vouches for (or doubts) a shared week. `week` is the
+    /// `habit.week` event's id (hex).
+    #[serde(rename = "habit.vouch")]
+    HabitVouch { week: String, met: bool },
 }
 
 impl Body {
@@ -318,6 +332,8 @@ impl Body {
             Body::AnchorReceipts { .. } => "anchor.receipts",
             Body::FeeRequest { .. } => "fee.request",
             Body::FeeDone { .. } => "fee.done",
+            Body::HabitWeek { .. } => "habit.week",
+            Body::HabitVouch { .. } => "habit.vouch",
         }
     }
 

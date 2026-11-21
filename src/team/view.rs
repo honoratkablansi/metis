@@ -193,6 +193,14 @@ pub fn build(eval: &Evaluation, events: &[Event]) -> TeamView {
                     applied = false;
                 }
             }
+            // Applied only for a shared week that exists, by someone else.
+            Body::HabitVouch { week, .. } => {
+                applied = from_hex_n::<32>(week).ok().is_some_and(|w| {
+                    valid.iter().any(|(e, oid, b)| {
+                        *oid == w && matches!(b, Body::HabitWeek { .. }) && e.author.id() != author
+                    })
+                });
+            }
             Body::Attachment { task, .. } | Body::Notarized { task, .. } => {
                 if let Some(t) = view.tasks.get_mut(task) {
                     t.thread.push(*id);
@@ -319,5 +327,29 @@ mod tests {
         evs2.push(ada.post(&mut clock, Body::TaskCommit { task: "t1".into() }, Sealing::Team(&key)));
         let view = build(&evaluate(&facts, &secrets, &evs2), &evs2);
         assert_eq!(view.tasks["t1"].committed, Some(ada.me.id));
+
+        // Habits (docs/HABITS.md §9.3): Max shares a week; Ada vouches,
+        // Max can't vouch for himself, and a vouch for no week isn't applied.
+        let mut evs3 = evs2.clone();
+        let week = max.post(
+            &mut clock,
+            Body::HabitWeek { habit: "h1".into(), name: "Run".into(), week_start: "2026-11-16".into(), ticks: 3, target: 3 },
+            Sealing::Team(&key),
+        );
+        evs3.push(week.clone());
+        let w = to_hex(&week.id());
+        evs3.push(ada.post(&mut clock, Body::HabitVouch { week: w.clone(), met: true }, Sealing::Team(&key)));
+        evs3.push(max.post(&mut clock, Body::HabitVouch { week: w, met: true }, Sealing::Team(&key)));
+        evs3.push(lead.post(&mut clock, Body::HabitVouch { week: to_hex(&[9u8; 32]), met: false }, Sealing::Team(&key)));
+        let view = build(&evaluate(&facts, &secrets, &evs3), &evs3);
+        assert_eq!(view.rejected + view.pending, 0);
+        let vouches: Vec<(bool, Option<IdentityId>)> = view
+            .feed
+            .iter()
+            .filter(|f| f.kind == "habit.vouch")
+            .map(|f| (f.applied, f.author))
+            .collect();
+        assert_eq!(vouches, vec![(false, Some(lead.me.id)), (false, Some(max.me.id)), (true, Some(ada.me.id))]);
+        assert!(view.feed.iter().any(|f| f.kind == "habit.week" && f.applied));
     }
 }

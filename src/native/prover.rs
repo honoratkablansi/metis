@@ -115,6 +115,17 @@ impl Resolver for Keys {
                 ir_source: circuit.ir().to_vec(),
             }));
         }
+        // The stake contract's circuits (either build): likewise, the
+        // prover key read from disk and checked against its pin.
+        if let Some((variant, circuit)) = crate::stake::contract::Circuit::from_key_name(&key.0) {
+            let prover_key =
+                crate::stake::keys::load(variant, circuit).map_err(std::io::Error::other)?;
+            return Ok(Some(ProvingKeyMaterial {
+                prover_key,
+                verifier_key: circuit.verifier(variant).to_vec(),
+                ir_source: circuit.ir(variant).to_vec(),
+            }));
+        }
         if let Some(found) = self.zswap.resolve_key(key.clone()).await? {
             return Ok(Some(found));
         }
@@ -144,6 +155,11 @@ impl Prover<'_> {
         // Built in: no need to load the team circuit's prover key for it.
         if let Some(circuit) = Circuit::from_name(&key.0) {
             return tagged_deserialize::<zkir_v3::IrSource>(circuit.ir())
+                .map(Ir::V3)
+                .map_err(|e| anyhow!("the built-in '{}' circuit doesn't decode: {e}", key.0));
+        }
+        if let Some((variant, circuit)) = crate::stake::contract::Circuit::from_key_name(&key.0) {
+            return tagged_deserialize::<zkir_v3::IrSource>(circuit.ir(variant))
                 .map(Ir::V3)
                 .map_err(|e| anyhow!("the built-in '{}' circuit doesn't decode: {e}", key.0));
         }

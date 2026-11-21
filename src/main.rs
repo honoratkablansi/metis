@@ -11,6 +11,14 @@ mod board;
 mod cli;
 mod content;
 mod detail;
+mod habit;
+mod habit_cli;
+mod habit_seal;
+mod habit_seal_ui;
+mod habit_stake;
+mod habit_stake_ui;
+mod habit_team_ui;
+mod habits_ui;
 mod import;
 mod indexer;
 #[cfg(feature = "native")]
@@ -28,6 +36,8 @@ mod seed;
 mod settings;
 mod sidebar;
 mod sidecar;
+#[cfg(feature = "native")]
+mod stake;
 mod status_bar;
 mod store;
 mod team;

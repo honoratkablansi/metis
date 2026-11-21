@@ -1,0 +1,165 @@
+// Metis habit seals v2 and zero-knowledge streak proofs (H6 spike,
+// docs/HABITS.md §9.2, see SPIKE.md).
+//
+//   leaf v2 = persistentHash([pad(32, "metis:habit:leaf:v2"), habit key,
+//                             week day, ticks, target])
+//   tag     = persistentHash([pad(32, "metis:habit:tag:v2"), habit key, nonce])
+//
+// week day = the civil date of the week's first day as days since
+// 1970-01-01 (time-zone free: consecutive weeks are exactly 7 apart, DST
+// can't break a streak). ticks = days ticked (0-7), target = days per week.
+pragma language_version >= 0.28;
+
+import CompactStandardLibrary;
+
+export struct SealOpening {
+  key: Bytes<32>;
+  ticks: Uint<8>;
+  target: Uint<8>;
+}
+
+export struct WeekOpening {
+  ticks: Uint<8>;
+  target: Uint<8>;
+}
+
+// 0: every seal of every user, as pre-hashed leaves (insertHash).
+export ledger seals: HistoricMerkleTree<20, Bytes<32>>;
+
+// The habit being sealed: its key, this week's ticks and target.
+witness seal_opening(): SealOpening;
+
+// The habit key a streak is proved for.
+witness habit_key(): Bytes<32>;
+
+// The oldest week of the streak (week day).
+witness first_day(): Uint<32>;
+
+// Week i of the streak (i = 0 is the oldest).
+witness week_opening(i: Uint<8>): WeekOpening;
+
+// The Merkle path of a sealed leaf in `seals`, against `streak_root()`.
+witness week_path(leaf: Bytes<32>): MerkleTreePath<20, Bytes<32>>;
+
+// The seals root every path is proved against (any root in the history).
+witness streak_root(): MerkleTreeDigest;
+
+pure circuit DAY_SECS(): Uint<64> {
+  return 86400;
+}
+
+// Time after the week's last day during which it may still be sealed. Covers
+// time zones (a week day is a civil date, compared here as UTC midnight) and
+// "the next time Metis runs".
+pure circuit GRACE_SECS(): Uint<64> {
+  return 172800;
+}
+
+export pure circuit leaf_v2(key: Bytes<32>,
+                            day: Uint<32>,
+                            ticks: Uint<8>,
+                            target: Uint<8>
+                            ): Bytes<32> {
+  return persistentHash<[Bytes<32>, Bytes<32>, Uint<32>, Uint<8>, Uint<8>]>(
+           [pad(32, "metis:habit:leaf:v2"), key, day, ticks, target]
+           );
+}
+
+export pure circuit habit_tag(key: Bytes<32>, nonce: Bytes<32>): Bytes<32> {
+  return persistentHash<Vector<3, Bytes<32>>>([pad(32, "metis:habit:tag:v2"), key, nonce]);
+}
+
+// Seal one habit's week `day`. Accepted only from the week's start until 7
+// days + grace later by block time, and the leaf is computed here from the
+// disclosed day, so a leaf in `seals` is proof that its week was sealed in
+// time. Public: the day and the leaf (a hash under the secret habit key).
+export circuit seal(day: Uint<32>): [] {
+  const d = disclose(day);
+  const start = (d * DAY_SECS()) as Uint<64>;
+  assert(blockTimeGte(start), "week has not started");
+  assert(blockTimeLt((start + 7 * DAY_SECS() + GRACE_SECS()) as Uint<64>), "sealed too late");
+  const o = seal_opening();
+  const leaf = disclose(leaf_v2(o.key, d, o.ticks, o.target));
+  assert(!seals.isFull(), "seal tree full");
+  seals.insertHash(leaf);
+}
+
+// Week i of a streak of `count` weeks starting at day d0: its leaf (week
+// day d0 + 7i) is in `seals` under root r and the week met a target of at
+// least min_target. Slots i >= count are skipped.
+circuit check_week(
+          key: Bytes<32>,
+          d0: Uint<32>,
+          i: Uint<8>,
+          count: Uint<8>,
+          min_target: Uint<8>,
+          r: MerkleTreeDigest
+          ): [] {
+  if (i < count) {
+    const w = week_opening(i);
+    assert(w.ticks <= 7, "more than 7 ticks");
+    assert(w.target >= min_target, "target below the claimed minimum");
+    assert(w.ticks >= w.target, "week not met");
+    const day = (d0 + 7 * i) as Uint<32>;
+    const leaf = leaf_v2(key, day, w.ticks, w.target);
+    const p = week_path(leaf);
+    const root = merkleTreePathRootNoLeafHash<20>(
+                   MerkleTreePath<20, Bytes<32>> { leaf: leaf, path: p.path }
+                   );
+    assert(root == r, "week not sealed");
+  }
+}
+
+// Shared checks; returns the habit tag for `nonce`.
+circuit streak_head(
+          count: Uint<8>,
+          max: Uint<8>,
+          min_target: Uint<8>,
+          not_before: Uint<32>,
+          d0: Uint<32>,
+          r: MerkleTreeDigest
+          ): [] {
+  assert(count >= 1 && count <= max, "bad count");
+  assert(min_target >= 1 && min_target <= 7, "bad min target");
+  assert(seals.checkRoot(r), "unknown seals root");
+  assert((d0 + 7 * (count - 1)) as Uint<32> >= not_before, "streak ended too early");
+}
+
+// "One habit met a target of at least min_target days in each of `count`
+// consecutive weeks, each sealed in time, and the latest of them starts on
+// or after not_before." Public: count, min_target, not_before, nonce, the
+// returned tag (same habit + same nonce = same tag) and the seals root
+// proved against. Not public: the habit, its key, its days, which weeks.
+export circuit streak4(count: Uint<8>,
+                       min_target: Uint<8>,
+                       not_before: Uint<32>,
+                       nonce: Bytes<32>
+                       ): Bytes<32> {
+  const c = disclose(count);
+  const mt = disclose(min_target);
+  const key = habit_key();
+  const d0 = first_day();
+  const r = disclose(streak_root());
+  streak_head(c, 4, mt, disclose(not_before), d0, r);
+  for (const i of 0..4) {
+    check_week(key, d0, i, c, mt, r);
+  }
+  return disclose(habit_tag(key, nonce));
+}
+
+export circuit streak8(count: Uint<8>,
+                       min_target: Uint<8>,
+                       not_before: Uint<32>,
+                       nonce: Bytes<32>
+                       ): Bytes<32> {
+  const c = disclose(count);
+  const mt = disclose(min_target);
+  const key = habit_key();
+  const d0 = first_day();
+  const r = disclose(streak_root());
+  streak_head(c, 8, mt, disclose(not_before), d0, r);
+  for (const i of 0..8) {
+    check_week(key, d0, i, c, mt, r);
+  }
+  return disclose(habit_tag(key, nonce));
+}
