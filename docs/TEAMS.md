@@ -7,13 +7,14 @@
 
 Status: **in progress** (branch `teams`, 2026-11-21). Built and tested: T0
 (identities, pre-rotation, signed and encrypted events, acceptance rules,
-backup v4), the team contract (T1, compiled and execution-tested), T2
-(shared-folder carrier, sync, the app's Teams UI, `metis team …`), T3 relay
-and encrypted attachments, and the policy document and batch-anchoring
-trees (T4 groundwork). Not built yet: the Rust client of the team contract
-(in progress), on-chain facts and governance in the app, pruning, the team
-wallet and anchoring on the chain, anonymous mode (T5). §14 lists where the
-build departs from this design. Facts about Midnight and Compact marked ⏳ must be
+backup v4), T1 (the team contract and its Rust client; devnet runs pass),
+T2 (shared folder, sync, the app's Teams UI, `metis team …`), T3 (relay,
+encrypted attachments, pruning), T4 (governance in the app, on-chain
+member list, batch anchoring with receipts, the team wallet paying
+members' calls — proven on the devnet). In progress: T5 anonymous mode
+(contract done; Rust client and UI next). A security review was done and
+its findings fixed (§14). §14 lists where the build departs from this
+design. Facts about Midnight and Compact marked ⏳ must be
 checked by compiling and running code before the phase that needs them (see
 NOTARIZE.md for why).
 
@@ -618,4 +619,30 @@ parallel; everything after needs both.
 - **Relay access** is a per-team list on the relay (lead, member, pending,
   removed) that leads keep in line with the team on every sync; unknown
   identities can post only their join request.
+- **Member calls are sealed before the payer sees them.** A member proves
+  and seals their call without a wallet; the fee payer adds a DUST-only
+  intent in another segment and merges (`Transaction::merge` sums binding
+  randomness; each intent's binding is checked against its own segment).
+  Proven on the devnet: an unfunded wallet's `anchor_batch` landed, paid
+  by the team wallet, and calls to other contracts or entry points were
+  refused. The payer pays only `rotate_member` and `anchor_anon`, within
+  the policy's daily quota per member; the monthly cap isn't enforced yet.
+- **Security review (2026-11-21), fixed:** keys come only from accepted
+  `key.epoch` events (a replaced lead key could plant one); re-keying is
+  decided from wraps, not claimed times; receipts count only from the fee
+  payer; the relay checks sizes before reading bodies, caps concurrent
+  requests, stores one event per pending identity and signs request
+  bodies; backups and invites are owner-only; backdated commitments
+  aren't applied; our own events found elsewhere move our log position.
+- **Open points from the review:** anchor block heights and times are the
+  fee payer's claim (the root itself is checked on-chain); the relay still
+  trusts the first poster as lead even when the team has a contract;
+  leads and members are read from an indexer without proofs (an honest
+  indexer is assumed, as for Notarize); the payer secret derives from key
+  generation 0, so a thief with device keys can anchor until the policy
+  names a new payer.
+- **Anonymous membership** extends the same contract: 9 reserved ledger
+  slots keep the 11 original circuits byte-identical; removal zeroes the
+  member's slot and resets the root history; the daily limit is changed
+  by adopting a `prune` proposal naming `anon_limit_request(limit, seq)`.
 
