@@ -69,6 +69,7 @@ fn devnet_team_contract() -> Result<()> {
         payer: payer_id(&payer_secret),
         inactive_secs: contract::MIN_INACTIVE_SECS,
         notice_secs: contract::MIN_NOTICE_SECS,
+        anon_daily_limit: 0,
     };
 
     eprintln!("1. deploy");

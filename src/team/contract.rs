@@ -14,9 +14,12 @@ use std::io::Cursor;
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use midnight_base_crypto::fab::{Aligned as _, AlignedValue, Alignment};
+use midnight_base_crypto::hash::HashOutput;
 use midnight_onchain_state::state::{ContractState, StateValue};
 use midnight_serialize::{Tagged, peek_tag, tagged_deserialize};
 use midnight_storage::db::InMemoryDB;
+use midnight_transient_crypto::fab::ValueReprAlignedValue;
+use midnight_transient_crypto::merkle_tree::{MerklePath, MerkleTree, MerkleTreeDigest, leaf_hash};
 use sha2::{Digest as _, Sha256};
 
 pub type Db = InMemoryDB;
@@ -81,6 +84,58 @@ pub fn next_commitment(next: &Bytes32) -> Bytes32 {
 /// `next_commitment(team_chain_secret(gen n+1, team))`.
 pub fn team_chain_secret(generation_secret: &Bytes32, team: &uuid::Uuid) -> Bytes32 {
     super::crypto::hash("chain-team", &[generation_secret, team.as_bytes()])
+}
+
+/// The contract's `anon_leaf(secret)`: an anonymous member's leaf.
+pub fn anon_leaf(secret: &Bytes32) -> Bytes32 {
+    tagged_hash("metis:team:anon-leaf", secret)
+}
+
+/// The contract's `anon_nullifier(secret, day, k)`: SHA-256(pad32(tag) ‖
+/// secret ‖ day (4 bytes LE) ‖ k (1 byte)). One per anonymous post; the
+/// contract refuses a nullifier it has seen.
+pub fn anon_nullifier(secret: &Bytes32, day: u32, k: u8) -> Bytes32 {
+    let mut h = Sha256::new();
+    h.update(pad32("metis:team:anon-null"));
+    h.update(secret);
+    h.update(day.to_le_bytes());
+    h.update([k]);
+    h.finalize().into()
+}
+
+/// The contract's `anon_limit_request(limit, seq)`: SHA-256(pad32(tag) ‖
+/// limit (1 byte) ‖ seq (8 bytes LE)). The leads adopt a daily-limit change
+/// as a prune proposal of this hash; `set_anon_limit` then applies it.
+pub fn anon_limit_request(limit: u8, seq: u64) -> Bytes32 {
+    let mut h = Sha256::new();
+    h.update(pad32("metis:team:anon-limit"));
+    h.update([limit]);
+    h.update(seq.to_le_bytes());
+    h.finalize().into()
+}
+
+/// The anonymous-member secret of one key generation for one team, whose
+/// [`anon_leaf`] a lead adds to the team's tree. Per team like
+/// [`team_chain_secret`], and from another domain: an anonymous secret used
+/// in two teams would give the same nullifiers there, linking a member's
+/// anonymous posts across teams, and one equal to the chain secret would tie
+/// them to the member's chain ids.
+pub fn team_anon_secret(generation_secret: &Bytes32, team: &uuid::Uuid) -> Bytes32 {
+    super::crypto::hash("anon-team", &[generation_secret, team.as_bytes()])
+}
+
+/// The contract's `DAY_SECS()`: an anonymous post's `day` is the block time
+/// divided by this.
+pub const DAY_SECS: u64 = 86_400;
+
+/// Slots in the anonymous member tree (`HistoricMerkleTree<16, …>`).
+pub const ANON_TREE_HEIGHT: u8 = 16;
+
+/// What the anonymous member tree stores at an anonymous member's slot: the
+/// Merkle leaf hash of its [`anon_leaf`], as the compiled `insert` does
+/// (`leafHash` of the `Bytes<32>` value).
+pub fn anon_tree_entry(leaf: &Bytes32) -> HashOutput {
+    leaf_hash(&ValueReprAlignedValue(AlignedValue::from(*leaf)))
 }
 
 // ----- proposals -------------------------------------------------------------------
@@ -199,9 +254,11 @@ pub struct Notice {
     pub target_seen: u64,
 }
 
-/// The team contract's ledger. The compiled contract keeps it as
-/// `[[policy], [leads, lead_next, …, epoch]]`: the first ledger field alone
-/// in an array, the other fifteen in a second one, in declaration order.
+/// The team contract's ledger. The compiled contract keeps its 31 fields as
+/// `[[policy], [leads, lead_next, …, epoch], [anon_tree, …, reserved_30]]`:
+/// the first ledger field alone in an array, the next fifteen in a second
+/// one ([`field`]), the last fifteen in a third ([`anon_field`]), in
+/// declaration order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TeamState {
     /// Hash of the active policy document.
@@ -232,8 +289,26 @@ pub struct TeamState {
     pub prunes: BTreeSet<Bytes32>,
     /// Running inactive-lead notices, by proposal hash.
     pub notices: BTreeMap<Bytes32, Notice>,
-    /// Bumped on every member or lead removal.
+    /// Bumped on every member or lead removal (anonymous ones included).
     pub epoch: u64,
+    /// The anonymous member tree (`anon_tree`): slot `i` holds
+    /// [`anon_tree_entry`] of the leaf a lead added as the `i`-th, or the
+    /// zero hash once removed. Rehashed, so paths and roots can be taken.
+    pub anon_tree: MerkleTree<(), Db>,
+    /// The tree's next free slot (its `HistoricMerkleTree` counter).
+    pub anon_first_free: u64,
+    /// The roots `checkRoot` accepts: every root since the last removal.
+    pub anon_roots: BTreeSet<MerkleTreeDigest>,
+    /// Slots used in `anon_tree` (`anon_size`): the next leaf's index.
+    pub anon_size: u64,
+    /// Nullifiers of anonymous posts.
+    pub anon_nullifiers: BTreeSet<Bytes32>,
+    /// Event ids anchored anonymously.
+    pub anon_anchors: BTreeSet<Bytes32>,
+    /// Anonymous posts per member per day; 0 is anonymous posting off.
+    pub anon_limit: u8,
+    /// Sequence number of the last applied `anon_limit` change.
+    pub anon_limit_seq: u64,
 }
 
 /// Fields of the second ledger array, in order.
@@ -255,6 +330,27 @@ pub mod field {
     pub const EPOCH: u8 = 14;
     /// Fields in the second array.
     pub const COUNT: usize = 15;
+}
+
+/// Fields of the third ledger array, in order; the last nine are reserved.
+pub mod anon_field {
+    pub const TREE: u8 = 0;
+    pub const SIZE: u8 = 1;
+    pub const NULLIFIERS: u8 = 2;
+    pub const ANCHORS: u8 = 3;
+    pub const LIMIT: u8 = 4;
+    pub const LIMIT_SEQ: u8 = 5;
+    /// Fields in the third array.
+    pub const COUNT: usize = 15;
+
+    /// A `HistoricMerkleTree` is an array of the tree, its next free slot
+    /// and its root history (a map of roots to nulls).
+    pub mod tree {
+        pub const TREE: u8 = 0;
+        pub const FIRST_FREE: u8 = 1;
+        pub const HISTORY: u8 = 2;
+        pub const COUNT: usize = 3;
+    }
 }
 
 fn alignment_of(parts: &[Alignment]) -> Alignment {
@@ -287,6 +383,22 @@ pub fn to_u64(v: &AlignedValue, what: &str) -> Result<u64> {
         bail!("{what}: not one atom");
     };
     atom_u64(atom, what)
+}
+
+/// A `Uint<8>` value.
+pub fn to_u8(v: &AlignedValue, what: &str) -> Result<u8> {
+    expect_alignment(v, &u8::alignment(), what)?;
+    let [atom] = v.value.0.as_slice() else {
+        bail!("{what}: not one atom");
+    };
+    let n = atom_u64(atom, what)?;
+    u8::try_from(n).map_err(|_| anyhow!("{what}: {n} is not a Uint<8>"))
+}
+
+/// A `MerkleTreeDigest` value (a field element).
+fn to_digest(v: &AlignedValue, what: &str) -> Result<MerkleTreeDigest> {
+    expect_alignment(v, &MerkleTreeDigest::alignment(), what)?;
+    MerkleTreeDigest::try_from(&*v.value).map_err(|e| anyhow!("{what}: {e}"))
 }
 
 fn atom_bytes32(atom: &midnight_base_crypto::fab::ValueAtom, what: &str) -> Result<Bytes32> {
@@ -407,10 +519,14 @@ impl TeamState {
         let StateValue::Array(top) = data else {
             return Err(not_team("its ledger is not an array"));
         };
-        let (Some(StateValue::Array(first)), Some(StateValue::Array(rest)), 2) =
-            (top.get(0), top.get(1), top.len())
+        let (
+            Some(StateValue::Array(first)),
+            Some(StateValue::Array(rest)),
+            Some(StateValue::Array(anon)),
+            3,
+        ) = (top.get(0), top.get(1), top.get(2), top.len())
         else {
-            return Err(not_team("its ledger is not two arrays"));
+            return Err(not_team("its ledger is not three arrays"));
         };
         ensure!(
             first.len() == 1,
@@ -419,6 +535,10 @@ impl TeamState {
         ensure!(
             rest.len() == field::COUNT,
             not_team("the second ledger array has not 15 fields")
+        );
+        ensure!(
+            anon.len() == anon_field::COUNT,
+            not_team("the third ledger array has not 15 fields")
         );
         let f = |n: u8| -> Result<&StateValue<Db>> {
             rest.get(usize::from(n))
@@ -437,6 +557,11 @@ impl TeamState {
                 ))
             })
             .collect::<Result<_>>()?;
+        let g = |n: u8| -> Result<&StateValue<Db>> {
+            anon.get(usize::from(n))
+                .ok_or_else(|| anyhow!("missing anonymous-mode field {n}"))
+        };
+        let (anon_tree, anon_first_free, anon_roots) = Self::anon_tree(g(anon_field::TREE)?)?;
         let notices = map(f(field::NOTICES)?, "notices")?
             .iter()
             .map(|kv| {
@@ -466,7 +591,55 @@ impl TeamState {
             prunes: bytes_set(f(field::PRUNES)?, "prunes")?,
             notices,
             epoch: to_u64(cell(f(field::EPOCH)?, "epoch")?, "epoch")?,
+            anon_tree,
+            anon_first_free,
+            anon_roots,
+            anon_size: to_u64(cell(g(anon_field::SIZE)?, "anon_size")?, "anon_size")?,
+            anon_nullifiers: bytes_set(g(anon_field::NULLIFIERS)?, "anon_nullifiers")?,
+            anon_anchors: bytes_set(g(anon_field::ANCHORS)?, "anon_anchors")?,
+            anon_limit: to_u8(cell(g(anon_field::LIMIT)?, "anon_limit")?, "anon_limit")?,
+            anon_limit_seq: to_u64(
+                cell(g(anon_field::LIMIT_SEQ)?, "anon_limit_seq")?,
+                "anon_limit_seq",
+            )?,
         })
+    }
+
+    /// Decode a `HistoricMerkleTree` (`[tree, first_free, history]`).
+    fn anon_tree(
+        v: &StateValue<Db>,
+    ) -> Result<(MerkleTree<(), Db>, u64, BTreeSet<MerkleTreeDigest>)> {
+        use anon_field::tree;
+        let what = "anon_tree";
+        let StateValue::Array(parts) = v else {
+            bail!("{what} is not an array");
+        };
+        ensure!(parts.len() == tree::COUNT, "{what}: not 3 parts");
+        let part = |n: u8| {
+            parts
+                .get(usize::from(n))
+                .ok_or_else(|| anyhow!("{what}: no part {n}"))
+        };
+        let StateValue::BoundedMerkleTree(t) = part(tree::TREE)? else {
+            bail!("{what}: not a Merkle tree");
+        };
+        ensure!(
+            t.height() == ANON_TREE_HEIGHT,
+            "{what}: height {}, expected {ANON_TREE_HEIGHT}",
+            t.height()
+        );
+        let first_free = to_u64(cell(part(tree::FIRST_FREE)?, what)?, what)?;
+        let history = map(part(tree::HISTORY)?, what)?
+            .iter()
+            .map(|kv| {
+                ensure!(
+                    matches!(&*kv.1, StateValue::Null),
+                    "{what}: a root history entry with a value"
+                );
+                to_digest(&kv.0, what)
+            })
+            .collect::<Result<_>>()?;
+        Ok((t.rehash(), first_free, history))
     }
 
     /// Whether `id` holds a lead slot (the contract's `is_lead`).
@@ -482,6 +655,47 @@ impl TeamState {
     /// Current leads, by slot.
     pub fn current_leads(&self) -> impl Iterator<Item = &Bytes32> {
         self.leads.iter().filter(|x| **x != ZERO)
+    }
+
+    /// The slot of an anonymous member's leaf, if it is in the tree.
+    pub fn anon_slot(&self, leaf: &Bytes32) -> Option<u64> {
+        let entry = anon_tree_entry(leaf);
+        self.anon_tree
+            .iter()
+            .find(|(_, h)| *h == entry)
+            .map(|(i, _)| i)
+    }
+
+    /// Anonymous members in the tree (slots not removed).
+    pub fn anon_member_count(&self) -> usize {
+        self.anon_tree
+            .iter()
+            .filter(|(_, h)| *h != HashOutput(ZERO))
+            .count()
+    }
+
+    /// The `anon_path(leaf)` witness: the Merkle path of `leaf` in the
+    /// current tree, which `anchor_anon` folds into a root and checks
+    /// against [`Self::anon_roots`]. It stays valid while leaves are added
+    /// (each addition keeps the earlier roots), until the next removal.
+    pub fn anon_path(&self, leaf: &Bytes32) -> Result<MerklePath<Bytes32>> {
+        let slot = self
+            .anon_slot(leaf)
+            .ok_or_else(|| anyhow!("not an anonymous member of this team"))?;
+        let path = self
+            .anon_tree
+            .path_for_leaf(slot, *leaf)
+            .map_err(|e| anyhow!("no Merkle path for anonymous slot {slot}: {e}"))?;
+        ensure!(
+            path.path.len() == usize::from(ANON_TREE_HEIGHT),
+            "a Merkle path of {} levels, expected {ANON_TREE_HEIGHT}",
+            path.path.len()
+        );
+        ensure!(
+            self.anon_roots.contains(&path.root()),
+            "the anonymous member tree's root isn't in its own history"
+        );
+        Ok(path)
     }
 
     /// Leads (other than `skip`) that haven't approved proposal `hash` yet.
@@ -590,6 +804,17 @@ mod tests {
             .find(|s| s["name"] == name)
             .unwrap_or_else(|| panic!("no step {name}"));
         state(s["after"].as_u64().unwrap() as usize)
+    }
+
+    fn step_named_before(name: &str) -> TeamState {
+        let f = fixture();
+        let s = f["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("no step {name}"));
+        state(s["before"].as_u64().unwrap() as usize)
     }
 
     /// The deployed contract (`initialState`, `midnight/team/test/fixtures.mjs`).
@@ -703,6 +928,170 @@ mod tests {
         let s = step_after("add_lead I (6 leads): adopt");
         assert_eq!(s.lead_count(), 7);
         assert!(s.leads.iter().all(|x| *x != ZERO));
+    }
+
+    /// Golden vectors of the anonymous-mode hashes, from the compiled
+    /// contract's pure circuits cross-checked with SHA-256
+    /// (`midnight/team/test/vectors.mjs`, `npm run vectors`).
+    #[test]
+    fn golden_anon_hashes() {
+        assert_eq!(
+            to_hex(&anon_leaf(&[1; 32])),
+            "3c2d2df93fad437ca57b71d6cefa1840efc91babbe587d83580db1b25e6ac24c"
+        );
+        assert_eq!(
+            to_hex(&anon_nullifier(&[1; 32], 20833, 0)),
+            "858d651b1a2ebe2be55ece1b62b69725463eea943154a620898400e4365b1a3c"
+        );
+        assert_eq!(
+            to_hex(&anon_nullifier(&[2; 32], 0x0102_0304, 0xab)),
+            "668b8900df3ba8738b7a47186bf9ab2f21b4b512b6636b972700ab04ff7d1e12"
+        );
+        assert_eq!(
+            to_hex(&anon_limit_request(5, 0x0102_0304_0506_0708)),
+            "f488eb1088ff32a4c7700020a4b4956cd23a13b4edcf0178ce40fd2954a0d8dd"
+        );
+    }
+
+    #[test]
+    fn team_anon_secret_is_per_team_and_not_the_chain_secret() {
+        let t1 = uuid::Uuid::from_bytes([1; 16]);
+        let t2 = uuid::Uuid::from_bytes([2; 16]);
+        let s = team_anon_secret(&[7; 32], &t1);
+        assert_ne!(s, team_anon_secret(&[7; 32], &t2));
+        assert_ne!(s, team_anon_secret(&[8; 32], &t1));
+        assert_ne!(s, team_chain_secret(&[7; 32], &t1));
+        assert_ne!(s, [7; 32]);
+        // Pinned: hash("anon-team", [secret, 16 uuid bytes]).
+        assert_eq!(
+            s,
+            crate::team::crypto::hash("anon-team", &[&[7u8; 32], &[1u8; 16]])
+        );
+    }
+
+    /// The anonymous members of the fixture scenario: member n's secret is
+    /// `0xc0 + n` repeated.
+    fn anon_member(n: u8) -> Bytes32 {
+        anon_leaf(&[0xc0 + n; 32])
+    }
+
+    #[test]
+    fn decodes_anonymous_mode() {
+        let f = fixture();
+        let s = state(0);
+        let limit: u8 = f["constructor"]["anon_daily_limit"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!((s.anon_limit, s.anon_limit_seq), (limit, 0));
+        assert_eq!((s.anon_size, s.anon_first_free), (0, 0));
+        assert_eq!(s.anon_tree.iter().count(), 0);
+        assert!(s.anon_nullifiers.is_empty() && s.anon_anchors.is_empty());
+        // The empty tree's root is in the history from the start.
+        assert_eq!(s.anon_roots.len(), 1);
+        assert!(s.anon_roots.contains(&s.anon_tree.root().unwrap()));
+
+        let s = step_after("add_anon_member N3 by I");
+        assert_eq!((s.anon_size, s.anon_first_free), (3, 3));
+        for n in 1..=3 {
+            assert_eq!(s.anon_slot(&anon_member(n)), Some(u64::from(n) - 1));
+        }
+        assert_eq!(s.anon_slot(&anon_member(4)), None);
+        assert_eq!(s.anon_member_count(), 3);
+        // Each addition keeps the earlier roots.
+        assert_eq!(s.anon_roots.len(), 4);
+
+        let s = step_after("anchor_anon N1 k=0");
+        assert!(s.anon_anchors.contains(&[0x81; 32]));
+        assert!(
+            s.anon_nullifiers
+                .contains(&anon_nullifier(&[0xc1; 32], 20955, 0))
+        );
+
+        let before = step_after("anchor_anon N3 k=0 (path from before N4)");
+        let s = step_after("remove_anon_member slot 1 (N2) by F");
+        assert_eq!(s.anon_slot(&anon_member(2)), None);
+        assert_eq!(s.anon_slot(&anon_member(4)), Some(3));
+        assert_eq!((s.anon_size, s.anon_member_count()), (4, 3));
+        assert_eq!(s.epoch, before.epoch + 1);
+        // The history holds the new root alone.
+        assert_eq!(s.anon_roots.len(), 1);
+        assert!(s.anon_roots.contains(&s.anon_tree.root().unwrap()));
+        assert!(before.anon_roots.is_disjoint(&s.anon_roots));
+
+        let s = step_after("set_anon_limit 3 seq 1");
+        assert_eq!((s.anon_limit, s.anon_limit_seq), (3, 1));
+        assert!(s.prunes.contains(&anon_limit_request(3, 1)));
+    }
+
+    /// A decimal field element as 32 little-endian bytes.
+    fn decimal_le(s: &str) -> Bytes32 {
+        let mut out = ZERO;
+        for d in s.bytes() {
+            let mut carry = u32::from(d - b'0');
+            for b in &mut out {
+                let x = u32::from(*b) * 10 + carry;
+                *b = (x & 0xff) as u8;
+                carry = x >> 8;
+            }
+            assert_eq!(carry, 0, "{s} overflows 32 bytes");
+        }
+        out
+    }
+
+    fn digest_le(d: MerkleTreeDigest) -> Bytes32 {
+        let v = AlignedValue::from(d);
+        atom_bytes32(&v.value.0[0], "digest").unwrap()
+    }
+
+    /// The `anon_path` witness computed from the decoded tree is the one the
+    /// reference witness (`findPathForLeaf` in the JS harness) gave, level
+    /// for level, for every anonymous post of the scenario.
+    #[test]
+    fn anon_paths_are_the_reference_witnesses() {
+        let f = fixture();
+        let steps = f["steps"].as_array().unwrap();
+        let mut checked = 0;
+        for step in steps.iter().filter(|s| s["circuit"] == "anchor_anon") {
+            let name = step["name"].as_str().unwrap();
+            let w = &step["witness"];
+            let leaf = anon_leaf(&h(w["anon"].as_str().unwrap()));
+            // The stale path was taken before N4 was added.
+            let at = if name.contains("path from before N4") {
+                step_named_before("add_anon_member N4 by E")
+            } else {
+                state(step["before"].as_u64().unwrap() as usize)
+            };
+            let path = at.anon_path(&leaf).unwrap();
+            let js = &w["anonPath"];
+            assert_eq!(path.leaf, h(js["leaf"].as_str().unwrap()), "{name}");
+            let levels = js["path"].as_array().unwrap();
+            assert_eq!(path.path.len(), levels.len(), "{name}");
+            for (ours, theirs) in path.path.iter().zip(levels) {
+                assert_eq!(ours.goes_left, theirs["goes_left"].as_bool().unwrap());
+                assert_eq!(
+                    digest_le(ours.sibling),
+                    decimal_le(theirs["sibling"]["field"].as_str().unwrap()),
+                    "{name}"
+                );
+            }
+            // Its root is one the contract accepts when the post is made.
+            let now = state(step["before"].as_u64().unwrap() as usize);
+            assert!(now.anon_roots.contains(&path.root()), "{name}");
+            checked += 1;
+        }
+        assert_eq!(checked, 6);
+    }
+
+    #[test]
+    fn anon_path_needs_a_current_member() {
+        let s = step_after("remove_anon_member slot 1 (N2) by F");
+        let err = s.anon_path(&anon_member(2)).unwrap_err().to_string();
+        assert!(err.contains("not an anonymous member"), "{err}");
+        assert!(s.anon_path(&anon_member(1)).is_ok());
+        // The zero hash of a removed slot is nobody's leaf.
+        assert_eq!(s.anon_slot(&ZERO), None);
     }
 
     #[test]

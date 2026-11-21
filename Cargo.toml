@@ -25,7 +25,7 @@ midnight-onchain-runtime = { version = "4.0.1", optional = true }
 midnight-onchain-state = "4.0.1"
 midnight-serialize = "1.2.1"
 midnight-storage = "3.1.0"
-midnight-transient-crypto = { version = "3.1.0", optional = true }
+midnight-transient-crypto = "3.1.0"
 midnight-zswap = { version = "9.0.1", default-features = false, optional = true }
 notify-rust = "4"
 rand = { version = "0.8.8", optional = true }
@@ -73,7 +73,6 @@ native = [
     "dep:midnight-ledger-v9",
     "dep:zkir-v3",
     "dep:zkir-v2",
-    "dep:midnight-transient-crypto",
     "dep:midnight-onchain-runtime",
     "dep:midnight-zswap",
     "dep:midnight-coin-structure",

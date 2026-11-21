@@ -684,6 +684,7 @@ impl Workspace {
                     payer: crate::team::chain::payer_chain_id(&me, &uuid)?,
                     inactive_secs: policy.inactive_secs(),
                     notice_secs: policy.notice_secs(),
+                    anon_daily_limit: 0,
                 };
                 self.store.set_team_policy(team, &policy.to_bytes(), &policy.hash())?;
                 Ok(genesis)
