@@ -74,6 +74,7 @@ impl Workspace {
                     String::new(),
                 )
             }
+            View::Activity => ("Activity".into(), "activity", gpui::hsla(0.75, 0.45, 0.6, 1.), String::new()),
         }
     }
 
@@ -206,6 +207,8 @@ impl Workspace {
                             {
                                 items.push(entry);
                             }
+                            items.push(MenuItem::Separator);
+                            items.extend(this.team_project_menu(project));
                         }
                         items.push(MenuItem::Separator);
                         items.push(
@@ -287,6 +290,7 @@ impl Workspace {
                     self.render_flat(items, cx)
                 }
                 View::Filter(v) => self.render_filter_body(&v, cx),
+                View::Activity => self.render_activity_body(cx),
             };
             let empty = rows.is_empty();
             div()
@@ -1040,6 +1044,7 @@ impl Workspace {
                                 .child(text),
                         )
                     })
+                    .children(self.team_chip(id, cx))
                     .when(!item.description.is_empty(), |d| {
                         d.child(icon("file-text", px(12.), t.text_muted))
                     })
@@ -1507,7 +1512,12 @@ impl Workspace {
     pub fn detail_panel_visible(&self, cx: &gpui::App) -> bool {
         let s = cx.global::<Settings>();
         self.detail_item.is_some()
-            && (s.open_task_sidebar || s.always_show_details_sidebar || self.is_board())
+            && (s.open_task_sidebar
+                || s.always_show_details_sidebar
+                || self.is_board()
+                // Team tasks show their thread in the panel; Activity opens tasks there.
+                || self.view == View::Activity
+                || self.detail_item.is_some_and(|i| self.team_task_of(i).is_some()))
     }
 
     /// Show `id` in the details panel (board cards always use the panel).

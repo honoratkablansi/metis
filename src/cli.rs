@@ -71,6 +71,10 @@ Usage:
                                               unless --on-public-network)
   metis --help | --version
 
+Teams (docs/TEAMS.md):
+{TEAM_HELP}  metis relay --data <dir> [--listen 127.0.0.1:8787]
+                                              run a team relay (put HTTPS in front of it)
+
 Development (local Midnight devnet only, see docs/NOTARIZE.md):
   metis notarize --task <id> | --project <id> --dev-sidecar <main.js> --dev-config <file> [--out <file>]
                                               notarize through the sidecar and export the proof
@@ -97,7 +101,7 @@ pub fn run(args: &[String]) -> Option<i32> {
     let (cmd, rest) = args.split_first()?;
     let code = match cmd.as_str() {
         "-h" | "--help" | "help" => {
-            print!("{HELP}");
+            print!("{}", HELP.replace("{TEAM_HELP}", crate::team::cli::HELP));
             0
         }
         "-V" | "--version" => {
@@ -109,6 +113,8 @@ pub fn run(args: &[String]) -> Option<i32> {
         "backup" => backup(),
         "verify-proof" => verify_proof(rest),
         "notarize" => notarize(rest),
+        "team" => crate::team::cli::run(rest),
+        "relay" => crate::team::relay::run(rest),
         // Unknown arguments (e.g. from a desktop launcher) start the app.
         _ => return None,
     };

@@ -1,0 +1,19 @@
+{
+  "name": "metis-team-contract-test",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Execution tests for the Metis team contract (midnight/team/team.compact) against @midnight-ntwrk/compact-runtime",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test test/team.test.mjs test/anon.test.mjs",
+    "vectors": "node test/vectors.mjs",
+    "fixtures": "node test/fixtures.mjs"
+  },
+  "dependencies": {
+    "@midnight-ntwrk/compact-runtime": "0.21.0"
+  }
+}

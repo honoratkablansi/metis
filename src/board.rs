@@ -512,6 +512,7 @@ impl Workspace {
                                     color,
                                 )))
                             })
+                            .children(self.team_chip(id, cx))
                             .children(date)
                             .when_some(first_label, |d, (name, color)| {
                                 d.child(pill(name, color, color.opacity(0.14)))

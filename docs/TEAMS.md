@@ -5,8 +5,16 @@
 > follow everything in an activity feed. The team's rules are fixed when the
 > team is created and can change only when every lead agrees, on-chain.
 
-Status: **design, not started** (2026-11-20; decisions of 2026-11-20 folded in,
-§13). Nothing here is built. Facts about Midnight and Compact marked ⏳ must be
+Status: **in progress** (branch `teams`, 2026-11-21). Built and tested: T0
+(identities, pre-rotation, signed and encrypted events, acceptance rules,
+backup v4), T1 (the team contract and its Rust client; devnet runs pass),
+T2 (shared folder, sync, the app's Teams UI, `metis team …`), T3 (relay,
+encrypted attachments, pruning), T4 (governance in the app, on-chain
+member list, batch anchoring with receipts, the team wallet paying
+members' calls — proven on the devnet), T5 (anonymous mode: contract,
+client and app; devnet run passes). A security review was done and
+its findings fixed (§14). §14 lists where the build departs from this
+design. Facts about Midnight and Compact marked ⏳ must be
 checked by compiling and running code before the phase that needs them (see
 NOTARIZE.md for why).
 
@@ -100,6 +108,18 @@ Metis (as `metis notarize --deploy` deploys the notary). It holds the lead set
 and a **hash of the policy**. The policy itself travels encrypted to team
 members, who check it against the hash on-chain. So members can read the
 rules and the public sees only that the rules exist and when they changed.
+
+Like the notary, the contract ends **immutable**: its maintenance authority
+is empty (no committee, one signature needed), so nobody can ever change its
+circuits; only the leads change its state, through those circuits. Its 15
+circuits' verifier keys (about 2 KB each) don't fit in one block, so Metis
+deploys it in stages, each paid by the deploying wallet and waiting for its
+block: the deploy with as many circuits as fit in half a block, maintained
+meanwhile by a one-off key derived from the deploying wallet and the team;
+then maintenance updates adding the other verifier keys, the last one also
+replacing the authority by the empty one. Metis uses a team contract only if
+its authority is empty and its circuits are exactly the compiled ones; an
+interrupted deploy is detected that way and resumed by the same wallet.
 
 ### 3.1 The policy (set at creation)
 
@@ -224,11 +244,14 @@ circuit anchor_anon(event_id, nullifier)   // Merkle membership proof (§4.3)
   (`fee_quota`: calls per member per day; anonymous posts are limited by
   nullifier, §4.3). The policy also sets a monthly cap; past it the payer
   stops and tells the leads.
-- ⏳ To check in T1: that a third party can add the fee to a contract call
-  someone else proved, and submit it. The DApp connector's
-  `balanceUnsealedTransaction` suggests Midnight supports this; it must be
-  shown working before the design relies on it. If it doesn't hold, the
-  fallback is members paying from their own wallets (as in the first draft).
+- ✔ Checked on the local devnet (2026-11-21, `src/native/sponsor.rs`,
+  test `devnet_sponsored_call`): a member with no NIGHT and no DUST proves
+  and seals `anchor_batch` alone in intent segment 1; the payer proves and
+  seals an intent of DUST spends in segment 2 and merges the two
+  (`Transaction::merge`). Each intent's binding is checked on its own and
+  fees on the whole transaction, so the merged transaction lands with
+  `SUCCESS`. The payer refuses a transaction that calls another contract or
+  an entry point it doesn't pay for.
 - **Public:** one wallet paying all of the team's anchors and member calls.
   That links them to the team (already true through the contract) but not to
   any member.
@@ -585,3 +608,64 @@ parallel; everything after needs both.
 - A shared team wallet pays anonymous posts, members' calls and anchor
   batches (§3.5, §4.3).
 - Event ids are anchored in batches (§6.3).
+
+## 14. As built (2026-11-21)
+
+- **No `bind` circuit.** An identity's key log is self-certifying (its id is
+  the hash of its inception), so the contract maps chain ids to identity
+  ids and signing keys are checked against the key log. On-chain
+  pre-rotation covers the chain secret; the key log covers signing keys.
+- **Per-team chain secrets.** A person's chain id in a team is derived from
+  their generation's chain secret and the team id, so the same person isn't
+  linkable across teams on-chain.
+- **Proposals carry a random nonce**, so an adopted proposal can't be
+  replayed and the same change can be proposed again later.
+- **Prover keys are downloaded, not built in or committed** (214 MB, 15 circuits): Metis
+  embeds the verifier keys and ZKIR, and fetches a prover key on first use,
+  checked against the hashes in `midnight/team/managed/team/keys/provers.sha256`.
+- **Until the contract client lands**, a team's leads come from its local
+  config (set at creation, or from the invite), and the relay trusts the
+  first identity that posts to a team as its lead.
+- **Member-only state lives in `team_tasks`** (the definition each device
+  last synced), so co-leads don't overwrite each other's edits.
+- **Relay access** is a per-team list on the relay (lead, member, pending,
+  removed) that leads keep in line with the team on every sync; unknown
+  identities can post only their join request.
+- **Member calls are sealed before the payer sees them.** A member proves
+  and seals their call without a wallet; the fee payer adds a DUST-only
+  intent in another segment and merges (`Transaction::merge` sums binding
+  randomness; each intent's binding is checked against its own segment).
+  Proven on the devnet: an unfunded wallet's `anchor_batch` landed, paid
+  by the team wallet, and calls to other contracts or entry points were
+  refused. The payer pays only `rotate_member` and `anchor_anon`, within
+  the policy's daily quota per member; the monthly cap isn't enforced yet.
+- **Security review (2026-11-21), fixed:** keys come only from accepted
+  `key.epoch` events (a replaced lead key could plant one); re-keying is
+  decided from wraps, not claimed times; receipts count only from the fee
+  payer; the relay checks sizes before reading bodies, caps concurrent
+  requests, stores one event per pending identity and signs request
+  bodies; backups and invites are owner-only; backdated commitments
+  aren't applied; our own events found elsewhere move our log position.
+- **Open points from the review:** anchor block heights and times are the
+  fee payer's claim (the root itself is checked on-chain); the relay still
+  trusts the first poster as lead even when the team has a contract;
+  leads and members are read from an indexer without proofs (an honest
+  indexer is assumed, as for Notarize); the payer secret derives from key
+  generation 0, so a thief with device keys can anchor until the policy
+  names a new payer.
+- **Anonymous membership** extends the same contract: 9 reserved ledger
+  slots keep the 11 original circuits byte-identical; removal zeroes the
+  member's slot and resets the root history; the daily limit is changed
+  by adopting a `prune` proposal naming `anon_limit_request(limit, seq)`.
+- **Staged deploy.** All 15 operations don't fit one transaction (the node
+  admits up to 75% of the 50,000-byte block budget). A team contract is
+  deployed with as many operations as fit and a one-off maintenance key,
+  then the rest are added and the authority is replaced by an empty
+  committee in a second transaction: the contract ends immutable, as
+  before. Devnet: an update after the end is refused (`KeyNotInCommittee`).
+  The app reads only finished contracts and can resume a deploy that
+  stopped halfway.
+- **Release:** the prover keys of all 15 circuits must be published at
+  `team-keys-v1` (or wherever `METIS_TEAM_KEYS_URL` points) before anyone
+  outside development can use the on-chain features.
+

@@ -1,0 +1,339 @@
+{
+  "manifest-version": "1",
+  "compiler-version": "0.36.1",
+  "compiler-commit": "7fa3a117c5e7efe9d2c51da04263e5f0b3509144",
+  "language-version": "0.28.0",
+  "runtime-version": "0.21.0",
+  "compiler": {
+    "type": "directory",
+    "contract-info.json": {
+      "type": "file",
+      "size": 30235,
+      "hash": "4fa5d7937ccef5f34b7ef6059a2d03a9554009afda7662833f59860abd4107e6"
+    }
+  },
+  "contract": {
+    "type": "directory",
+    "index.d.ts": {
+      "type": "file",
+      "size": 15522,
+      "hash": "7dba52646100651cc593576679765a93528f86f46459336bacf5bc28106c3e3a"
+    },
+    "index.js": {
+      "type": "file",
+      "size": 503611,
+      "hash": "f3d40dc7bca87ab5802df5525a01fb51859479a8b64b40848b6788dfba376ede"
+    },
+    "index.js.map": {
+      "type": "file",
+      "size": 16611,
+      "hash": "8b1be20ddae1f4d036b812bf29f456852e45dbe19de4f0acbbb8924b07cd0674"
+    }
+  },
+  "zkir": {
+    "type": "directory",
+    "add_anon_member.bzkir": {
+      "type": "file",
+      "size": 2440,
+      "hash": "97a6553e8e93d3f149e9e092d0017c6fe63be638e919cb62a306fa1c6fc5c0fa"
+    },
+    "add_anon_member.zkir": {
+      "type": "file",
+      "size": 8542,
+      "hash": "3488e3c0a1ddc8bea25a392806d15697ef570b273e59daf1953efe6ae4885652"
+    },
+    "add_member.bzkir": {
+      "type": "file",
+      "size": 2277,
+      "hash": "a3a9fd217af36c90493f810f50b0608fe0e1781e4f9379709c463cdacc747b1e"
+    },
+    "add_member.zkir": {
+      "type": "file",
+      "size": 7935,
+      "hash": "9ec0031fb60edd4027c30c4635de90c97ae6a8d50321067598ad2e53fde0e933"
+    },
+    "adopt.bzkir": {
+      "type": "file",
+      "size": 21267,
+      "hash": "ca491d5a6a393fed5d91b924154123258ee3c503b9d5c175c0206aaf4a263b82"
+    },
+    "adopt.zkir": {
+      "type": "file",
+      "size": 68537,
+      "hash": "882a2f26513141d9cdd87815975ad4d8c393e42106fe3580b276d447f7c0c42c"
+    },
+    "adopt_inactive_finish.bzkir": {
+      "type": "file",
+      "size": 6876,
+      "hash": "20ecd3194b5d0dc5161efa0df5fdad0d958925b08c38a70fa55b77007c61fbce"
+    },
+    "adopt_inactive_finish.zkir": {
+      "type": "file",
+      "size": 24077,
+      "hash": "a5d353d907224e1c2a9b745969861e7558b39ca9b17d2fc588774545811e05c1"
+    },
+    "adopt_inactive_start.bzkir": {
+      "type": "file",
+      "size": 8979,
+      "hash": "c3b35c169558bf0d9c09129e36e70e20318a0cf631426d563cd9f03701239695"
+    },
+    "adopt_inactive_start.zkir": {
+      "type": "file",
+      "size": 30688,
+      "hash": "33353179ed70565b9864537395e4e5e6d1fa2f6a7620ea7a68d56caf681a6df8"
+    },
+    "anchor_anon.bzkir": {
+      "type": "file",
+      "size": 4605,
+      "hash": "a13480bde24eccf78f64f35daf1af95f32a37098ea5df718b263547726518016"
+    },
+    "anchor_anon.zkir": {
+      "type": "file",
+      "size": 16247,
+      "hash": "6cf999a027a8683ac780b312c3b91e03f8bcd20a5dddda7999cc5570d111c474"
+    },
+    "anchor_batch.bzkir": {
+      "type": "file",
+      "size": 773,
+      "hash": "49257d44f1353d673827063b7fc30e2d6a469af09c3092e60b24904c22bb1bb4"
+    },
+    "anchor_batch.zkir": {
+      "type": "file",
+      "size": 2842,
+      "hash": "8c3c5089df858189d65b84245a7e51c32901ca3ec28b3449c1da3a55550bc88c"
+    },
+    "approve.bzkir": {
+      "type": "file",
+      "size": 3189,
+      "hash": "de54e8c28890f54522a3afe939edec84e5b420fe37d5e655976d6d8254f5e16d"
+    },
+    "approve.zkir": {
+      "type": "file",
+      "size": 11604,
+      "hash": "038976a9b64ffc98eb2bcdb8bd23af441946bfd4f562817d4ddefda1d57ec2f8"
+    },
+    "check_in.bzkir": {
+      "type": "file",
+      "size": 2253,
+      "hash": "3a5fad03261fd9febd3e5003e2df2fd06d74c7643758fb88cc1b153e17c1ab40"
+    },
+    "check_in.zkir": {
+      "type": "file",
+      "size": 7820,
+      "hash": "f627263de556852015edb7335e0b170bbd16d1d8383d372c246b2ccc90653ae0"
+    },
+    "propose.bzkir": {
+      "type": "file",
+      "size": 3356,
+      "hash": "e7f683a3bdd0034bbb61921d5af33c11de57d70227bb1ad4df8c936765921d3e"
+    },
+    "propose.zkir": {
+      "type": "file",
+      "size": 12061,
+      "hash": "636c2bd64d007b3dcb2eb860c3155c248b8c011d24d492dfedc8552f180439ab"
+    },
+    "remove_anon_member.bzkir": {
+      "type": "file",
+      "size": 2458,
+      "hash": "c7ad794a1d4f76825ec8d0edf2a7acc4b7211879324636649a6f6bf5e8f03bd3"
+    },
+    "remove_anon_member.zkir": {
+      "type": "file",
+      "size": 8485,
+      "hash": "19c28fba141ccda7395abab8d20f8f79dbc0235f84a5c1f8d7aed3fe926d4037"
+    },
+    "remove_member.bzkir": {
+      "type": "file",
+      "size": 2012,
+      "hash": "a7308d56c143601beec0baf562209c13bb0b43eaa78372ff76566a223bc88f91"
+    },
+    "remove_member.zkir": {
+      "type": "file",
+      "size": 6994,
+      "hash": "48a9e6b68f6a76325372a1c24e155e6e971aaf663fc7ad5285dd524400bf2f63"
+    },
+    "rotate_lead.bzkir": {
+      "type": "file",
+      "size": 6536,
+      "hash": "0288e50dc04f1f1a24fcd4d633d36999c25bb6b79ed4da5bf84bb8951c52b96d"
+    },
+    "rotate_lead.zkir": {
+      "type": "file",
+      "size": 21088,
+      "hash": "e883bbcfba015910250cb7dc2a6654de4ede72d3fa5dff41f9f8c32336601734"
+    },
+    "rotate_member.bzkir": {
+      "type": "file",
+      "size": 1960,
+      "hash": "8f526d9ea514650de695919b0b949f6477964319be0311c3aed652d2a2bc7832"
+    },
+    "rotate_member.zkir": {
+      "type": "file",
+      "size": 6393,
+      "hash": "63cd2c065a257a9768cb2b5506629ffccbd5c590a1687d02519dae5732eb2cd9"
+    },
+    "set_anon_limit.bzkir": {
+      "type": "file",
+      "size": 773,
+      "hash": "0375f12e8ab2b7a04be53c567db38c240e80f686d59c749ea33d61383277a1c2"
+    },
+    "set_anon_limit.zkir": {
+      "type": "file",
+      "size": 2632,
+      "hash": "866e2fb1cbaf2cc8b3615251e075388d2b97cb57b188ad813dbf405c9b97e3b6"
+    }
+  },
+  "keys": {
+    "type": "directory",
+    "add_anon_member.prover": {
+      "type": "file",
+      "size": 11279000,
+      "hash": "258b94d8245aae7fa1058072fef78f9de775d4a990b197f227c8d641e39efbe8"
+    },
+    "add_anon_member.verifier": {
+      "type": "file",
+      "size": 2121,
+      "hash": "48ba6c4ed302bfe52f488e6c3a9064670b6c1e1497581bad292328882f11aedc"
+    },
+    "add_member.prover": {
+      "type": "file",
+      "size": 11278837,
+      "hash": "77532191e11d52bd25501ba42209eca528340744e4f6e824ee031e81eba48759"
+    },
+    "add_member.verifier": {
+      "type": "file",
+      "size": 2121,
+      "hash": "0687599e088e8c51bff1dc12df6985e2055521222226ded4cc7b985e32ed78ba"
+    },
+    "adopt.prover": {
+      "type": "file",
+      "size": 11297829,
+      "hash": "bdac6361e7b1d6478fa05b65c57755107583098501404b64416afc2b7790c77c"
+    },
+    "adopt.verifier": {
+      "type": "file",
+      "size": 2121,
+      "hash": "52f6825adcd5983ce7efa2c2605737e5d245d88d7a3db6d5e40f39b135951d2e"
+    },
+    "adopt_inactive_finish.prover": {
+      "type": "file",
+      "size": 11283436,
+      "hash": "5e07b055e65e083473b3dba6aa2ae4480027b610b9846c6a4bf4703cfff79623"
+    },
+    "adopt_inactive_finish.verifier": {
+      "type": "file",
+      "size": 2121,
+      "hash": "7a6b846d6fa73e15164fe3f7703b6390c836322352327db0d1732a27bdaf65d5"
+    },
+    "adopt_inactive_start.prover": {
+      "type": "file",
+      "size": 11285539,
+      "hash": "5a902007f23ce1870034920726ee28d819fe2a083b4841d41867f72117991896"
+    },
+    "adopt_inactive_start.verifier": {
+      "type": "file",
+      "size": 2121,
+      "hash": "34ca8069be0894c7a4a1659d27473ef200c11ebe31668457c798cd78d018785e"
+    },
+    "anchor_anon.prover": {
+      "type": "file",
+      "size": 22553357,
+      "hash": "3c5b16c41025f2bdca0668778fb7275da7b6af34450c957b8089d11ddb5c6067"
+    },
+    "anchor_anon.verifier": {
+      "type": "file",
+      "size": 2121,
+      "hash": "7763f08c6830decb76a7e661b070d3e2fa04d91754fba502c61294f65b4f6141"
+    },
+    "anchor_batch.prover": {
+      "type": "file",
+      "size": 11277333,
+      "hash": "83685aac4ea2d5b4286d8ff63f80fca89b99c5da41dde01a26b0df4007e14c92"
+    },
+    "anchor_batch.verifier": {
+      "type": "file",
+      "size": 2121,
+      "hash": "104a49258aea3616f004b5e955b2a14a2e6d40d86c69e44c057171e4f346565f"
+    },
+    "approve.prover": {
+      "type": "file",
+      "size": 22551941,
+      "hash": "727dba024f8bce8d2f97c2a40ba36934ea70139410dd5332d5748697e0213b68"
+    },
+    "approve.verifier": {
+      "type": "file",
+      "size": 2121,
+      "hash": "b1026f593bf066c2e3931187eddcf82172b22b49a1d888feba1016d13616775c"
+    },
+    "check_in.prover": {
+      "type": "file",
+      "size": 11278813,
+      "hash": "e75f94e54368ac52a198376effb0f9f542f108518990332eb2dfccfd5193a1da"
+    },
+    "check_in.verifier": {
+      "type": "file",
+      "size": 2121,
+      "hash": "606deac717a1f4a0daad1006292c72567b55ab881b1a03a93b1816d4429a78be"
+    },
+    "propose.prover": {
+      "type": "file",
+      "size": 22552108,
+      "hash": "25484816af47976d10f972a72e1ca9cc599ea00cd773830a7b4f85360ea39138"
+    },
+    "propose.verifier": {
+      "type": "file",
+      "size": 2121,
+      "hash": "aca35cf6c9011ecbdd1ecc3cc992c0576f3a2ec77f438e2ce835a4f7dc5cb47a"
+    },
+    "remove_anon_member.prover": {
+      "type": "file",
+      "size": 11279018,
+      "hash": "d6c6cdec98e8b301af9958217e87085d98ad1ccff26be133d1cc1b277182d109"
+    },
+    "remove_anon_member.verifier": {
+      "type": "file",
+      "size": 2121,
+      "hash": "d912001b632b98236827158e434eaade6985669dd457a85e23c48613bc5d8148"
+    },
+    "remove_member.prover": {
+      "type": "file",
+      "size": 11278572,
+      "hash": "3f5a89f3cbef9400de47360718b9c3436c2a773714c91179a9c984b39bfd96af"
+    },
+    "remove_member.verifier": {
+      "type": "file",
+      "size": 2121,
+      "hash": "39125a49cab5be7a5d70e5641bf570175ddbd41bc29e932b805f1d31bfaca348"
+    },
+    "rotate_lead.prover": {
+      "type": "file",
+      "size": 22555288,
+      "hash": "4f3563b94f3a7a4b5bb65e8721159ae1f5b90c306c9766a0aaa19e0d4ba0d5d7"
+    },
+    "rotate_lead.verifier": {
+      "type": "file",
+      "size": 2121,
+      "hash": "68213f1c6d21c4b9697d5b5e5d373933c388c5dae7a3dcbf7612db5ce20fd3dc"
+    },
+    "rotate_member.prover": {
+      "type": "file",
+      "size": 11278520,
+      "hash": "217660c5722c3be9ae34c4b4034b08d3c323d6cc2274d76b82225ae9529a354f"
+    },
+    "rotate_member.verifier": {
+      "type": "file",
+      "size": 2121,
+      "hash": "8e68ba1c0cceeb4e54f6a2d36c81575f46994479423b4fe08b3ad711824d7d56"
+    },
+    "set_anon_limit.prover": {
+      "type": "file",
+      "size": 11277333,
+      "hash": "28f67d7226102e5cf219c949f899bfce044e92ad52a555cc253424a6311d7708"
+    },
+    "set_anon_limit.verifier": {
+      "type": "file",
+      "size": 2121,
+      "hash": "bd6fa364001d0d78c2e9112d8519a03e9304c7dbecc1d2ef8b905969f45f800f"
+    }
+  }
+}

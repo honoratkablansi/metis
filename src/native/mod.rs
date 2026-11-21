@@ -24,6 +24,11 @@ pub mod keys;
 pub mod night;
 pub mod persist;
 pub mod prover;
+// The team wallet's fee payer (`docs/TEAMS.md` §3.5): only the devnet test
+// uses it until the team UI does.
+#[cfg_attr(not(test), allow(dead_code))]
+pub mod sponsor;
+pub mod team_keys;
 pub mod tx;
 
 use std::time::{Duration, Instant};
@@ -836,6 +841,290 @@ pub fn deploy_synced(
     Ok(Deployed { address, landed })
 }
 
+/// A team contract whose staged deploy finished: final, with every
+/// compiled operation.
+#[derive(Clone, Debug)]
+pub struct TeamDeployed {
+    /// Hex, as the settings and the indexer write it.
+    pub address: String,
+    /// The transactions this run sent, in order: the deploy first (unless
+    /// it resumed a deploy), then the maintenance updates.
+    pub stages: Vec<Landed>,
+}
+
+/// What one step of a staged team deploy did.
+#[derive(Clone, Debug)]
+pub enum TeamStage {
+    /// A stage landed and the contract isn't final yet.
+    More { address: String, landed: Landed },
+    /// The contract is final; `landed` is the stage that finished it, if
+    /// this step sent one.
+    Done { address: String, landed: Option<Landed> },
+}
+
+/// Most transactions a staged team deploy may take (it takes about three).
+pub const MAX_TEAM_DEPLOY_STAGES: usize = 16;
+
+impl Snapshot {
+    /// What the team maintenance keys are derived from: the wallet's NIGHT
+    /// signing key, serialized.
+    fn maintenance_secret(&self) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        midnight_serialize::Serializable::serialize(&self.night_key, &mut out)
+            .context("serializing the wallet key")?;
+        Ok(out)
+    }
+}
+
+/// One transaction of a staged team deploy (`docs/TEAMS.md` §3,
+/// `team::program::first_stage`), from a synced wallet that pays its fee,
+/// waiting for its block and for the indexer to show its effect. `address`
+/// is `None` to start a new contract, or the contract to go on with: its
+/// state on the chain says what's left, so an interrupted deploy resumes
+/// here (only from the wallet that started it). A final contract needs
+/// nothing more: [`TeamStage::Done`] without a transaction.
+pub fn team_deploy_synced(
+    s: &Snapshot,
+    endpoints: &Endpoints,
+    genesis: &crate::team::program::TeamGenesis,
+    address: Option<&str>,
+    hooks: &mut Hooks<'_>,
+) -> Result<TeamStage> {
+    use crate::team::program::{self, TeamContractStatus};
+    let key = program::maintenance_key(&s.maintenance_secret()?, genesis)?;
+    let mut rng = StdRng::from_entropy();
+    let ttl = s.now + s.params.global_ttl;
+    let (stage, hex, counter) = match address {
+        None => {
+            let (stage, address) =
+                program::first_stage(&mut rng, &endpoints.network_id, &s.params, genesis, &key, ttl)?;
+            let hex = to_hex(&address.0.0);
+            (hooks.report)(Progress {
+                step: None,
+                line: &format!(
+                    "deploying a team contract at {hex} with {} of its {} operations{}",
+                    stage.circuits.len(),
+                    crate::team::program::Circuit::ALL.len(),
+                    if stage.finishes { " (final)" } else { "; the rest follow in maintenance updates" }
+                ),
+            });
+            (stage, hex, None)
+        }
+        Some(hex) => {
+            let addr = crate::notary::from_hex32(hex)?;
+            let state = tx::decode_contract_state(&wait_for_contract(endpoints, hex)?)?;
+            crate::team::contract::TeamState::from_data(state.data.get_ref())?;
+            let counter = match program::team_contract_status(&state)
+                .with_context(|| format!("team contract {hex}"))?
+            {
+                TeamContractStatus::Final => {
+                    return Ok(TeamStage::Done { address: hex.to_string(), landed: None });
+                }
+                TeamContractStatus::Staging { counter, .. } => counter,
+            };
+            let stage = program::next_stage(
+                &mut rng,
+                &endpoints.network_id,
+                &s.params,
+                ContractAddress(HashOutput(addr)),
+                &state,
+                &key,
+                ttl,
+            )
+            .with_context(|| format!("team contract {hex}"))?;
+            (hooks.report)(Progress {
+                step: None,
+                line: &format!(
+                    "team contract {hex}: maintenance update {counter} adds {}{}",
+                    if stage.circuits.is_empty() {
+                        "no operation".to_string()
+                    } else {
+                        stage.circuits.iter().map(|c| c.name()).collect::<Vec<_>>().join(", ")
+                    },
+                    if stage.finishes { " and empties the maintenance committee (final)" } else { "" }
+                ),
+            });
+            (stage, hex.to_string(), Some(counter))
+        }
+    };
+    // The deploy's size estimate before proving comes out slightly low
+    // (see `deploy_synced`); maintenance updates are alike: pay 0.5% more.
+    let landed = send(&stage.stx, s, endpoints, &mut tx::unsigned, Timings::default(), 5, hooks)
+        .and_then(Landed::succeeded)
+        .with_context(|| format!("team contract {hex}"))?;
+    // The indexer trails the block: wait until it shows this stage.
+    let state = wait_for_team_stage(endpoints, &hex, counter)?;
+    crate::team::contract::TeamState::from_data(state.data.get_ref())
+        .context("the deployed contract isn't a team contract")?;
+    match crate::team::program::team_contract_status(&state).with_context(|| format!("team contract {hex}"))? {
+        TeamContractStatus::Final => {
+            (hooks.report)(Progress { step: None, line: &format!("team contract {hex} is final") });
+            Ok(TeamStage::Done { address: hex, landed: Some(landed) })
+        }
+        TeamContractStatus::Staging { .. } if stage.finishes => {
+            bail!("team contract {hex}: the last stage landed but the contract isn't final")
+        }
+        TeamContractStatus::Staging { .. } => Ok(TeamStage::More { address: hex, landed }),
+    }
+}
+
+/// The contract at `address` once the indexer shows a stage: the deploy
+/// (`after: None`), or the maintenance update made at counter `after`.
+fn wait_for_team_stage(
+    endpoints: &Endpoints,
+    address: &str,
+    after: Option<u32>,
+) -> Result<midnight_onchain_runtime::state::ContractState<tx::Db>> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let state = tx::decode_contract_state(&wait_for_contract(endpoints, address)?)?;
+        if after.is_none_or(|c| state.maintenance_authority.counter > c) {
+            return Ok(state);
+        }
+        if Instant::now() > deadline {
+            bail!("the indexer doesn't show the maintenance update of team contract {address}");
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// Run a staged team deploy to its end: `step` sends one stage (a
+/// [`team_deploy_synced`] under the wallet's lock, on a fresh sync) for the
+/// contract so far (`None` before the deploy). `address` resumes a deploy.
+pub fn team_deploy_stages<E>(
+    mut address: Option<String>,
+    mut step: impl FnMut(Option<&str>) -> std::result::Result<TeamStage, E>,
+    too_long: impl FnOnce() -> E,
+) -> std::result::Result<TeamDeployed, E> {
+    let mut stages = Vec::new();
+    for _ in 0..MAX_TEAM_DEPLOY_STAGES {
+        match step(address.as_deref())? {
+            TeamStage::More { address: at, landed } => {
+                stages.push(landed);
+                address = Some(at);
+            }
+            TeamStage::Done { address, landed } => {
+                stages.extend(landed);
+                return Ok(TeamDeployed { address, stages });
+            }
+        }
+    }
+    Err(too_long())
+}
+
+fn too_many_stages() -> anyhow::Error {
+    anyhow!("the team deploy took more than {MAX_TEAM_DEPLOY_STAGES} transactions")
+}
+
+/// A team contract's current state from the indexer.
+pub fn wait_for_contract(endpoints: &Endpoints, address: &str) -> Result<Vec<u8>> {
+    let indexer = endpoints.indexer()?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(state) = indexer.contract_state(address)? {
+            return Ok(state);
+        }
+        if Instant::now() > deadline {
+            bail!(Failure::NoContract { address: address.to_string() });
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// Call the team contract at `address` from a synced wallet. `build` makes
+/// the action from the chain's current time (seconds, the tip's) and the
+/// contract's current state, so `now` arguments and branch choices match
+/// what the chain will see.
+pub fn team_call_synced(
+    s: &Snapshot,
+    endpoints: &Endpoints,
+    address: [u8; 32],
+    build: &dyn Fn(u64, &crate::team::contract::TeamState) -> Result<crate::team::program::Action>,
+    hooks: &mut Hooks<'_>,
+) -> Result<Landed> {
+    let indexer = endpoints.indexer()?;
+    let hex = to_hex(&address);
+    let bytes = indexer.contract_state(&hex)?.ok_or_else(|| anyhow!(Failure::NoContract { address: hex.clone() }))?;
+    let state = tx::decode_contract_state(&bytes)?;
+    let team = crate::team::contract::TeamState::from_data(state.data.get_ref())?;
+    let now = s.now.to_secs();
+    let action = build(now, &team)?;
+    (hooks.report)(Progress { step: None, line: &format!("team contract {hex}: {}", action.circuit().name()) });
+    let call = crate::team::program::team_call(&team, &action, now)?;
+    let mut rng = StdRng::from_entropy();
+    let ttl = s.now + s.params.global_ttl;
+    let stx = crate::team::program::call_tx(&mut rng, &endpoints.network_id, &s.params, ContractAddress(HashOutput(address)), &state, call, ttl)?;
+    // The size estimate before proving comes out about 2.7% low for team
+    // calls (devnet, 2026-11-21), which cost a second proof every time:
+    // pay 3% more up front.
+    send(&stx, s, endpoints, &mut tx::unsigned, Timings::default(), 30, hooks)?.succeeded()
+}
+
+/// A whole staged team deploy ([`team_deploy_stages`]) from a dev config.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn team_deploy(config: &Config, genesis: &crate::team::program::TeamGenesis, say: impl FnMut(&str)) -> Result<TeamDeployed> {
+    team_deploy_resume(config, genesis, None, say)
+}
+
+/// [`team_deploy`] going on with the unfinished deploy at `address`, if any.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn team_deploy_resume(
+    config: &Config,
+    genesis: &crate::team::program::TeamGenesis,
+    address: Option<&str>,
+    mut say: impl FnMut(&str),
+) -> Result<TeamDeployed> {
+    team_deploy_stages(
+        address.map(str::to_string),
+        |at| config_send(config, &mut say, |s, hooks| team_deploy_synced(s, &config.endpoints, genesis, at, hooks)),
+        too_many_stages,
+    )
+}
+
+/// For the devnet tests: try to take a finished team contract back, as its
+/// deployer could if anything were left of its maintenance authority: a
+/// maintenance update, signed with the deploy's maintenance key (committee
+/// member 0 during the deploy), putting that key back in the committee.
+/// The fee is paid as for any stage. The node must refuse it.
+#[cfg(test)]
+pub fn team_maintenance_after_end(
+    config: &Config,
+    genesis: &crate::team::program::TeamGenesis,
+    address: &str,
+    say: impl FnMut(&str),
+) -> Result<Landed> {
+    use midnight_ledger_v9::structure::SingleUpdate;
+    use midnight_onchain_runtime::state::{ContractMaintenanceAuthority, ContractMaintenanceVerifyingKey};
+    use crate::team::program;
+    config_send(config, say, |s, hooks| {
+        let key = program::maintenance_key(&s.maintenance_secret()?, genesis)?;
+        let state = tx::decode_contract_state(&wait_for_contract(&config.endpoints, address)?)?;
+        let counter = state.maintenance_authority.counter;
+        let take_back = SingleUpdate::ReplaceAuthority(ContractMaintenanceAuthority {
+            committee: vec![ContractMaintenanceVerifyingKey::Schnorr(key.verifying_key())],
+            threshold: 1,
+            counter: counter.saturating_add(1),
+        });
+        let mut rng = StdRng::from_entropy();
+        let addr = ContractAddress(HashOutput(from_hex32(address)?));
+        let update = program::maintenance_update(&mut rng, addr, counter, vec![take_back], &key);
+        let stx = tx::maintenance(&mut rng, &config.endpoints.network_id, update, s.now + s.params.global_ttl);
+        (hooks.report)(Progress { step: None, line: &format!("team contract {address}: maintenance update {counter} after the end") });
+        send(&stx, s, &config.endpoints, &mut tx::unsigned, Timings::default(), 5, hooks)?.succeeded()
+    })
+}
+
+/// [`team_call_synced`] from a dev config.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn team_call(
+    config: &Config,
+    address: [u8; 32],
+    build: &dyn Fn(u64, &crate::team::contract::TeamState) -> Result<crate::team::program::Action>,
+    say: impl FnMut(&str),
+) -> Result<Landed> {
+    config_send(config, say, |s, hooks| team_call_synced(s, &config.endpoints, address, build, hooks))
+}
+
 /// Send NIGHT, for `--native --transfer`.
 pub fn transfer(
     config: &Config,
@@ -979,7 +1268,6 @@ fn send(
 ) -> Result<Landed> {
     let report = &mut *hooks.report;
     let mut say = |step: Option<Step>, line: &str| report(Progress { step, line });
-    let indexer = endpoints.indexer()?;
     let mut rng = StdRng::from_entropy();
 
     let t = Instant::now();
@@ -1052,7 +1340,25 @@ fn send(
         sealed = tx::prove(&paid.tx, &keys, &s.params, &mut rng)?;
     }
     timings.prove_ms = t.elapsed().as_millis();
-    let bytes = tx::serialize_tx(&sealed)?;
+    submit_and_wait(&sealed, &paid.spent, fee, s, endpoints, timings, hooks)
+}
+
+/// Check the node's runtime, submit `sealed`, book the DUST it spends
+/// (`spent`, through `hooks.on_submit`), and wait for its block. `fee` is
+/// what it was paid for; `timings` has the time spent so far.
+fn submit_and_wait(
+    sealed: &tx::Sealed,
+    spent: &[tx::Spent],
+    fee: u128,
+    s: &Snapshot,
+    endpoints: &Endpoints,
+    mut timings: Timings,
+    hooks: &mut Hooks<'_>,
+) -> Result<Landed> {
+    let report = &mut *hooks.report;
+    let mut say = |step: Option<Step>, line: &str| report(Progress { step, line });
+    let indexer = endpoints.indexer()?;
+    let bytes = tx::serialize_tx(sealed)?;
     let hash = sealed.transaction_hash().0.0;
     let tx_hash = to_hex(&hash);
     say(
@@ -1073,7 +1379,7 @@ fn send(
     if let Err(e) = (hooks.on_submit)(&Submission {
         tx_hash: &tx_hash,
         ttl: s.now + s.params.global_ttl,
-        spent: &paid.spent,
+        spent,
         pending_until: s.now + s.params.dust.dust_grace_period,
     }) {
         log::warn!("couldn't save the DUST spent by {tx_hash}: {e:#}");

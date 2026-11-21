@@ -379,6 +379,45 @@ pub struct Endpoints {
     pub proof_server_url: String,
 }
 
+/// The indexer to read a team contract on `network_id` from: the Notarize
+/// settings' (with their overrides) when they're for that network, else the
+/// network's default. Needs no wallet.
+pub fn team_indexer_url(settings: &crate::settings::NotarizeSettings, network_id: &str) -> Result<String, NotaryError> {
+    let network = MidnightNetwork::ALL
+        .into_iter()
+        .find(|n| n.id() == network_id)
+        .ok_or_else(|| NotaryError::Config(format!("unknown network {network_id:?}")))?;
+    if settings.network == network {
+        let current = settings.current();
+        if let Some(url) = non_empty(current.indexer_url.as_deref()) {
+            return Ok(url.to_string());
+        }
+        return Ok(default_endpoints(network, non_empty(settings.blockfrost_token.as_deref()))?.indexer_url);
+    }
+    Ok(default_endpoints(network, None)?.indexer_url)
+}
+
+/// Node and indexer for a team contract on `network_id`, for building calls
+/// without a wallet (a member whose fee the team wallet pays).
+#[cfg(feature = "native")]
+pub fn team_endpoints(settings: &crate::settings::NotarizeSettings, network_id: &str) -> Result<crate::native::Endpoints, NotaryError> {
+    let network = MidnightNetwork::ALL
+        .into_iter()
+        .find(|n| n.id() == network_id)
+        .ok_or_else(|| NotaryError::Config(format!("unknown network {network_id:?}")))?;
+    let mut e = default_endpoints(network, if settings.network == network { non_empty(settings.blockfrost_token.as_deref()) } else { None })?;
+    if settings.network == network {
+        let current = settings.current();
+        if let Some(url) = non_empty(current.node_url.as_deref()) {
+            e.node_url = url.into();
+        }
+        if let Some(url) = non_empty(current.indexer_url.as_deref()) {
+            e.indexer_url = url.into();
+        }
+    }
+    Ok(crate::native::Endpoints { network_id: network_id.into(), node_url: e.node_url, indexer_url: e.indexer_url, indexer_ws_url: None })
+}
+
 /// Built-in defaults. Preview's node and indexer were checked live on
 /// 2026-11-19; preprod's are unverified (it goes through Blockfrost).
 fn default_endpoints(
@@ -1305,6 +1344,45 @@ impl Notary {
             return Err(why);
         }
         each!(self, n => n.deploy())
+    }
+
+    /// Deploy a team contract (`docs/TEAMS.md` §3.3) from the Notarize
+    /// wallet. Returns its address. Native backend only.
+    #[cfg(feature = "native")]
+    pub fn team_deploy(
+        &self,
+        genesis: &crate::team::program::TeamGenesis,
+        resume: Option<&str>,
+        on_address: &(dyn Fn(&str) + Sync),
+    ) -> Result<String, NotaryError> {
+        match &self.0 {
+            Engine::Native(n) => n.team_deploy(genesis, resume, on_address),
+            Engine::Sidecar(_) => Err(NotaryError::Config("Teams on Midnight need the built-in Notarize engine.".into())),
+        }
+    }
+
+    /// Call a team contract from the Notarize wallet (see
+    /// `native::team_call_synced`). Returns the transaction hash.
+    #[cfg(feature = "native")]
+    pub fn team_call(
+        &self,
+        address: [u8; 32],
+        build: &dyn Fn(u64, &crate::team::contract::TeamState) -> anyhow::Result<crate::team::program::Action>,
+    ) -> Result<(String, i64, i64), NotaryError> {
+        match &self.0 {
+            Engine::Native(n) => n.team_call(address, build),
+            Engine::Sidecar(_) => Err(NotaryError::Config("Teams on Midnight need the built-in Notarize engine.".into())),
+        }
+    }
+
+    /// Pay for a team member's sealed, unpaid call (`native::sponsor`), if it
+    /// only calls `contract`'s `entry_points`. Returns the tx hash.
+    #[cfg(feature = "native")]
+    pub fn team_sponsor(&self, member_tx: &[u8], contract: [u8; 32], entry_points: &[&str]) -> Result<String, NotaryError> {
+        match &self.0 {
+            Engine::Native(n) => n.team_sponsor(member_tx, contract, entry_points),
+            Engine::Sidecar(_) => Err(NotaryError::Config("Teams on Midnight need the built-in Notarize engine.".into())),
+        }
     }
 
     /// Stop (the sidecar is asked politely, killed after `grace`). Later

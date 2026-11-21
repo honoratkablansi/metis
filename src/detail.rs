@@ -491,6 +491,8 @@ impl Workspace {
                 notarized.unwrap_or_else(|| div().into_any_element()),
             ));
 
+        let team_section = self.team_detail_section(id, cx);
+
         // ----- description
         // While the large editor is open it owns the input; show the text here.
         let in_dialog = matches!(self.modal, Some(Modal::Description(_)));
@@ -678,6 +680,9 @@ impl Workspace {
                     )
                     .child(self.panel_heading("Properties", None, cx))
                     .child(properties)
+                    .when_some(team_section, |d, section| {
+                        d.child(self.panel_heading("Team", None, cx)).child(section)
+                    })
                     .child(
                         self.panel_heading(
                             "Description",

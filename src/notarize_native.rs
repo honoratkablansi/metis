@@ -243,6 +243,72 @@ impl NativeNotary {
         )
     }
 
+    /// Deploy a team contract in stages, one transaction (and one sync) at
+    /// a time, until it is final. Returns its address.
+    /// `resume`: the address of a staged deploy that stopped halfway.
+    /// `on_address` learns the address as soon as the first stage landed,
+    /// so an interrupted deploy can be resumed.
+    pub fn team_deploy(
+        &self,
+        genesis: &crate::team::program::TeamGenesis,
+        resume: Option<&str>,
+        on_address: &(dyn Fn(&str) + Sync),
+    ) -> Result<String, NotaryError> {
+        let _one_at_a_time = lock(&self.sending);
+        native::team_deploy_stages(
+            resume.map(String::from),
+            |at| {
+                if let Some(a) = at {
+                    on_address(a);
+                }
+                self.send(
+                    "team deploy",
+                    |s, hooks| native::team_deploy_synced(s, &self.endpoints, genesis, at, hooks),
+                    |_| {},
+                )
+            },
+            || {
+                native_error(anyhow::anyhow!(
+                    "the team deploy took more than {} transactions",
+                    native::MAX_TEAM_DEPLOY_STAGES
+                ))
+            },
+        )
+        .map(|d| {
+            let txs: Vec<&str> = d.stages.iter().map(|l| l.tx_hash.as_str()).collect();
+            log::info!("team deploy: {} is final after {} transaction(s): {}", d.address, txs.len(), txs.join(", "));
+            d.address
+        })
+    }
+
+    /// Call a team contract and wait for its block. Returns the tx hash,
+    /// block height and block time (ms).
+    pub fn team_call(
+        &self,
+        address: [u8; 32],
+        build: &dyn Fn(u64, &crate::team::contract::TeamState) -> anyhow::Result<crate::team::program::Action>,
+    ) -> Result<(String, i64, i64), NotaryError> {
+        let _one_at_a_time = lock(&self.sending);
+        self.send(
+            "team call",
+            |s, hooks| {
+                native::team_call_synced(s, &self.endpoints, address, build, hooks).map(|l| (l.tx_hash, l.block_height, l.block_time_ms))
+            },
+            |_| {},
+        )
+    }
+
+    /// Pay for a team member's sealed, unpaid call and wait for its block.
+    pub fn team_sponsor(&self, member_tx: &[u8], contract: [u8; 32], entry_points: &[&str]) -> Result<String, NotaryError> {
+        let _one_at_a_time = lock(&self.sending);
+        let allowed = native::sponsor::Allowed { contract, entry_points };
+        self.send(
+            "team sponsor",
+            |s, hooks| native::sponsor::sponsor(s, &self.endpoints, member_tx, &allowed, hooks).map(|l| l.tx_hash),
+            |_| {},
+        )
+    }
+
     pub fn notarize(&self, commitment: &[u8; 32]) -> Result<NotarizeOutcome, NotaryError> {
         let _one_at_a_time = lock(&self.sending);
         let contract = self.config.contract_address.as_deref().ok_or_else(|| {

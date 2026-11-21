@@ -29,6 +29,8 @@ About, which asks GitHub for the latest release when you press it.
 - Quick Find (`Ctrl+K`), keyboard shortcuts (`F1`), and light and dark themes
 - Four icon and colour sets, three of them with isometric icons (see below)
 - Productivity summary, and automatic JSON backups with restore
+- Teams: share a project, see who's doing what, comment and follow
+  everything in Activity, end-to-end encrypted (see [Teams](#teams))
 
 | Board | Task details |
 |---|---|
@@ -151,6 +153,109 @@ While Notarize is on, Metis talks to the Midnight node and indexer of the
 chosen network (and once to `srs.midnight.network` for the parameters). Turn
 it off and it stops.
 
+## Teams
+
+Share a project with people you choose. Members say which tasks they'll
+do, post status updates, comments and files; leads follow everything in
+one feed. Every update is signed and end-to-end encrypted, and Metis
+checks it before showing it. Nothing is shared until you set up a team
+identity and share a project, and Teams works without Midnight: a folder
+your team already syncs is enough.
+
+![A team project: who's doing what, at a glance](docs/screenshots/teams-project.png)
+
+### Who's doing what
+
+In a team project, each task shows who has taken it and how it's going:
+**Max · In progress**, **Ada · Blocked**. Open a task to see its **Team**
+section: who's doing it, its status, and the thread of comments, status
+changes and attachments, with a box to add your own.
+
+| A lead follows a task | A member picks one up |
+|---|---|
+| ![Task details with the Team section and its thread](docs/screenshots/teams-task.png) | ![I'll Do This on a task nobody has taken](docs/screenshots/teams-member.png) |
+
+- **I'll Do This** takes a task (one person at a time); **Release** gives
+  it back.
+- **Status**: in progress, blocked (with a reason), done or reopened, set
+  by whoever took the task or by a lead.
+- **Comments** and **Attach File…** (files are encrypted before they leave
+  your computer; up to 25 MB).
+- Leads own the task list: their edits, additions and deletions reach
+  everyone; members keep private tasks of their own alongside.
+
+### Activity
+
+**Activity** in the sidebar is the feed of every team: who took what,
+status changes, comments, people joining, newest first, with a filter per
+team. Click an entry to open its task. Desktop notifications announce new
+comments, status changes and commitments: on every task to a lead, on
+their own tasks to a member.
+
+![The Activity feed](docs/screenshots/teams-activity.png)
+
+### Setting up a team
+
+1. **Preferences → Accounts → Teams → Create Team Identity.** Metis shows a
+   24-word recovery phrase once: write it down and keep it offline. It's
+   the only way to replace your key if your computer is stolen, and to use
+   your identity on another computer.
+2. **Project ⋮ → Share with Team…** Choose where updates travel: a folder
+   your team already shares (Syncthing, Nextcloud, Dropbox, a network
+   share), or a relay's `https://` address.
+3. **Team Settings → Save Invite…** and send the file privately. Whoever
+   opens it (Preferences → Teams → Join a Team…, or drop it on the window)
+   asks to join; you **Accept** them in Team Settings or from Activity.
+
+| Share with Team | Team Settings | Your identity |
+|---|---|---|
+| ![Share with Team dialog](docs/screenshots/teams-share.png) | ![Team Settings with a join request](docs/screenshots/teams-settings.png) | ![Preferences → Teams](docs/screenshots/teams-prefs.png) |
+
+### Privacy and trust
+
+- **Signed and encrypted.** Updates are signed by their author and
+  encrypted with the team key. The shared folder or relay only ever holds
+  ciphertext; nobody without the key can read it.
+- **Checked before shown.** Metis shows an update only if its signature,
+  its place in its author's history and its author's role all check out;
+  the rest are counted ("2 updates couldn't be verified"), never shown.
+- **Removing someone** stops their new updates and moves the team to a new
+  key they don't get. It can't take back what they already saw.
+- **A stolen key can be replaced.** Each key commits in advance to the
+  next one, which only your recovery phrase can produce. **Replace Key…**
+  makes your teams refuse anything signed with the old key after your
+  last real update.
+- **The relay can't read anything.** `metis relay --data <dir>` (behind
+  HTTPS) stores ciphertext, checks signatures, and lets unknown people post
+  only their join request.
+
+### On Midnight (optional)
+
+With Notarize set up, **Record on Midnight** puts the team's leads and
+rules in a team contract on [Midnight](https://midnight.network):
+
+- **Up to 7 leads**, and **every lead must approve** a change to the team's
+  rules, a new or removed lead, or pruning old updates. Members see each
+  proposal and approval in Team Settings.
+- **An inactive lead can be removed** after the policy's inactivity period
+  and a notice period they can cancel by acting, so a lost key can't
+  freeze the team.
+- **Who is a member:** signed in by a lead, listed on-chain, or anonymous
+  (advanced): members can post with a zero-knowledge proof that a member
+  wrote it, not which one.
+- **Anchoring:** the ids of important updates are recorded in batches, so
+  they get a block time nobody can rewrite.
+- **The team wallet pays** members' on-chain calls, so members need no
+  wallet. Only hashes and ids are public; names and content never are.
+
+The team contract's prover keys (about 214 MB) aren't in the repository:
+Metis downloads each on first use and checks it against the hashes in
+`midnight/team/managed/team/keys/provers.sha256` (`METIS_TEAM_KEYS_DIR`
+points at a local copy).
+
+Everything also works from the command line (`metis team …`, see below).
+The design is in [docs/TEAMS.md](docs/TEAMS.md).
+
 ## Command line
 
 ```sh
@@ -161,6 +266,8 @@ metis verify-proof <file>        # check a .metis-proof.json notarization proof
 metis notarize --task <id>       # notarize with the app's Notarize settings
 metis notarize --register-dust   # register the Notarize wallet's NIGHT for DUST
 metis notarize --deploy          # deploy a notary contract (local devnet; see --help)
+metis team …                     # teams: identity, create, invite, join, sync, commit, comment…
+metis relay --data <dir>         # run a team relay
 ```
 
 `metis verify-proof` checks the proof file itself, then asks the public

@@ -90,6 +90,31 @@ impl Workspace {
                     })),
             );
 
+        let activity: Option<AnyElement> = self.has_teams().then(|| {
+            let selected = self.view == View::Activity;
+            let requests: usize = self.teams.join_requests.values().map(Vec::len).sum();
+            div()
+                .id("sidebar-activity")
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .mx(px(8.))
+                .mt(px(10.))
+                .h(px(30.))
+                .px(px(8.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .when(selected, |d| d.bg(t.element_selected))
+                .hover(|s| s.bg(t.element_hover))
+                .child(icon("activity", px(16.), t.text))
+                .child(div().flex_1().text_sm().text_color(t.text).child("Activity"))
+                .when(requests > 0, |d| {
+                    d.child(div().text_xs().text_color(t.accent).child(format!("{requests}")))
+                })
+                .on_click(cx.listener(|this, _, window, cx| this.navigate(View::Activity, window, cx)))
+                .into_any_element()
+        });
+
         div()
             .id("sidebar")
             .flex()
@@ -109,6 +134,7 @@ impl Workspace {
                     .pt(px(10.))
                     .pb(px(12.))
                     .child(filters)
+                    .children(activity)
                     .child(source_header)
                     .child(
                         div()
