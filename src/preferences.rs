@@ -235,7 +235,7 @@ impl Workspace {
                     "p-accounts",
                     "cloud",
                     "Accounts",
-                    Some("Sync providers, Midnight Notarize".into()),
+                    Some("Teams, Midnight Notarize, sync providers".into()),
                     PrefPage::Accounts,
                     cx,
                 )],
@@ -367,7 +367,7 @@ impl Workspace {
                 .px(px(4.))
                 .text_xs()
                 .text_color(t.text_muted)
-                .child("Your tasks are stored only on this computer. Sync providers will plug into the same data model later. Notarize, when on, publishes only fingerprints.")
+                .child("Your tasks are stored on this computer. Team projects share their tasks, end-to-end encrypted, only with the people you accept. Sync providers will plug into the same data model later. Notarize, when on, publishes only fingerprints.")
                 .into_any_element(),
         ]
     }

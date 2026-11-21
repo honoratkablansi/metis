@@ -1584,7 +1584,12 @@ impl Workspace {
                                 Some(Role::Removed) => "Removed",
                                 _ => "Waiting to be accepted",
                             };
-                            format!("{role} · {} people · {} tasks", v.people.len(), v.tasks.values().filter(|t| !t.removed).count())
+                            let people = v.people.values().filter(|p| matches!(p.role, Role::Lead | Role::Member)).count();
+                            format!(
+                                "{role} · {people} {} · {} tasks",
+                                if people == 1 { "person" } else { "people" },
+                                v.tasks.values().filter(|t| !t.removed).count()
+                            )
                         } else {
                             "Not synced yet".into()
                         };
@@ -1653,7 +1658,7 @@ impl Workspace {
                 .text_xs()
                 .text_color(t.text_muted)
                 .child(
-                    "Your identity's keys stay in the OS keyring; its recovery phrase is the only way to replace them if this computer is compromised. Team events travel through the shared folder you choose, encrypted; nobody without the team key can read them.",
+                    "Your identity's keys stay in the OS keyring; its recovery phrase is the only way to replace them if this computer is compromised. Team updates travel through the shared folder or relay each team uses, signed and encrypted; nobody without the team key can read them.",
                 )
                 .into_any_element(),
         );

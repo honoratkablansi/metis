@@ -620,7 +620,7 @@ parallel; everything after needs both.
   linkable across teams on-chain.
 - **Proposals carry a random nonce**, so an adopted proposal can't be
   replayed and the same change can be proposed again later.
-- **Prover keys are downloaded, not built in or committed** (151 MB): Metis
+- **Prover keys are downloaded, not built in or committed** (214 MB, 15 circuits): Metis
   embeds the verifier keys and ZKIR, and fetches a prover key on first use,
   checked against the hashes in `midnight/team/managed/team/keys/provers.sha256`.
 - **Until the contract client lands**, a team's leads come from its local
