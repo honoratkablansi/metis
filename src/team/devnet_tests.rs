@@ -7,19 +7,28 @@
 //!   cargo test --release --bin metis devnet_team_contract -- --ignored --nocapture
 //! ```
 //!
-//! Uses the devnet's pre-funded wallet with seed 00…03 (override with
-//! `METIS_DEVNET_SEED`), node `ws://127.0.0.1:19944` (`NODE_URL`) and
+//! `devnet_team_anon` runs the anonymous mode the same way.
+//!
+//! Uses the devnet's pre-funded wallet with seed 00…03 (00…02 for
+//! `devnet_team_anon`; override with `METIS_DEVNET_SEED`), node `ws://127.0.0.1:19944` (`NODE_URL`) and
 //! indexer `http://127.0.0.1:18088/api/v4/graphql` (`INDEXER_URL`).
 
 use anyhow::Result;
 
 use crate::native::{self, Config, Endpoints};
-use crate::team::contract::{self, Proposal, TeamState, lead_id, member_id, next_commitment, payer_id};
+use crate::team::contract::{
+    self, DAY_SECS, Proposal, TeamState, anon_leaf, anon_nullifier, lead_id, member_id, next_commitment, payer_id,
+};
 use crate::team::program::{Action, TeamGenesis};
 
 fn config() -> Config {
-    let seed = std::env::var("METIS_DEVNET_SEED")
-        .unwrap_or_else(|_| "0000000000000000000000000000000000000000000000000000000000000003".into());
+    config_with_seed("0000000000000000000000000000000000000000000000000000000000000003")
+}
+
+/// The config with the pre-funded wallet `default_seed` unless
+/// `METIS_DEVNET_SEED` overrides it.
+fn config_with_seed(default_seed: &str) -> Config {
+    let seed = std::env::var("METIS_DEVNET_SEED").unwrap_or_else(|_| default_seed.into());
     Config {
         endpoints: Endpoints {
             network_id: "undeployed".into(),
@@ -142,6 +151,105 @@ fn devnet_team_contract() -> Result<()> {
     let stale = native::team_call(&cfg, addr, &move |now, _| Ok(Action::CheckIn { now, lead_secret: sa }), say);
     assert!(stale.is_err());
     native::team_call(&cfg, addr, &move |now, _| Ok(Action::CheckIn { now, lead_secret: sa_next }), say)?;
+    eprintln!("   done: {address}");
+    Ok(())
+}
+
+/// Anonymous mode on the chain: a lead adds two members' leaves, member 1
+/// anchors an event id without saying who it is, a second post with the same
+/// (day, k) is refused, and a removed member can't post any more.
+#[test]
+#[ignore]
+fn devnet_team_anon() -> Result<()> {
+    let cfg = config_with_seed("0000000000000000000000000000000000000000000000000000000000000002");
+    let sa = [0x51u8; 32];
+    let payer_secret = [0x52u8; 32];
+    let (n1, n2) = ([0x5au8; 32], [0x5bu8; 32]);
+    let a = lead_id(&sa);
+    let genesis = TeamGenesis {
+        policy: [0x50; 32],
+        first_lead: a,
+        first_next: next_commitment(&[0x53; 32]),
+        first_identity: [0x54; 32],
+        payer: payer_id(&payer_secret),
+        inactive_secs: contract::MIN_INACTIVE_SECS,
+        notice_secs: contract::MIN_NOTICE_SECS,
+        anon_daily_limit: 2,
+    };
+
+    eprintln!("1. deploy with an anonymous daily limit of 2");
+    let deployed = native::team_deploy(&cfg, &genesis, say)?;
+    let address = deployed.address.clone();
+    let addr = crate::notary::from_hex32(&address)?;
+    let s = state(&cfg, &address)?;
+    assert_eq!(s.anon_limit, 2);
+    assert_eq!(s.anon_size, 0);
+    eprintln!("   deployed at {address} (block {})", deployed.landed.block_height);
+
+    eprintln!("2. the lead adds two anonymous members");
+    for leaf in [anon_leaf(&n1), anon_leaf(&n2)] {
+        native::team_call(&cfg, addr, &move |_, _| Ok(Action::AddAnonMember { leaf, lead_secret: sa }), say)?;
+        settle(&cfg, &address, |s| s.anon_slot(&leaf).is_some())?;
+    }
+    let s = state(&cfg, &address)?;
+    assert_eq!((s.anon_size, s.anon_member_count()), (2, 2));
+    assert_eq!(s.anon_slot(&anon_leaf(&n2)), Some(1));
+
+    eprintln!("3. member 1 anchors an event id anonymously");
+    let event_id = [0x5e; 32];
+    let posted = std::sync::Mutex::new(None);
+    native::team_call(
+        &cfg,
+        addr,
+        &|now, st| {
+            let day = u32::try_from(now / DAY_SECS)?;
+            *posted.lock().map_err(|_| anyhow::anyhow!("poisoned"))? = Some(day);
+            Ok(Action::AnchorAnon { event_id, day, k: 0, anon_secret: n1, path: st.anon_path(&anon_leaf(&n1))? })
+        },
+        say,
+    )?;
+    let day = posted.lock().map_err(|_| anyhow::anyhow!("poisoned"))?.ok_or_else(|| anyhow::anyhow!("no post"))?;
+    let s = settle(&cfg, &address, |s| s.anon_anchors.contains(&event_id))?;
+    assert!(s.anon_nullifiers.contains(&anon_nullifier(&n1, day, 0)));
+
+    eprintln!("4. the same (day, k) again is refused");
+    let again = native::team_call(
+        &cfg,
+        addr,
+        &move |_, st| Ok(Action::AnchorAnon { event_id: [0x5f; 32], day, k: 0, anon_secret: n1, path: st.anon_path(&anon_leaf(&n1))? }),
+        say,
+    );
+    assert!(again.is_err(), "a reused (day, k) must be refused");
+    eprintln!("   refused: {:#}", again.unwrap_err());
+
+    eprintln!("5. member 2 is removed and can't post, even with its old path");
+    let old_path = state(&cfg, &address)?.anon_path(&anon_leaf(&n2))?;
+    native::team_call(&cfg, addr, &move |_, _| Ok(Action::RemoveAnonMember { index: 1, lead_secret: sa }), say)?;
+    let s = settle(&cfg, &address, |s| s.anon_slot(&anon_leaf(&n2)).is_none())?;
+    assert_eq!(s.anon_member_count(), 1);
+    assert!(s.anon_path(&anon_leaf(&n2)).is_err());
+    let removed = native::team_call(
+        &cfg,
+        addr,
+        &move |now, _| {
+            let day = u32::try_from(now / DAY_SECS)?;
+            Ok(Action::AnchorAnon { event_id: [0x60; 32], day, k: 1, anon_secret: n2, path: old_path.clone() })
+        },
+        say,
+    );
+    assert!(removed.is_err(), "a removed member must be refused");
+    eprintln!("   refused: {:#}", removed.unwrap_err());
+    // Member 1 still can (a new path, k = 1).
+    native::team_call(
+        &cfg,
+        addr,
+        &move |now, st| {
+            let day = u32::try_from(now / DAY_SECS)?;
+            Ok(Action::AnchorAnon { event_id: [0x61; 32], day, k: 1, anon_secret: n1, path: st.anon_path(&anon_leaf(&n1))? })
+        },
+        say,
+    )?;
+    settle(&cfg, &address, |s| s.anon_anchors.contains(&[0x61; 32]))?;
     eprintln!("   done: {address}");
     Ok(())
 }
