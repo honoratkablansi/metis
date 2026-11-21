@@ -11,6 +11,8 @@ mod board;
 mod cli;
 mod content;
 mod detail;
+mod habit;
+mod habits_ui;
 mod import;
 mod indexer;
 #[cfg(feature = "native")]

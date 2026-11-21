@@ -61,6 +61,14 @@ actions!(
         OpenProject7,
         OpenProject8,
         OpenProject9,
+        HabitsPreviousWeek,
+        HabitsNextWeek,
+        HabitsThisWeek,
+        HabitsUp,
+        HabitsDown,
+        HabitsLeft,
+        HabitsRight,
+        HabitsToggle,
     ]
 );
 
@@ -81,6 +89,15 @@ pub fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new("s", NewSection, ws),
         KeyBinding::new("m", ToggleSidebar, ws),
         KeyBinding::new("b", ToggleBoard, ws),
+        // Habits view only (the handlers pass them on elsewhere).
+        KeyBinding::new("[", HabitsPreviousWeek, ws),
+        KeyBinding::new("]", HabitsNextWeek, ws),
+        KeyBinding::new("t", HabitsThisWeek, ws),
+        KeyBinding::new("up", HabitsUp, ws),
+        KeyBinding::new("down", HabitsDown, ws),
+        KeyBinding::new("left", HabitsLeft, ws),
+        KeyBinding::new("right", HabitsRight, ws),
+        KeyBinding::new("space", HabitsToggle, ws),
         KeyBinding::new(&k("f"), QuickFind, any),
         KeyBinding::new(&k("k"), QuickFind, any),
         KeyBinding::new(&k("q"), Quit, any),
@@ -205,6 +222,10 @@ pub enum Modal {
     TeamPropose(Id),
     /// Offer to become a lead of a team (needs the recovery phrase).
     TeamLeadOffer(Id),
+    /// Add (None) or edit a habit (`habits_ui.rs`).
+    Habit(Option<Id>),
+    /// Confirm deleting a habit and its ticks.
+    DeleteHabit(Id),
 }
 
 /// Reminder chosen in the add dialog, applied once the task exists.
@@ -359,6 +380,8 @@ pub struct Workspace {
     pub update: crate::update::UpdateUi,
     /// Teams (`team_ui.rs`).
     pub teams: crate::team_ui::TeamUi,
+    /// Habits (`habits_ui.rs`).
+    pub habits: crate::habits_ui::HabitsUi,
     toast_counter: u64,
 
     pub title_input: Entity<InputState>,
@@ -490,6 +513,7 @@ impl Workspace {
         }));
         let notarize = crate::notarize_ui::NotarizeUi::new(window, cx);
         let teams = crate::team_ui::TeamUi::new(window, cx);
+        let habits = crate::habits_ui::HabitsUi::new(window, cx);
 
         let settings = cx.global::<Settings>().clone();
         let mut this = Self {
@@ -517,6 +541,7 @@ impl Workspace {
             notarize,
             update: Default::default(),
             teams,
+            habits,
             toast_counter: 0,
             title_input,
             description_input,
@@ -1955,7 +1980,34 @@ impl Render for Workspace {
         div()
             .id("workspace")
             .key_context("Workspace")
+            .on_action(cx.listener(|this, _: &HabitsPreviousWeek, _, cx| {
+                if this.in_habits_view() { this.habits_change_week(-1, cx) } else { cx.propagate() }
+            }))
+            .on_action(cx.listener(|this, _: &HabitsNextWeek, _, cx| {
+                if this.in_habits_view() { this.habits_change_week(1, cx) } else { cx.propagate() }
+            }))
+            .on_action(cx.listener(|this, _: &HabitsThisWeek, _, cx| {
+                if this.in_habits_view() { this.habits_this_week(cx) } else { cx.propagate() }
+            }))
+            .on_action(cx.listener(|this, _: &HabitsUp, _, cx| {
+                if this.in_habits_view() { this.habits_move_cursor(-1, 0, cx) } else { cx.propagate() }
+            }))
+            .on_action(cx.listener(|this, _: &HabitsDown, _, cx| {
+                if this.in_habits_view() { this.habits_move_cursor(1, 0, cx) } else { cx.propagate() }
+            }))
+            .on_action(cx.listener(|this, _: &HabitsLeft, _, cx| {
+                if this.in_habits_view() { this.habits_move_cursor(0, -1, cx) } else { cx.propagate() }
+            }))
+            .on_action(cx.listener(|this, _: &HabitsRight, _, cx| {
+                if this.in_habits_view() { this.habits_move_cursor(0, 1, cx) } else { cx.propagate() }
+            }))
+            .on_action(cx.listener(|this, _: &HabitsToggle, _, cx| {
+                if this.in_habits_view() { this.habits_toggle_cursor(cx) } else { cx.propagate() }
+            }))
             .on_action(cx.listener(|this, _: &NewTask, window, cx| {
+                if this.in_habits_view() {
+                    return this.open_habit_dialog(None, None, window, cx);
+                }
                 let (project, section) = this.current_target();
                 this.open_modal(
                     Modal::QuickAdd {

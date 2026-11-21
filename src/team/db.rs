@@ -569,7 +569,7 @@ mod tests {
         store.set_team_policy(team, b"{}", &[9; 32]).unwrap();
 
         let json = store.to_backup_json();
-        assert_eq!(json["version"], 4);
+        assert_eq!(json["version"], 5);
         let mut other = crate::store::tests::store();
         other.restore_from_json(&json).unwrap();
 
