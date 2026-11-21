@@ -1000,9 +1000,13 @@ impl Workspace {
                 .text_xs()
                 .text_color(t.text_muted)
                 .child(format!(
-                    "Updates travel through {}. {} event(s) couldn't be verified and are not shown.",
+                    "Updates travel through {}.{}",
                     if folder.is_empty() { "nothing yet".to_string() } else { folder },
-                    view.rejected
+                    match view.rejected {
+                        0 => String::new(),
+                        1 => " 1 update couldn't be verified and isn't shown.".to_string(),
+                        n => format!(" {n} updates couldn't be verified and aren't shown."),
+                    }
                 ))
                 .into_any_element(),
         );
@@ -1199,6 +1203,49 @@ impl Workspace {
                 .child(header)
                 .children(entries)
                 .child(composer)
+                .into_any_element(),
+        )
+    }
+
+    /// A small pill on list rows and board cards: who's doing a team task,
+    /// and its status (blocked in red).
+    pub fn team_chip(&self, item: Id, cx: &gpui::App) -> Option<AnyElement> {
+        let (team, uuid) = self.team_task_of(item)?;
+        let view = self.teams.views.get(&team)?;
+        let task = view.tasks.get(&uuid)?;
+        let t = theme(cx);
+        let me = self.teams.identity.as_ref().map(|i| i.id);
+        let who = task.committed.map(|h| {
+            if Some(h) == me {
+                "You".to_string()
+            } else {
+                view.name_of(&h).split_whitespace().next().unwrap_or("").to_string()
+            }
+        });
+        let status = task.status.filter(|s| *s != TaskStatus::Done);
+        if who.is_none() && status.is_none() {
+            return None;
+        }
+        let color = if status == Some(TaskStatus::Blocked) { t.danger } else { t.accent };
+        let text = match (who, status) {
+            (Some(w), Some(s)) => format!("{w} · {}", status_label(s)),
+            (Some(w), None) => w,
+            (None, Some(s)) => status_label(s).to_string(),
+            (None, None) => return None,
+        };
+        Some(
+            div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap(px(3.))
+                .px(px(6.))
+                .rounded(px(8.))
+                .bg(color.opacity(0.14))
+                .text_xs()
+                .text_color(color)
+                .child(icon(if status == Some(TaskStatus::Blocked) { "triangle-alert" } else { "user" }, px(11.), color))
+                .child(text)
                 .into_any_element(),
         )
     }

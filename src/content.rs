@@ -1044,6 +1044,7 @@ impl Workspace {
                                 .child(text),
                         )
                     })
+                    .children(self.team_chip(id, cx))
                     .when(!item.description.is_empty(), |d| {
                         d.child(icon("file-text", px(12.), t.text_muted))
                     })
