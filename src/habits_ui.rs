@@ -376,6 +376,23 @@ impl Workspace {
                 })
                 .into_any_element()
         });
+        let mut subtitle = if h.is_archived {
+            "Archived".to_string()
+        } else if target == 7 {
+            "Every day".to_string()
+        } else {
+            format!("{target}× a week")
+        };
+        if changed_after_seal {
+            subtitle.push_str(" · changed after seal");
+        }
+        if let Some(s) = self.habit_shared(id, days[0]) {
+            subtitle.push_str(&match (s.vouched, s.doubted) {
+                (0, 0) => " · shared".to_string(),
+                (v, 0) => format!(" · shared, {v} vouched"),
+                (v, x) => format!(" · shared, {v} vouched, {x} doubted"),
+            });
+        }
         let project_archived = h
             .project_id
             .and_then(|p| self.store.project(p))
@@ -420,23 +437,7 @@ impl Workspace {
                                 div()
                                     .text_xs()
                                     .text_color(t.text_muted)
-                                    .child(if h.is_archived {
-                                        "Archived".to_string()
-                                    } else if target == 7 {
-                                        "Every day".to_string()
-                                    } else {
-                                        format!("{target}× a week")
-                                    })
-                                    .when(changed_after_seal, |d| {
-                                        d.child(" · changed after seal")
-                                    })
-                                    .when_some(self.habit_shared(id, days[0]), |d, s| {
-                                        d.child(match (s.vouched, s.doubted) {
-                                            (0, 0) => " · shared".to_string(),
-                                            (v, 0) => format!(" · shared, {v} vouched"),
-                                            (v, x) => format!(" · shared, {v} vouched, {x} doubted"),
-                                        })
-                                    }),
+                                    .child(subtitle),
                             ),
                     ),
             )

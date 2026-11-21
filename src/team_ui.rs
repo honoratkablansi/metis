@@ -159,7 +159,7 @@ fn verb(kind: &str) -> &'static str {
         "attachment" => "attached a file to",
         "notarized" => "notarized",
         "habit.week" => "shared a habit week:",
-        "habit.vouch" => "vouched for a habit week",
+        "habit.vouch" => "replied to a habit week:",
         _ => "posted",
     }
 }
@@ -2764,6 +2764,8 @@ impl Workspace {
                             "task.status" => "activity",
                             "identity" | "member.certify" | "member.revoke" => "users",
                             "key.rotate" => "key-round",
+                            "habit.week" => "target",
+                            "habit.vouch" => "circle-check",
                             _ => "circle-dot",
                         },
                         px(16.),

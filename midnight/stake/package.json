@@ -1,0 +1,21 @@
+{
+  "name": "metis-habit-stake-contract-test",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Execution tests for the Metis habit stake contract (midnight/stake/habit_stake.compact) against @midnight-ntwrk/compact-runtime",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test test/stake.test.mjs",
+    "zkcheck": "node test/zkcheck.mjs"
+  },
+  "dependencies": {
+    "@midnight-ntwrk/compact-runtime": "0.21.0"
+  },
+  "devDependencies": {
+    "@midnightntwrk/zkir-v3": "^3.2.1"
+  }
+}

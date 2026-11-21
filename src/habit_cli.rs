@@ -172,7 +172,7 @@ fn list(store: &Store, start: NaiveDate, today: NaiveDate, sow: StartOfWeek) -> 
             .map(|d| d.format("%a").to_string().chars().next().unwrap_or(' ').to_string())
             .collect::<Vec<_>>()
             .join(" "),
-        "week   streak"
+        "week   streak  project"
     );
     for h in store.active_habits() {
         let cells = days
@@ -190,19 +190,19 @@ fn list(store: &Store, start: NaiveDate, today: NaiveDate, sow: StartOfWeek) -> 
             .join(" ");
         let count = store.habit_week_count(h.id, start);
         let streak = store.habit_streak(h.id, today, sow);
-        let mut name: String = h.name.chars().take(24).collect();
-        if h.project_id.is_some() {
-            let tag = format!(" · {}", project_name(store, h));
-            name = format!("{}{}", name.chars().take(24usize.saturating_sub(tag.chars().count())).collect::<String>(), tag);
-        }
-        out.push_str(&format!(
-            "{:<4} {:<24} {:<14} {:<6} {}\n",
+        let name: String = h.name.chars().take(24).collect();
+        let project = if h.project_id.is_some() { project_name(store, h) } else { String::new() };
+        let line = format!(
+            "{:<4} {:<24} {:<14} {:<6} {:<7}{}",
             h.id,
             name,
             cells,
             format!("{count}/{}", h.weekly_target),
-            if streak == 0 { "-".into() } else { format!("{streak} wk") }
-        ));
+            if streak == 0 { "-".into() } else { format!("{streak} wk") },
+            project
+        );
+        out.push_str(line.trim_end());
+        out.push('\n');
     }
     if store.active_habits().next().is_none() {
         out.push_str("no habits yet (metis habit add <name> --days N)\n");
@@ -243,7 +243,7 @@ mod tests {
         assert!(list.contains("Read 20 minutes"), "{list}");
         assert!(list.contains(". x . . x"), "{list}");
         assert!(list.contains("2/5"), "{list}");
-        assert!(list.contains("Run · Inbox"), "{list}");
+        assert!(list.lines().any(|l| l.contains("Run") && l.ends_with("Inbox")), "{list}");
         run_on(&mut s, &args("uncheck 1"), today, mon).unwrap();
         assert!(!s.habit_checked(1, today));
         assert!(run_on(&mut s, &args("check Nothing"), today, mon).is_err());

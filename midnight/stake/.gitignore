@@ -1,0 +1,3 @@
+node_modules/
+managed/habit_stake/keys/*.prover
+managed/.check-*
