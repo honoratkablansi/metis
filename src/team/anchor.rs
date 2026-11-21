@@ -102,19 +102,34 @@ impl Receipt {
 /// Where each event was anchored: receipts from `anchor.receipts` events
 /// whose path leads to a root the contract holds. Event id → (block height,
 /// block time in ms).
+///
+/// Only receipts posted by the policy's fee payer count (the block height
+/// and time in them are the payer's claim; the root itself is checked
+/// against the contract), and the earliest block wins, so the result
+/// doesn't depend on map order.
 pub fn verified(
     view: &super::view::TeamView,
     state: &super::contract::TeamState,
+    policy: &super::policy::Policy,
 ) -> std::collections::HashMap<EventId, (i64, i64)> {
-    let mut out = std::collections::HashMap::new();
-    for body in view.bodies.values() {
-        let super::event::Body::AnchorReceipts { block_height, block_time_ms, receipts, .. } = body else { continue };
+    let mut out: std::collections::HashMap<EventId, (i64, i64)> = std::collections::HashMap::new();
+    let payer: Option<[u8; 32]> = from_hex_n(&policy.fee_payer.who).ok();
+    for f in &view.feed {
+        if f.author.is_none() || f.author != payer {
+            continue;
+        }
+        let Some(super::event::Body::AnchorReceipts { block_height, block_time_ms, receipts, .. }) = view.bodies.get(&f.id) else {
+            continue;
+        };
         for r in receipts {
             let Ok(event) = from_hex_n::<32>(&r.event) else { continue };
             if let Ok(root) = r.verify(&event)
                 && state.anchors.contains(&root)
             {
-                out.entry(event).or_insert((*block_height, *block_time_ms));
+                let entry = out.entry(event).or_insert((*block_height, *block_time_ms));
+                if *block_height < entry.0 {
+                    *entry = (*block_height, *block_time_ms);
+                }
             }
         }
     }
@@ -128,7 +143,7 @@ pub fn unanchored(
     state: &super::contract::TeamState,
     policy: &super::policy::Policy,
 ) -> Vec<(EventId, String)> {
-    let done = verified(view, state);
+    let done = verified(view, state, policy);
     let mut out: Vec<(EventId, String)> = view
         .feed
         .iter()

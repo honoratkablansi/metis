@@ -452,7 +452,13 @@ impl Workspace {
     /// When an event was anchored, if it was (for the thread and the feed).
     pub fn team_anchored(&self, team: Id) -> HashMap<crate::team::event::EventId, (i64, i64)> {
         match (self.teams.views.get(&team), self.teams.chain.get(&team)) {
-            (Some(v), Some(st)) => crate::team::anchor::verified(v, st),
+            (Some(v), Some(st)) => {
+                let row = self.store.team(team).ok().flatten();
+                match crate::team::governance::active_policy(v, st, row.as_ref().and_then(|r| r.policy.as_deref())) {
+                    Some(p) => crate::team::anchor::verified(v, st, &p),
+                    None => HashMap::new(),
+                }
+            }
             _ => HashMap::new(),
         }
     }
@@ -2565,5 +2571,12 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt as _;
         opts.mode(0o600);
     }
-    opts.open(path)?.write_all(bytes)
+    opts.open(path)?.write_all(bytes)?;
+    // An existing file keeps its old mode with OpenOptions: set it.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
 }

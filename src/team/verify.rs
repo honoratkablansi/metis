@@ -229,7 +229,7 @@ fn evaluate_with(facts: &Facts, secrets: &Secrets, events: &[Event], known: &[Te
     }
 
     // 2. Decrypt with the keys known so far (see `evaluate`).
-    let mut keys: HashMap<[u8; 8], TeamKey> = known.iter().map(|k| (k.id(), k.clone())).collect();
+    let keys: HashMap<[u8; 8], TeamKey> = known.iter().map(|k| (k.id(), k.clone())).collect();
     let invites: HashMap<[u8; 16], [u8; 32]> = secrets.invites.iter().map(|i| (i.id(), i.key())).collect();
     let mut bodies: HashMap<EventId, Body> = HashMap::new();
     loop {

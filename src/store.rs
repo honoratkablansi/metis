@@ -1385,11 +1385,16 @@ impl Store {
                 format!("metis-backup-{stamp}-{n}.json")
             };
             let path = dir.join(name);
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            // Backups hold every task, and team keys and invite secrets:
+            // readable by their owner only.
+            #[cfg(unix)]
             {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                opts.mode(0o600);
+            }
+            match opts.open(&path) {
                 Ok(mut file) => {
                     use std::io::Write as _;
                     file.write_all(&bytes)?;

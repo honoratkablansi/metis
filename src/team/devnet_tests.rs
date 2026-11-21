@@ -262,7 +262,7 @@ fn devnet_team_session() -> Result<()> {
     )?;
     Session::open(&mut ls, team, &lead)?.sync(&mut lc, &facts)?;
     let out = Session::open(&mut ms, mteam, &member)?.sync(&mut mc, &facts)?;
-    let anchored = crate::team::anchor::verified(&out.view, &st);
+    let anchored = crate::team::anchor::verified(&out.view, &st, &policy);
     assert_eq!(anchored.len(), batch.len(), "the member verifies every receipt against the chain");
     assert!(crate::team::anchor::unanchored(&out.view, &st, &policy).is_empty());
 

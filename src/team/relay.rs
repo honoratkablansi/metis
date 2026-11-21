@@ -40,7 +40,12 @@ const MAX_WAIT: Duration = Duration::from_secs(30);
 
 pub struct Relay {
     db: Mutex<Connection>,
+    /// Requests being handled (long polls included).
+    active: std::sync::atomic::AtomicUsize,
 }
+
+/// Requests handled at once; more are refused with 503.
+const MAX_ACTIVE: usize = 64;
 
 #[derive(Debug)]
 struct HttpError(u16, String);
@@ -84,7 +89,7 @@ impl Relay {
              CREATE TABLE IF NOT EXISTS blobs (team TEXT NOT NULL, id BLOB NOT NULL, bytes BLOB NOT NULL,
                 PRIMARY KEY (team, id));",
         )?;
-        Ok(Self { db: Mutex::new(conn) })
+        Ok(Self { db: Mutex::new(conn), active: std::sync::atomic::AtomicUsize::new(0) })
     }
 
     /// Serve until the process ends. One thread per request (long polls wait).
@@ -96,9 +101,18 @@ impl Relay {
     }
 
     pub fn serve_on(self: Arc<Self>, server: Arc<tiny_http::Server>) {
+        use std::sync::atomic::Ordering;
         for request in server.incoming_requests() {
+            if self.active.fetch_add(1, Ordering::SeqCst) >= MAX_ACTIVE {
+                self.active.fetch_sub(1, Ordering::SeqCst);
+                let _ = request.respond(tiny_http::Response::from_string("busy").with_status_code(503));
+                continue;
+            }
             let relay = self.clone();
-            std::thread::spawn(move || relay.respond(request));
+            std::thread::spawn(move || {
+                relay.respond(request);
+                relay.active.fetch_sub(1, Ordering::SeqCst);
+            });
         }
     }
 
@@ -110,8 +124,16 @@ impl Relay {
             .iter()
             .find(|h| h.field.equiv("Metis-Auth"))
             .map(|h| h.value.as_str().to_string());
+        // Route first: only blob uploads may be large, and the size the
+        // client announces is checked before anything is read.
+        let path = url.split('?').next().unwrap_or("");
+        let is_blob = path.split('/').filter(|p| !p.is_empty()).nth(3) == Some("blobs");
+        let limit = if is_blob && method == "PUT" { MAX_BLOB } else { MAX_EVENT };
+        if request.body_length().is_some_and(|n| n > limit) {
+            let _ = request.respond(tiny_http::Response::from_string("too large").with_status_code(413));
+            return;
+        }
         let mut body = vec![];
-        let limit = if url.contains("/blobs/") { MAX_BLOB } else { MAX_EVENT };
         let read = request.as_reader().take(limit as u64 + 1).read_to_end(&mut body);
         let result = match read {
             Err(e) => err(400, format!("reading the body: {e}")),
@@ -142,7 +164,7 @@ impl Relay {
         match (method, &parts[3..]) {
             ("PUT", ["events"]) => self.put_event(team, body),
             ("GET", ["events"]) => {
-                let who = self.authorize(team, method, url, auth, false)?;
+                let who = self.authorize(team, method, url, auth, body, false)?;
                 let _ = who;
                 let after: i64 = query_param(query, "after").and_then(|v| v.parse().ok()).unwrap_or(0);
                 let wait = query_param(query, "wait").and_then(|v| v.parse::<u64>().ok()).map(Duration::from_secs).unwrap_or_default();
@@ -151,7 +173,7 @@ impl Relay {
             ("DELETE", ["events", "mine"]) => {
                 // Pruning (`docs/TEAMS.md` §7): an author removes their own
                 // events claimed before a date, once the leads adopted it.
-                let who = self.authorize(team, method, url, auth, false)?;
+                let who = self.authorize(team, method, url, auth, body, false)?;
                 let before = query_param(query, "before").unwrap_or("");
                 if before.len() < 10 {
                     return err(400, "before=YYYY-MM-DD is required");
@@ -173,7 +195,7 @@ impl Relay {
                 Ok(("application/json", json!({"removed": removed}).to_string().into_bytes()))
             }
             ("POST", ["access"]) => {
-                self.authorize(team, method, url, auth, true)?;
+                self.authorize(team, method, url, auth, body, true)?;
                 let v: Value = serde_json::from_slice(body).map_err(|e| HttpError(400, e.to_string()))?;
                 let member: IdentityId = from_hex_n(v.get("member").and_then(Value::as_str).unwrap_or(""))?;
                 let role = match v.get("role").and_then(Value::as_str) {
@@ -189,7 +211,7 @@ impl Relay {
                 Ok(("application/json", br#"{"ok":true}"#.to_vec()))
             }
             ("PUT", ["blobs", id]) => {
-                self.authorize(team, method, url, auth, false)?;
+                self.authorize(team, method, url, auth, body, false)?;
                 let id: [u8; 32] = from_hex_n(id)?;
                 let db = self.db.lock().expect("relay db");
                 let existing: Option<Vec<u8>> = db
@@ -205,7 +227,7 @@ impl Relay {
                 Ok(("application/json", br#"{"ok":true}"#.to_vec()))
             }
             ("GET", ["blobs", id]) => {
-                self.authorize(team, method, url, auth, false)?;
+                self.authorize(team, method, url, auth, body, false)?;
                 let id: [u8; 32] = from_hex_n(id)?;
                 let bytes: Option<Vec<u8>> = self
                     .db
@@ -243,7 +265,7 @@ impl Relay {
 
     /// Check a `Metis-Auth` header: a signature by a lead or member of the
     /// team (a lead if `lead_only`) over this request, made just now.
-    fn authorize(&self, team: &str, method: &str, url: &str, auth: Option<&str>, lead_only: bool) -> Result<IdentityId, HttpError> {
+    fn authorize(&self, team: &str, method: &str, url: &str, auth: Option<&str>, body: &[u8], lead_only: bool) -> Result<IdentityId, HttpError> {
         let Some(auth) = auth else { return err(401, "sign the request (Metis-Auth)") };
         let parts: Vec<&str> = auth.split('.').collect();
         let [id, generation, ts, sig] = parts.as_slice() else { return err(401, "malformed Metis-Auth") };
@@ -263,7 +285,7 @@ impl Relay {
         if generation + 1 != gens.len() {
             return err(403, "signed with a replaced or unknown key");
         }
-        if !verify_signature(&gens[generation].sign, &auth_message(method, url, ts), &sig) {
+        if !verify_signature(&gens[generation].sign, &auth_message(method, url, ts, body), &sig) {
             return err(401, "bad signature");
         }
         match self.role(team, &id)?.as_deref() {
@@ -305,7 +327,18 @@ impl Relay {
         match role.as_deref() {
             Some("lead" | "member") => {}
             Some("removed") => return err(403, "removed from this team"),
-            Some("pending") if join_request => {}
+            // One event per pending identity: its join request. Anything
+            // more waits until a lead accepts them.
+            Some("pending") => {
+                let stored: i64 = db.query_row(
+                    "SELECT COUNT(*) FROM events WHERE team = ?1 AND author = ?2",
+                    params![team, &author[..]],
+                    |r| r.get(0),
+                )?;
+                if stored > 0 || !join_request {
+                    return err(403, "waiting for a lead to accept you on this relay");
+                }
+            }
             Some(_) => return err(403, "waiting for a lead to accept you on this relay"),
             None if !team_known && join_request => {
                 db.execute("INSERT INTO access (team, author, role) VALUES (?1, ?2, 'lead')", params![team, &author[..]])?;
@@ -348,8 +381,10 @@ fn query_param<'a>(query: &'a str, name: &str) -> Option<&'a str> {
     query.split('&').find_map(|kv| kv.strip_prefix(name)?.strip_prefix('='))
 }
 
-fn auth_message(method: &str, url: &str, ts: i64) -> Vec<u8> {
-    format!("metis:relay:v1\n{method}\n{url}\n{ts}").into_bytes()
+/// What a `Metis-Auth` signature covers: the request line, the time and
+/// the body's hash (so a captured header can't carry another body).
+fn auth_message(method: &str, url: &str, ts: i64, body: &[u8]) -> Vec<u8> {
+    format!("metis:relay:v1\n{method}\n{url}\n{ts}\n{}", to_hex(&super::blob::sha256(body))).into_bytes()
 }
 
 // ----- client -------------------------------------------------------------
@@ -379,8 +414,12 @@ impl RelayCarrier {
     }
 
     fn auth(&self, method: &str, path_and_query: &str) -> String {
+        self.auth_body(method, path_and_query, b"")
+    }
+
+    fn auth_body(&self, method: &str, path_and_query: &str, body: &[u8]) -> String {
         let ts = chrono::Utc::now().timestamp();
-        let sig = self.keys.sign(&auth_message(method, path_and_query, ts));
+        let sig = self.keys.sign(&auth_message(method, path_and_query, ts, body));
         format!("{}.{}.{ts}.{}", to_hex(&self.me), self.keys.generation, to_b64(&sig))
     }
 
@@ -403,11 +442,12 @@ impl RelayCarrier {
     /// Allow a member on the relay, or remove them (leads only).
     pub fn set_access(&mut self, member: &IdentityId, role: &str) -> Result<()> {
         let (url, path) = self.url("access");
+        let body = json!({"member": to_hex(member), "role": role}).to_string();
         let mut resp = self
             .agent
             .post(&url)
-            .header("Metis-Auth", &self.auth("POST", &path))
-            .send(json!({"member": to_hex(member), "role": role}).to_string().as_bytes())
+            .header("Metis-Auth", &self.auth_body("POST", &path, body.as_bytes()))
+            .send(body.as_bytes())
             .context("reaching the relay")?;
         let status = resp.status().as_u16();
         let body = resp.body_mut().read_to_vec()?;
@@ -421,7 +461,7 @@ impl Carrier for RelayCarrier {
         let mut resp = self
             .agent
             .put(&url)
-            .header("Metis-Auth", &self.auth("PUT", &path))
+            .header("Metis-Auth", &self.auth_body("PUT", &path, &event.to_bytes()))
             .send(&event.to_bytes()[..])
             .context("reaching the relay")?;
         let status = resp.status().as_u16();
@@ -455,7 +495,7 @@ impl Carrier for RelayCarrier {
 
     fn put_blob(&mut self, id: &[u8; 32], ciphertext: &[u8]) -> Result<()> {
         let (url, path) = self.url(&format!("blobs/{}", to_hex(id)));
-        let mut resp = self.agent.put(&url).header("Metis-Auth", &self.auth("PUT", &path)).send(ciphertext).context("reaching the relay")?;
+        let mut resp = self.agent.put(&url).header("Metis-Auth", &self.auth_body("PUT", &path, ciphertext)).send(ciphertext).context("reaching the relay")?;
         let status = resp.status().as_u16();
         let body = resp.body_mut().read_to_vec()?;
         Self::check(status, &body, "a file")

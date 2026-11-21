@@ -101,6 +101,15 @@ pub fn build(eval: &Evaluation, events: &[Event]) -> TeamView {
     valid.dedup_by_key(|v| v.1);
     // Task definitions first, so a commitment or comment that claims an
     // earlier time than the task's publication (clocks differ) still finds it.
+    // A commitment, release or status claiming a time before the task was
+    // first published is backdated: it isn't applied (it can't take a task
+    // from whoever really committed first).
+    let mut published_at: HashMap<String, String> = HashMap::new();
+    for (ev, _, body) in &valid {
+        if let Body::TaskPublish { task, .. } | Body::TaskEdit { task, .. } = body {
+            published_at.entry(task.clone()).or_insert_with(|| ev.time.clone());
+        }
+    }
     for (_, _, body) in &valid {
         match body {
             Body::TaskPublish { task, def } | Body::TaskEdit { task, def } => {
@@ -129,6 +138,16 @@ pub fn build(eval: &Evaluation, events: &[Event]) -> TeamView {
     for (ev, id, body) in &valid {
         let author = ev.author.id();
         let mut applied = true;
+        let backdated = body.task().and_then(|t| published_at.get(t)).is_some_and(|p| ev.time < *p)
+            && matches!(body, Body::TaskCommit { .. } | Body::TaskRelease { .. } | Body::TaskStatusChange { .. });
+        if backdated {
+            if let Some(t) = body.task().and_then(|t| view.tasks.get_mut(t)) {
+                t.thread.push(*id);
+            }
+            view.feed.push(FeedEntry { id: *id, time: ev.time.clone(), author, kind: body.kind(), task: body.task().map(String::from), applied: false });
+            view.bodies.insert(*id, (*body).clone());
+            continue;
+        }
         match body {
             Body::TaskCommit { task } => {
                 applied = view.tasks.contains_key(task);

@@ -284,6 +284,21 @@ impl<'a> Session<'a> {
             }
         }
         let (eval, events) = self.evaluate(facts)?;
+        // Our own events from elsewhere (a restored backup, another
+        // computer): never reuse their sequence numbers, which would fork
+        // our log and get every later event refused.
+        if let Some(own) = events
+            .iter()
+            .filter(|e| e.author.id() == Some(self.me.id))
+            .max_by_key(|e| e.seq)
+            && own.seq > self.team.position.seq
+        {
+            self.store.conn.execute(
+                "UPDATE teams SET my_seq = ?2, my_tip = ?3 WHERE id = ?1",
+                rusqlite::params![self.team.id, own.seq as i64, &own.id()[..]],
+            )?;
+            self.team.position = super::LogPosition { seq: own.seq, tip: Some(own.id()) };
+        }
         for ev in &events {
             if let (Some(a), Some(Body::Identity { chain: Some(c), .. })) = (ev.author.id(), eval.events.get(&ev.id()).and_then(|e| e.body.as_ref())) {
                 out.join_chain_ids.insert(a, c.clone());
@@ -300,28 +315,40 @@ impl<'a> Session<'a> {
             .collect();
         out.view = view::build(&eval, &events);
         self.mirror(&out.view)?;
-        if self.team.role == "lead" && Self::needs_new_key(&eval, &events) {
+        if self.team.role == "lead" && Self::needs_new_key(&eval, &self.me.id) {
             self.new_epoch(facts, None)?;
         }
         Ok(out)
     }
 
-    /// Someone replaced their key after the latest team key was made: the
-    /// old key may be in a thief's hands, so a lead makes a new one, wrapped
-    /// to everyone's current keys (`docs/TEAMS.md` §2.2).
-    fn needs_new_key(eval: &Evaluation, events: &[Event]) -> bool {
-        let time_of = |pred: &dyn Fn(&Body) -> bool| {
-            events
-                .iter()
-                .filter(|ev| eval.status(&ev.id()) == Some(&Status::Valid))
-                .filter(|ev| eval.events.get(&ev.id()).and_then(|e| e.body.as_ref()).is_some_and(pred))
-                .map(|ev| ev.time.clone())
-                .max()
-        };
-        let rotated = time_of(&|b| matches!(b, Body::KeyRotate { .. }));
-        let max_epoch = eval.keys.iter().map(|k| k.epoch).max();
-        let keyed = time_of(&|b| matches!(b, Body::KeyEpoch { epoch, .. } if Some(*epoch) == max_epoch));
-        matches!((rotated, keyed), (Some(r), Some(k)) if r > k)
+    /// Someone in the team holds a key generation the current team key was
+    /// never wrapped to (they replaced their key: the old one may be in a
+    /// thief's hands), so a lead makes a new team key wrapped to everyone's
+    /// current keys (`docs/TEAMS.md` §2.2). Decided from the wraps, never
+    /// from claimed times.
+    fn needs_new_key(eval: &Evaluation, me: &IdentityId) -> bool {
+        let Some(current) = eval.current_key() else { return false };
+        let current_id = to_hex(&current.id());
+        let mut covered = std::collections::HashSet::new();
+        let mut wrapped_at_all = false;
+        for e in eval.events.values() {
+            if let (Status::Valid, Some(Body::KeyEpoch { key_id, wraps, .. })) = (&e.status, &e.body)
+                && *key_id == current_id
+            {
+                wrapped_at_all = true;
+                for w in wraps {
+                    covered.insert((w.to.clone(), w.r#gen));
+                }
+            }
+        }
+        if !wrapped_at_all {
+            return false;
+        }
+        eval.people.values().any(|p| {
+            p.id != *me
+                && matches!(p.role, Role::Lead | Role::Member)
+                && p.current().is_some_and(|est| !covered.contains(&(to_hex(&p.id), est.generation)))
+        })
     }
 
     /// Our unpublished events' bytes (to hand to a carrier in the background).
