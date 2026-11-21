@@ -42,6 +42,7 @@ pub fn migrate(conn: &Connection) -> Result<()> {
             contract_address TEXT NOT NULL DEFAULT '',
             my_seq INTEGER NOT NULL DEFAULT 0,
             my_tip BLOB,
+            config TEXT NOT NULL DEFAULT '{}',
             created_at TEXT NOT NULL
          );
          CREATE TABLE IF NOT EXISTS team_keys (
@@ -84,6 +85,13 @@ pub fn migrate(conn: &Connection) -> Result<()> {
             proposer BLOB NOT NULL,
             state TEXT NOT NULL,
             PRIMARY KEY (team_id, hash)
+         );
+         CREATE TABLE IF NOT EXISTS team_tasks (
+            team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+            task_uuid TEXT NOT NULL,
+            item_id INTEGER,
+            def TEXT NOT NULL,
+            PRIMARY KEY (team_id, task_uuid)
          );
          CREATE TABLE IF NOT EXISTS team_blobs (
             id BLOB PRIMARY KEY,
@@ -198,6 +206,18 @@ impl Store {
             "UPDATE teams SET policy = ?2, policy_hash = ?3 WHERE id = ?1",
             params![team, policy, &policy_hash[..]],
         )?;
+        Ok(())
+    }
+
+    /// Local settings of a team: its carrier, and until the team contract
+    /// is read, the leads and membership mode the invite named.
+    pub fn team_config(&self, team: Id) -> Result<Value> {
+        let text: String = self.conn.query_row("SELECT config FROM teams WHERE id = ?1", params![team], |r| r.get(0))?;
+        Ok(serde_json::from_str(&text).unwrap_or_else(|_| json!({})))
+    }
+
+    pub fn set_team_config(&mut self, team: Id, config: &Value) -> Result<()> {
+        self.conn.execute("UPDATE teams SET config = ?2 WHERE id = ?1", params![team, config.to_string()])?;
         Ok(())
     }
 
@@ -330,6 +350,28 @@ impl Store {
         Ok(())
     }
 
+    /// The task definition this device last synced (published or mirrored)
+    /// for each team task: tells a local edit from a remote one.
+    pub fn team_task_synced(&self, team: Id) -> Result<Vec<(String, Option<Id>, String)>> {
+        let mut st = self.conn.prepare("SELECT task_uuid, item_id, def FROM team_tasks WHERE team_id = ?1")?;
+        let v = st.query_map(params![team], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(v)
+    }
+
+    pub fn set_team_task_synced(&mut self, team: Id, uuid: &str, item: Option<Id>, def: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO team_tasks (team_id, task_uuid, item_id, def) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(team_id, task_uuid) DO UPDATE SET item_id = ?3, def = ?4",
+            params![team, uuid, item, def],
+        )?;
+        Ok(())
+    }
+
+    pub fn forget_team_task(&mut self, team: Id, uuid: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM team_tasks WHERE team_id = ?1 AND task_uuid = ?2", params![team, uuid])?;
+        Ok(())
+    }
+
     pub fn set_item_team_uuid(&mut self, item: Id, uuid: Option<&str>) -> Result<()> {
         self.conn.execute("UPDATE items SET team_uuid = ?2 WHERE id = ?1", params![item, uuid])?;
         Ok(())
@@ -369,11 +411,11 @@ pub fn backup_json(conn: &Connection) -> Result<Value> {
     };
     Ok(json!({
         "identity": identity,
-        "teams": rows("SELECT id, uuid, project_id, name, role, policy, policy_hash, network, contract_address, my_seq, my_tip, created_at FROM teams", &|r| Ok(json!({
+        "teams": rows("SELECT id, uuid, project_id, name, role, policy, policy_hash, network, contract_address, my_seq, my_tip, created_at, config FROM teams", &|r| Ok(json!({
             "id": r.get::<_, i64>(0)?, "uuid": r.get::<_, String>(1)?, "project_id": r.get::<_, Option<i64>>(2)?,
             "name": r.get::<_, String>(3)?, "role": r.get::<_, String>(4)?, "policy": b64(r, 5)?, "policy_hash": b64(r, 6)?,
             "network": r.get::<_, String>(7)?, "contract_address": r.get::<_, String>(8)?, "my_seq": r.get::<_, i64>(9)?,
-            "my_tip": b64(r, 10)?, "created_at": r.get::<_, String>(11)?,
+            "my_tip": b64(r, 10)?, "created_at": r.get::<_, String>(11)?, "config": r.get::<_, String>(12)?,
         })))?,
         "keys": rows("SELECT team_id, epoch, key FROM team_keys", &|r| Ok(json!({
             "team_id": r.get::<_, i64>(0)?, "epoch": r.get::<_, i64>(1)?, "key": b64(r, 2)?,
@@ -385,6 +427,10 @@ pub fn backup_json(conn: &Connection) -> Result<Value> {
             "team_id": r.get::<_, i64>(0)?, "raw": b64(r, 1)?, "read": r.get::<_, bool>(2)?,
             "anchored_block": r.get::<_, Option<i64>>(3)?, "anchored_time_ms": r.get::<_, Option<i64>>(4)?,
             "received_at": r.get::<_, String>(5)?,
+        })))?,
+        "tasks": rows("SELECT team_id, task_uuid, item_id, def FROM team_tasks", &|r| Ok(json!({
+            "team_id": r.get::<_, i64>(0)?, "task_uuid": r.get::<_, String>(1)?, "item_id": r.get::<_, Option<i64>>(2)?,
+            "def": r.get::<_, String>(3)?,
         })))?,
         "proposals": rows("SELECT team_id, hash, what, bytes, proposer, state FROM team_proposals", &|r| Ok(json!({
             "team_id": r.get::<_, i64>(0)?, "hash": b64(r, 1)?, "what": r.get::<_, String>(2)?, "bytes": b64(r, 3)?,
@@ -398,7 +444,7 @@ pub fn backup_json(conn: &Connection) -> Result<Value> {
 pub fn restore_json(tx: &Transaction<'_>, v: &Value) -> Result<()> {
     tx.execute_batch(
         "DELETE FROM team_blobs; DELETE FROM team_proposals; DELETE FROM team_events; DELETE FROM team_invites;
-         DELETE FROM team_keys; DELETE FROM teams; DELETE FROM team_identity;",
+         DELETE FROM team_tasks; DELETE FROM team_keys; DELETE FROM teams; DELETE FROM team_identity;",
     )?;
     let arr = |k: &str| v.get(k).and_then(Value::as_array).cloned().unwrap_or_default();
     let s = |x: &Value, k: &str| x.get(k).and_then(Value::as_str).map(String::from);
@@ -415,14 +461,15 @@ pub fn restore_json(tx: &Transaction<'_>, v: &Value) -> Result<()> {
     }
     for t in arr("teams") {
         tx.execute(
-            "INSERT INTO teams (id, uuid, project_id, name, role, policy, policy_hash, network, contract_address, my_seq, my_tip, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            "INSERT INTO teams (id, uuid, project_id, name, role, policy, policy_hash, network, contract_address, my_seq, my_tip, created_at, config)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 i(&t, "id"), s(&t, "uuid").context("team without uuid")?, i(&t, "project_id"),
                 s(&t, "name").unwrap_or_default(), s(&t, "role").unwrap_or_else(|| "member".into()),
                 blob(&t, "policy")?, blob(&t, "policy_hash")?, s(&t, "network").unwrap_or_default(),
                 s(&t, "contract_address").unwrap_or_default(), i(&t, "my_seq").unwrap_or(0), blob(&t, "my_tip")?,
-                s(&t, "created_at").unwrap_or_else(now_string)
+                s(&t, "created_at").unwrap_or_else(now_string),
+                s(&t, "config").unwrap_or_else(|| "{}".into())
             ],
         )?;
     }
@@ -459,6 +506,12 @@ pub fn restore_json(tx: &Transaction<'_>, v: &Value) -> Result<()> {
                 e.get("read").and_then(Value::as_bool).unwrap_or(false), i(&e, "anchored_block"), i(&e, "anchored_time_ms"),
                 s(&e, "received_at").unwrap_or_else(now_string)
             ],
+        )?;
+    }
+    for t in arr("tasks") {
+        tx.execute(
+            "INSERT OR IGNORE INTO team_tasks (team_id, task_uuid, item_id, def) VALUES (?1, ?2, ?3, ?4)",
+            params![i(&t, "team_id"), s(&t, "task_uuid"), i(&t, "item_id"), s(&t, "def").unwrap_or_default()],
         )?;
     }
     for p in arr("proposals") {

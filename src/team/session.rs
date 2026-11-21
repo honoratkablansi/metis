@@ -32,13 +32,15 @@ pub struct Invite {
     pub contract: String,
     /// Where the team's events travel (`{"folder": "…"}` or `{"relay": "…"}`).
     pub carrier: Value,
+    /// The leads' identity ids (hex), until the team contract is read.
+    pub leads: Vec<String>,
 }
 
 impl Invite {
     pub fn to_json(&self) -> Value {
         json!({"format": "metis.team-invite.v1", "team": self.team, "name": self.name,
                "secret": to_hex(&self.secret), "network": self.network, "contract": self.contract,
-               "carrier": self.carrier})
+               "carrier": self.carrier, "leads": self.leads})
     }
 
     pub fn from_json(v: &Value) -> Result<Self> {
@@ -53,18 +55,58 @@ impl Invite {
             network: s("network").unwrap_or_default(),
             contract: s("contract").unwrap_or_default(),
             carrier: v.get("carrier").cloned().unwrap_or(Value::Null),
+            leads: v
+                .get("leads")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_default(),
         })
     }
 }
 
+/// The team's facts as this device knows them without the chain: the leads
+/// and membership mode from its config (set at creation or from the invite).
+/// Once the team contract exists, its state replaces this (T1).
+pub fn local_facts(store: &Store, team: &TeamRow) -> Result<Facts> {
+    let config = store.team_config(team.id)?;
+    let leads = config
+        .get("leads")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|x| x.as_str()).filter_map(|h| from_hex_n::<32>(h).ok()).collect())
+        .unwrap_or_default();
+    let membership = match config.get("membership").and_then(Value::as_str) {
+        Some("chain") => super::verify::Membership::Chain,
+        Some("anonymous") => super::verify::Membership::Anonymous,
+        _ => super::verify::Membership::Roster,
+    };
+    Ok(Facts {
+        team: team.uuid.clone(),
+        leads,
+        membership,
+        chain_members: Default::default(),
+        anon_anchored: Default::default(),
+    })
+}
+
+/// The carrier a team's config names.
+pub fn carrier_for(store: &Store, team: &TeamRow) -> Result<Box<dyn Carrier>> {
+    let config = store.team_config(team.id)?;
+    let carrier = config.get("carrier").cloned().unwrap_or(Value::Null);
+    if let Some(folder) = carrier.get("folder").and_then(Value::as_str) {
+        return Ok(Box::new(super::carrier::FolderCarrier::new(std::path::Path::new(folder), &team.uuid)?));
+    }
+    bail!("this team has no carrier set up (shared folder or relay)")
+}
+
 /// Create a team as its first lead: the team row, the first team key, and our
 /// identity event. Returns the team's database id.
-pub fn create_team(store: &mut Store, me: &Identity, my_name: &str, project: Id, name: &str) -> Result<Id> {
+pub fn create_team(store: &mut Store, me: &Identity, my_name: &str, project: Id, name: &str, carrier: Value) -> Result<Id> {
     if store.team_of_project(project)?.is_some() {
         bail!("this project is already a team project");
     }
     let uuid = uuid::Uuid::new_v4().to_string();
     let team = store.add_team(&uuid, Some(project), name, "lead")?;
+    store.set_team_config(team, &json!({"leads": [to_hex(&me.id)], "membership": "roster", "carrier": carrier}))?;
     let key = TeamKey::generate(0)?;
     store.add_team_key(team, &key)?;
     let mut s = Session::open(store, team, me)?;
@@ -75,6 +117,7 @@ pub fn create_team(store: &mut Store, me: &Identity, my_name: &str, project: Id,
 /// Make an invite for a team we lead.
 pub fn invite(store: &mut Store, team: Id, carrier: Value) -> Result<Invite> {
     let row = store.team(team)?.context("no such team")?;
+    let config = store.team_config(team)?;
     let secret = InviteSecret::generate()?;
     store.add_team_invite(team, &secret)?;
     Ok(Invite {
@@ -84,6 +127,11 @@ pub fn invite(store: &mut Store, team: Id, carrier: Value) -> Result<Invite> {
         network: row.network,
         contract: row.contract_address,
         carrier,
+        leads: config
+            .get("leads")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            .unwrap_or_default(),
     })
 }
 
@@ -96,6 +144,7 @@ pub fn join(store: &mut Store, me: &Identity, my_name: &str, invite: &Invite) ->
     let project = store.add_project(&invite.name, "", "blue")?;
     let team = store.add_team(&invite.team, Some(project), &invite.name, "member")?;
     store.set_team_chain(team, &invite.network, &invite.contract)?;
+    store.set_team_config(team, &json!({"leads": invite.leads, "membership": "roster", "carrier": invite.carrier}))?;
     let secret = InviteSecret(invite.secret);
     store.add_team_invite(team, &secret)?;
     let mut s = Session::open(store, team, me)?;
@@ -188,9 +237,29 @@ impl<'a> Session<'a> {
 
     /// Send what we appended, then pull, evaluate and mirror tasks.
     pub fn sync(&mut self, carrier: &mut dyn Carrier, facts: &Facts) -> Result<Synced> {
+        self.prepare(facts)?;
         self.flush(carrier)?;
+        let raws = carrier.fetch_new()?;
+        self.ingest(raws, facts)
+    }
+
+    /// Before talking to the carrier: a lead's local task edits become
+    /// events, so they leave in this sync.
+    pub fn prepare(&mut self, facts: &Facts) -> Result<()> {
+        if self.team.role == "lead" {
+            let (eval, events) = self.evaluate(facts)?;
+            let view = view::build(&eval, &events);
+            self.publish_local_changes(&view)?;
+        }
+        Ok(())
+    }
+
+    /// Store what a carrier returned, evaluate, and mirror tasks. (The app
+    /// runs [`Session::prepare`] and this on the UI thread, the carrier in
+    /// the background between them.)
+    pub fn ingest(&mut self, raws: Vec<Vec<u8>>, facts: &Facts) -> Result<Synced> {
         let mut out = Synced::default();
-        for raw in carrier.fetch_new()? {
+        for raw in raws {
             match Event::from_bytes(&raw) {
                 Ok(ev) if ev.team == self.team.uuid => {
                     if self.store.add_team_event(self.team.id, &ev)? {
@@ -213,6 +282,77 @@ impl<'a> Session<'a> {
         out.view = view::build(&eval, &events);
         self.mirror(&out.view)?;
         Ok(out)
+    }
+
+    /// Our unpublished events' bytes (to hand to a carrier in the background).
+    pub fn outgoing(&self) -> Result<Vec<Vec<u8>>> {
+        self.store.unpublished_team_events(self.team.id)
+    }
+
+    pub fn mark_published(&mut self, raws: &[Vec<u8>]) -> Result<()> {
+        for raw in raws {
+            self.store.mark_team_event_published(&super::crypto::hash("event", &[raw]))?;
+        }
+        Ok(())
+    }
+
+    /// A lead's local edits to the team project's tasks become events: new
+    /// tasks are published, changed ones edited, deleted ones removed.
+    ///
+    /// Only what changed *here* since the last sync is published (compared
+    /// with the definition this device last synced), so a co-lead's newer
+    /// edit isn't overwritten by our older copy, and a task we haven't
+    /// mirrored yet isn't taken for a deleted one.
+    pub fn publish_local_changes(&mut self, _view: &TeamView) -> Result<usize> {
+        let Some(project) = self.team.project_id else { return Ok(0) };
+        let mut n = 0;
+        let synced: std::collections::HashMap<String, (Option<Id>, String)> = self
+            .store
+            .team_task_synced(self.team.id)?
+            .into_iter()
+            .map(|(u, i, d)| (u, (i, d)))
+            .collect();
+        let items: Vec<Id> = self.store.items.iter().filter(|i| i.project_id == project).map(|i| i.id).collect();
+        for id in items {
+            match self.store.item_team_uuid(id)? {
+                None => {
+                    self.publish_task(id)?;
+                    n += 1;
+                }
+                Some(uuid) => {
+                    let def = self.task_def(id)?;
+                    let json = serde_json::to_string(&def)?;
+                    if synced.get(&uuid).is_none_or(|(_, d)| *d != json) {
+                        self.append(&Body::TaskEdit { task: uuid.clone(), def }, None)?;
+                        self.store.set_team_task_synced(self.team.id, &uuid, Some(id), &json)?;
+                        n += 1;
+                    }
+                }
+            }
+        }
+        for (uuid, (item, _)) in synced {
+            let gone = item.is_none_or(|i| self.store.item(i).is_none_or(|it| it.project_id != project));
+            if gone {
+                self.append(&Body::TaskRemove { task: uuid.clone() }, None)?;
+                self.store.forget_team_task(self.team.id, &uuid)?;
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
+    fn task_def(&self, item: Id) -> Result<TaskDef> {
+        let it = self.store.item(item).context("no such task")?;
+        Ok(TaskDef {
+            title: it.content.clone(),
+            description: it.description.clone(),
+            priority: it.priority,
+            due: it.due.map(|d| d.format("%Y-%m-%d").to_string()),
+            deadline: it.deadline.map(|d| d.format("%Y-%m-%d").to_string()),
+            labels: it.labels.iter().filter_map(|l| self.store.label(*l)).map(|l| l.name.clone()).collect(),
+            section: it.section_id.and_then(|s| self.store.section(s)).map(|s| s.name.clone()),
+            parent: it.parent_id.and_then(|p| self.store.item_team_uuid(p).ok().flatten()),
+        })
     }
 
     /// Publish our events the carrier hasn't taken yet. They're marked in
@@ -282,7 +422,12 @@ impl<'a> Session<'a> {
 
     /// Publish (or re-publish) a local task of the team project.
     pub fn publish_task(&mut self, item: Id) -> Result<String> {
-        let it = self.store.item(item).context("no such task")?.clone();
+        // Parents first, so a sub-task can name its parent's id.
+        if let Some(parent) = self.store.item(item).context("no such task")?.parent_id
+            && self.store.item_team_uuid(parent)?.is_none()
+        {
+            self.publish_task(parent)?;
+        }
         let uuid = match self.store.item_team_uuid(item)? {
             Some(u) => u,
             None => {
@@ -291,17 +436,10 @@ impl<'a> Session<'a> {
                 u
             }
         };
-        let def = TaskDef {
-            title: it.content.clone(),
-            description: it.description.clone(),
-            priority: it.priority,
-            due: it.due.map(|d| d.format("%Y-%m-%d").to_string()),
-            deadline: it.deadline.map(|d| d.format("%Y-%m-%d").to_string()),
-            labels: it.labels.iter().filter_map(|l| self.store.label(*l)).map(|l| l.name.clone()).collect(),
-            section: it.section_id.and_then(|s| self.store.section(s)).map(|s| s.name.clone()),
-            parent: it.parent_id.and_then(|p| self.store.item_team_uuid(p).ok().flatten()),
-        };
+        let def = self.task_def(item)?;
+        let json = serde_json::to_string(&def)?;
         self.append(&Body::TaskPublish { task: uuid.clone(), def }, None)?;
+        self.store.set_team_task_synced(self.team.id, &uuid, Some(item), &json)?;
         Ok(uuid)
     }
 
@@ -336,14 +474,23 @@ impl<'a> Session<'a> {
     /// are left alone.
     fn mirror(&mut self, view: &TeamView) -> Result<()> {
         let Some(project) = self.team.project_id else { return Ok(()) };
+        let synced: std::collections::HashMap<String, String> = self
+            .store
+            .team_task_synced(self.team.id)?
+            .into_iter()
+            .map(|(u, _, d)| (u, d))
+            .collect();
         for t in view.tasks.values() {
             let existing = self.store.item_by_team_uuid(&t.uuid)?;
             if t.removed {
                 if let Some(id) = existing {
                     self.store.delete_item(id)?;
                 }
+                self.store.forget_team_task(self.team.id, &t.uuid)?;
                 continue;
             }
+            let def_json = serde_json::to_string(&t.def)?;
+            let unchanged = existing.is_some() && synced.get(&t.uuid) == Some(&def_json);
             let section = match &t.def.section {
                 Some(name) => {
                     let found = self.store.sections_of(project).iter().find(|s| &s.name == name).map(|s| s.id);
@@ -383,13 +530,13 @@ impl<'a> Session<'a> {
             };
             let mut item = self.store.item(id).context("mirrored task vanished")?.clone();
             let parent = t.def.parent.as_deref().and_then(|p| self.store.item_by_team_uuid(p).ok().flatten());
-            let changed = item.content != t.def.title
+            let changed = !unchanged && (item.content != t.def.title
                 || item.description != t.def.description
                 || item.priority != t.def.priority
                 || item.due != date(&t.def.due)
                 || item.deadline != date(&t.def.deadline)
                 || item.section_id != section
-                || item.labels != labels;
+                || item.labels != labels);
             if changed {
                 item.content = t.def.title.clone();
                 item.description = t.def.description.clone();
@@ -405,9 +552,10 @@ impl<'a> Session<'a> {
                 self.store.reload()?;
             }
             let done = t.status == Some(TaskStatus::Done);
-            if item.checked != done {
+            if item.checked != done && t.status.is_some() {
                 self.store.set_checked(id, done)?;
             }
+            self.store.set_team_task_synced(self.team.id, &t.uuid, Some(id), &def_json)?;
         }
         Ok(())
     }
@@ -445,7 +593,8 @@ mod tests {
         // The lead makes a team project with one task.
         let (mut ls, lead) = person(1);
         let project = ls.add_project("Launch", "", "blue").unwrap();
-        let team = create_team(&mut ls, &lead, "Lea", project, "Launch").unwrap();
+        let carrier_json = json!({"folder": shared.display().to_string()});
+        let team = create_team(&mut ls, &lead, "Lea", project, "Launch", carrier_json.clone()).unwrap();
         let uuid = ls.team(team).unwrap().unwrap().uuid;
         let facts = Facts {
             team: uuid.clone(),
@@ -458,7 +607,6 @@ mod tests {
         let task = ls
             .add_item(NewItem { project_id: project, section_id: Some(section), parent_id: None, content: "Write spec", priority: 2, due: None, due_time: None, labels: &[], at_start: false })
             .unwrap();
-        let carrier_json = json!({"folder": shared.display().to_string()});
         let inv = invite(&mut ls, team, carrier_json).unwrap();
         let inv = Invite::from_json(&inv.to_json()).unwrap();
         let task_uuid;
@@ -537,4 +685,69 @@ mod tests {
         }
         std::fs::remove_dir_all(shared).unwrap();
     }
+
+    #[test]
+    fn lead_edits_reach_members_and_co_leads_dont_clobber_each_other() {
+        let shared = std::env::temp_dir().join(format!("metis-colead-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&shared).unwrap();
+        let carrier_json = json!({"folder": shared.display().to_string()});
+
+        let (mut a_store, a) = person(1);
+        let project = a_store.add_project("Launch", "", "blue").unwrap();
+        let team = create_team(&mut a_store, &a, "Ann", project, "Launch", carrier_json.clone()).unwrap();
+        let uuid = a_store.team(team).unwrap().unwrap().uuid;
+        // Co-lead B joins; both are leads in the facts.
+        let (mut b_store, b) = person(5);
+        let inv = invite(&mut a_store, team, carrier_json.clone()).unwrap();
+        let b_team = join(&mut b_store, &b, "Ben", &inv).unwrap();
+        b_store.conn.execute("UPDATE teams SET role = 'lead' WHERE id = ?1", rusqlite::params![b_team]).unwrap();
+        let facts = Facts {
+            team: uuid.clone(),
+            leads: BTreeSet::from([a.id, b.id]),
+            membership: Membership::Roster,
+            chain_members: BTreeSet::new(),
+            anon_anchored: BTreeSet::new(),
+        };
+        let mut ac = FolderCarrier::new(&shared, &uuid).unwrap();
+        let mut bc = FolderCarrier::new(&shared, &uuid).unwrap();
+        let sync_a = |st: &mut Store, c: &mut FolderCarrier| Session::open(st, team, &a).unwrap().sync(c, &facts).unwrap();
+        let sync_b = |st: &mut Store, c: &mut FolderCarrier| Session::open(st, b_team, &b).unwrap().sync(c, &facts).unwrap();
+
+        // A adds a task locally: published automatically on sync.
+        let item = a_store
+            .add_item(NewItem { project_id: project, section_id: None, parent_id: None, content: "Plan", priority: 4, due: None, due_time: None, labels: &[], at_start: false })
+            .unwrap();
+        sync_a(&mut a_store, &mut ac);
+        sync_b(&mut b_store, &mut bc); // publishes B's join request
+        sync_a(&mut a_store, &mut ac);
+        // B gets the key (A accepts B), then syncs: the task is mirrored, not removed.
+        Session::open(&mut a_store, team, &a).unwrap().accept(&facts, &b.id, "Ben").unwrap();
+        sync_a(&mut a_store, &mut ac);
+        let out = sync_b(&mut b_store, &mut bc);
+        let task = a_store.item_team_uuid(item).unwrap().unwrap();
+        assert!(!out.view.tasks[&task].removed);
+        let b_item = b_store.item_by_team_uuid(&task).unwrap().expect("mirrored on B");
+        let out = sync_b(&mut b_store, &mut bc);
+        assert!(!out.view.tasks[&task].removed, "B's second sync doesn't delete it either");
+
+        // B renames it. A, who hasn't touched it, takes B's edit.
+        let mut it = b_store.item(b_item).unwrap().clone();
+        it.content = "Plan v2".into();
+        b_store.update_item(&it).unwrap();
+        sync_b(&mut b_store, &mut bc);
+        let out = sync_a(&mut a_store, &mut ac);
+        assert_eq!(out.view.tasks[&task].def.title, "Plan v2");
+        assert_eq!(a_store.item(item).unwrap().content, "Plan v2");
+        let out = sync_a(&mut a_store, &mut ac);
+        assert_eq!(out.view.tasks[&task].def.title, "Plan v2", "A's older copy didn't overwrite it");
+
+        // A deletes it: removed for B too.
+        a_store.delete_item(item).unwrap();
+        sync_a(&mut a_store, &mut ac);
+        let out = sync_b(&mut b_store, &mut bc);
+        assert!(out.view.tasks[&task].removed);
+        assert_eq!(b_store.item_by_team_uuid(&task).unwrap(), None);
+        std::fs::remove_dir_all(shared).unwrap();
+    }
+
 }
