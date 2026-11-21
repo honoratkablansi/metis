@@ -243,14 +243,31 @@ impl NativeNotary {
         )
     }
 
-    /// Deploy a team contract and wait until the indexer knows it.
+    /// Deploy a team contract in stages, one transaction (and one sync) at
+    /// a time, until it is final. Returns its address.
     pub fn team_deploy(&self, genesis: &crate::team::program::TeamGenesis) -> Result<String, NotaryError> {
         let _one_at_a_time = lock(&self.sending);
-        self.send(
-            "team deploy",
-            |s, hooks| native::team_deploy_synced(s, &self.endpoints, genesis, hooks).map(|d| d.address),
-            |_| {},
+        native::team_deploy_stages(
+            None,
+            |at| {
+                self.send(
+                    "team deploy",
+                    |s, hooks| native::team_deploy_synced(s, &self.endpoints, genesis, at, hooks),
+                    |_| {},
+                )
+            },
+            || {
+                native_error(anyhow::anyhow!(
+                    "the team deploy took more than {} transactions",
+                    native::MAX_TEAM_DEPLOY_STAGES
+                ))
+            },
         )
+        .map(|d| {
+            let txs: Vec<&str> = d.stages.iter().map(|l| l.tx_hash.as_str()).collect();
+            log::info!("team deploy: {} is final after {} transaction(s): {}", d.address, txs.len(), txs.join(", "));
+            d.address
+        })
     }
 
     /// Call a team contract and wait for its block. Returns the tx hash,

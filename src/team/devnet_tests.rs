@@ -7,7 +7,7 @@
 //!   cargo test --release --bin metis devnet_team_contract -- --ignored --nocapture
 //! ```
 //!
-//! Uses the devnet's pre-funded wallet with seed 00…03 (override with
+//! Uses the devnet's pre-funded wallet with seed 00…02 (override with
 //! `METIS_DEVNET_SEED`), node `ws://127.0.0.1:19944` (`NODE_URL`) and
 //! indexer `http://127.0.0.1:18088/api/v4/graphql` (`INDEXER_URL`).
 
@@ -21,7 +21,7 @@ use crate::team::program::{Action, TeamGenesis};
 
 fn config() -> Config {
     let seed = std::env::var("METIS_DEVNET_SEED")
-        .unwrap_or_else(|_| "0000000000000000000000000000000000000000000000000000000000000003".into());
+        .unwrap_or_else(|_| "0000000000000000000000000000000000000000000000000000000000000002".into());
     Config {
         endpoints: Endpoints {
             network_id: "undeployed".into(),
@@ -70,6 +70,54 @@ fn settle(cfg: &Config, address: &str, ok: impl Fn(&TeamState) -> bool) -> Resul
     anyhow::bail!("the contract state didn't change as expected")
 }
 
+/// The staged deploy (`program::first_stage`), checked on the chain: every
+/// stage landed, the contract ends final (all 15 compiled operations, an
+/// empty maintenance committee with threshold 1), and a maintenance update
+/// after the end, signed with the deploy's maintenance key, is refused.
+fn deploy_final(cfg: &Config, genesis: &TeamGenesis) -> Result<(String, [u8; 32])> {
+    use crate::team::program::{self, Circuit, TeamContractStatus};
+    let deployed = native::team_deploy(cfg, genesis, say)?;
+    let address = deployed.address.clone();
+    for (i, l) in deployed.stages.iter().enumerate() {
+        eprintln!(
+            "   stage {i}: tx {} in block {}, {}, fee {} SPECK (indexer: {})",
+            l.tx_hash,
+            l.block_height,
+            l.status,
+            l.fee,
+            l.fee_reported.as_deref().unwrap_or("?")
+        );
+    }
+    assert!(deployed.stages.iter().all(|l| l.status == "SUCCESS"));
+    let cs = crate::native::tx::decode_contract_state(&native::wait_for_contract(&cfg.endpoints, &address)?)?;
+    let auth = &cs.maintenance_authority;
+    assert!(auth.committee.is_empty(), "the maintenance committee is empty");
+    assert_eq!(auth.threshold, 1, "and an update needs a signature from it");
+    assert_eq!(auth.counter as usize, deployed.stages.len() - 1, "one counter step per maintenance update");
+    assert_eq!(program::team_contract_status(&cs)?, TeamContractStatus::Final);
+    assert_eq!(cs.operations.iter().count(), Circuit::ALL.len());
+    for c in Circuit::ALL {
+        program::team_operation(&cs, c)?;
+    }
+    eprintln!(
+        "   final: committee {:?}, threshold {}, counter {}, {} operations",
+        auth.committee,
+        auth.threshold,
+        auth.counter,
+        cs.operations.iter().count()
+    );
+    let after = native::team_maintenance_after_end(cfg, genesis, &address, say);
+    let refused = format!("{:#}", after.expect_err("a maintenance update after the end must be refused"));
+    eprintln!("   a maintenance update after the end is refused: {refused}");
+    // midnight-node's code for `MalformedTransaction::KeyNotInCommittee`
+    // (`ledger/src/ledger_9/types.rs`): the old key is in no committee.
+    assert!(refused.contains("Custom error: 134"), "refused by the node as KeyNotInCommittee");
+    let again = crate::native::tx::decode_contract_state(&native::wait_for_contract(&cfg.endpoints, &address)?)?;
+    assert!(again.maintenance_authority == cs.maintenance_authority, "and changed nothing");
+    let addr = crate::notary::from_hex32(&address)?;
+    Ok((address, addr))
+}
+
 #[test]
 #[ignore]
 fn devnet_team_contract() -> Result<()> {
@@ -90,13 +138,11 @@ fn devnet_team_contract() -> Result<()> {
     };
 
     eprintln!("1. deploy");
-    let deployed = native::team_deploy(&cfg, &genesis, say)?;
-    let address = deployed.address.clone();
-    let addr = crate::notary::from_hex32(&address)?;
+    let (address, addr) = deploy_final(&cfg, &genesis)?;
     let s = state(&cfg, &address)?;
     assert_eq!(s.policy, [0x11; 32]);
     assert!(s.is_lead(&a) && s.lead_count() == 1);
-    eprintln!("   deployed at {address} (block {})", deployed.landed.block_height);
+    eprintln!("   deployed at {address}");
 
     eprintln!("2. A proposes B as a co-lead and adopts");
     let add_b = Proposal::add_lead(b, next_commitment(&sb_next), [0xbb; 32], [1; 32]);
@@ -218,8 +264,7 @@ fn devnet_team_session() -> Result<()> {
         notice_secs: policy.notice_secs(),
         anon_daily_limit: 0,
     };
-    let address = native::team_deploy(&cfg, &genesis, say)?.address;
-    let addr = crate::notary::from_hex32(&address)?;
+    let (address, addr) = deploy_final(&cfg, &genesis)?;
     ls.set_team_chain(team, "undeployed", &address)?;
     ls.set_team_policy(team, &policy.to_bytes(), &policy.hash())?;
     let st = state(&cfg, &address)?;
@@ -325,13 +370,11 @@ fn devnet_team_anon() -> Result<()> {
     };
 
     eprintln!("1. deploy with an anonymous daily limit of 2");
-    let deployed = native::team_deploy(&cfg, &genesis, say)?;
-    let address = deployed.address.clone();
-    let addr = crate::notary::from_hex32(&address)?;
+    let (address, addr) = deploy_final(&cfg, &genesis)?;
     let s = state(&cfg, &address)?;
     assert_eq!(s.anon_limit, 2);
     assert_eq!(s.anon_size, 0);
-    eprintln!("   deployed at {address} (block {})", deployed.landed.block_height);
+    eprintln!("   deployed at {address}");
 
     eprintln!("2. the lead adds two anonymous members");
     for leaf in [anon_leaf(&n1), anon_leaf(&n2)] {

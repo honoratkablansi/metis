@@ -433,10 +433,12 @@ mod devnet {
         let deployed = native::team_deploy(&payer, &genesis, say)?;
         let address = deployed.address.clone();
         let addr = crate::notary::from_hex32(&address)?;
-        eprintln!(
-            "   deployed at {address} (tx {}, block {})",
-            deployed.landed.tx_hash, deployed.landed.block_height
-        );
+        for landed in &deployed.stages {
+            eprintln!(
+                "   deployed at {address}: tx {}, block {}",
+                landed.tx_hash, landed.block_height
+            );
+        }
 
         eprintln!("2. the member builds and proves anchor_batch(root), unpaid");
         let root = crate::team::anchor::root(&[[4; 32], [5; 32], [6; 32]])?;

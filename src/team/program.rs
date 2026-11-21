@@ -20,11 +20,17 @@ use anyhow::{Result, anyhow, bail, ensure};
 use midnight_base_crypto::fab::AlignedValue;
 use midnight_base_crypto::time::Timestamp;
 use midnight_coin_structure::contract::ContractAddress;
-use midnight_ledger_v9::structure::LedgerParameters;
+use midnight_base_crypto::cost_model::FixedPoint;
+use midnight_base_crypto::schnorr::SigningKey as MaintenanceKey;
+use midnight_ledger_v9::structure::{
+    ContractOperationVersionedVerifierKey, LedgerParameters, MaintenanceUpdate, Signature,
+    SingleUpdate, Transaction,
+};
 use midnight_onchain_runtime::ops::{Key, Op};
 use midnight_onchain_runtime::result_mode::ResultModeVerify;
 use midnight_onchain_runtime::state::{
-    AlignedValueChecked, ContractMaintenanceAuthority, ContractOperation, ContractState, StateValue,
+    AlignedValueChecked, ContractMaintenanceAuthority, ContractMaintenanceVerifyingKey,
+    ContractOperation, ContractState, EntryPointBuf, StateValue,
 };
 use midnight_serialize::tagged_deserialize;
 use midnight_storage::arena::Sp;
@@ -1081,10 +1087,12 @@ pub fn team_initial_state(g: &TeamGenesis) -> Result<StateValue<Db>> {
     ))
 }
 
-/// The team contract as Metis deploys it: the initial state, the 15
+/// The team contract as it ends up on the chain: the initial state, the 15
 /// operations with their compiled-in ZKIR v3 verifier keys, and an empty
 /// maintenance authority, so that, like the notary, nobody can ever change
-/// its rules (only the leads, through its own circuits).
+/// its rules (only the leads, through its own circuits). It doesn't fit in
+/// one devnet block, so it gets there in stages ([`first_stage`],
+/// [`next_stage`]).
 pub fn team_contract(g: &TeamGenesis) -> Result<ContractState<Db>> {
     team_contract_with(g, &deployed_circuits(g))
 }
@@ -1092,60 +1100,353 @@ pub fn team_contract(g: &TeamGenesis) -> Result<ContractState<Db>> {
 /// [`team_contract`] with a given set of operations (the fixture scenario
 /// uses every circuit in one contract).
 pub fn team_contract_with(g: &TeamGenesis, circuits: &[Circuit]) -> Result<ContractState<Db>> {
-    let mut operations = midnight_storage::storage::HashMap::new();
-    for c in circuits.iter().copied() {
-        operations = operations.insert(
-            midnight_onchain_runtime::state::EntryPointBuf(c.name().as_bytes().to_vec()),
-            ContractOperation::new(Some(c.verifier_key()?), None),
-        );
-    }
     Ok(ContractState::new(
         team_initial_state(g)?,
-        operations,
+        operations(circuits)?,
         ContractMaintenanceAuthority::new(),
     ))
 }
 
-/// The operations a team's contract gets. All 15 don't fit in a devnet
-/// block (2026-11-21: "would exhaust the block limits"), and the
-/// membership mode is fixed at creation, so a team gets only the circuits
-/// its mode uses: an anonymous team (daily limit above 0) the four
-/// anonymous ones instead of the three on-chain member ones.
-pub fn deployed_circuits(g: &TeamGenesis) -> Vec<Circuit> {
-    let anon = g.anon_daily_limit > 0;
-    Circuit::ALL
-        .into_iter()
-        .filter(|c| {
-            let member = matches!(c, Circuit::AddMember | Circuit::RemoveMember | Circuit::RotateMember);
-            let anonymous = matches!(c, Circuit::AddAnonMember | Circuit::RemoveAnonMember | Circuit::SetAnonLimit | Circuit::AnchorAnon);
-            if anon { !member } else { !anonymous }
-        })
-        .collect()
+fn entry_point(c: Circuit) -> EntryPointBuf {
+    EntryPointBuf(c.name().as_bytes().to_vec())
 }
 
-/// A deploy of a new team contract (random nonce), fees unpaid, and its
-/// address.
-pub fn deploy(
+/// The operation of `c` exactly as Metis deploys it: the compiled ZKIR v3
+/// verifier key, no older key, no IR.
+fn compiled(c: Circuit) -> Result<ContractOperation> {
+    Ok(ContractOperation::new(Some(c.verifier_key()?), None))
+}
+
+fn operations(
+    circuits: &[Circuit],
+) -> Result<midnight_storage::storage::HashMap<EntryPointBuf, ContractOperation>> {
+    let mut operations = midnight_storage::storage::HashMap::new();
+    for c in circuits.iter().copied() {
+        operations = operations.insert(entry_point(c), compiled(c)?);
+    }
+    Ok(operations)
+}
+
+/// The operations a team's contract gets: all 15, whatever its membership
+/// mode, so anonymous and on-chain members are both available. (Before the
+/// staged deploy, a team got only its mode's circuits, to fit in one
+/// block.) The genesis doesn't change the set today; the parameter stays so
+/// a future contract version can.
+pub fn deployed_circuits(_g: &TeamGenesis) -> Vec<Circuit> {
+    Circuit::ALL.to_vec()
+}
+
+// ----- staged deploy ---------------------------------------------------------------
+//
+// The 15 operations carry about 2 KB of verifier key each; with the initial
+// state that is more than a devnet block takes ("Transaction would exhaust
+// the block limits": the node admits a transaction whose largest cost
+// dimension, relative to the ledger's block limits, fits in the 75% of the
+// block weight left to normal transactions). So the contract is deployed
+// in stages, ending exactly where a one-shot deploy would:
+//
+// 1. a deploy with as many operations as fit, under a maintenance authority
+//    whose committee is one key derived for this team from the deploying
+//    wallet's secret (threshold 1);
+// 2. maintenance updates (`SingleUpdate::VerifierKeyInsert`) signed with
+//    that key, adding the other operations' verifier keys, as many per
+//    transaction as fit;
+// 3. in the last update, `SingleUpdate::ReplaceAuthority` with an empty
+//    committee and threshold 1: no update can ever gather a signature
+//    again, so the operations are final.
+//
+// Each stage reads the contract's state first, so a deploy interrupted
+// between stages is resumed from the chain.
+
+/// The largest cost dimension a stage may use, as a fraction of the block
+/// limits. Half a block leaves room for the fee payment and for what else
+/// the block holds within the node's 75% for normal transactions.
+const STAGE_BUDGET: FixedPoint = FixedPoint::from_u64_div(1, 2);
+
+/// Domain of [`maintenance_key`].
+const MAINTENANCE_KEY_DOMAIN: &[u8] = b"metis:team-contract-maintenance-key:v1";
+
+/// The one-off key that maintains a team contract during its staged
+/// deploy: derived from the deploying wallet's secret (`wallet_secret`) and
+/// the team's genesis, so the wallet that started a deploy can finish it
+/// after a crash, and nobody else can. It stops counting at the last stage,
+/// when the committee becomes empty.
+pub fn maintenance_key(wallet_secret: &[u8], g: &TeamGenesis) -> Result<MaintenanceKey> {
+    ensure!(!wallet_secret.is_empty(), "no wallet secret to derive the maintenance key from");
+    let mut input = Vec::with_capacity(MAINTENANCE_KEY_DOMAIN.len() + wallet_secret.len() + 256);
+    input.extend_from_slice(MAINTENANCE_KEY_DOMAIN);
+    input.extend_from_slice(&(wallet_secret.len() as u64).to_le_bytes());
+    input.extend_from_slice(wallet_secret);
+    for part in [&g.policy, &g.first_lead, &g.first_next, &g.first_identity, &g.payer] {
+        input.extend_from_slice(part);
+    }
+    input.extend_from_slice(&g.inactive_secs.to_le_bytes());
+    input.extend_from_slice(&g.notice_secs.to_le_bytes());
+    input.push(g.anon_daily_limit);
+    // A digest that isn't a valid secp256k1 scalar (zero or above the
+    // order: about 2^-128) moves on to the next counter.
+    for n in 0u8..=u8::MAX {
+        input.push(n);
+        let digest = <sha2::Sha256 as sha2::Digest>::digest(&input);
+        input.pop();
+        if let Ok(key) = MaintenanceKey::from_bytes(&digest[..]) {
+            return Ok(key);
+        }
+    }
+    bail!("couldn't derive a maintenance key")
+}
+
+fn maintenance_verifying_key(key: &MaintenanceKey) -> ContractMaintenanceVerifyingKey {
+    ContractMaintenanceVerifyingKey::Schnorr(key.verifying_key())
+}
+
+/// The authority of a contract being deployed in stages: `key` alone.
+fn staging_authority(key: &MaintenanceKey) -> ContractMaintenanceAuthority {
+    ContractMaintenanceAuthority {
+        committee: vec![maintenance_verifying_key(key)],
+        threshold: 1,
+        counter: 0,
+    }
+}
+
+/// Whether an authority can never sign an update: no committee, and at
+/// least one signature needed. (A threshold of 0 would let anyone update.)
+pub fn authority_is_final(auth: &ContractMaintenanceAuthority) -> bool {
+    auth.committee.is_empty() && auth.threshold >= 1
+}
+
+/// Where a team contract stands, from its operations and maintenance
+/// authority.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TeamContractStatus {
+    /// Every compiled circuit with its compiled-in key, and an authority
+    /// that can never change them: usable.
+    Final,
+    /// A staged deploy that isn't finished: `committee` (threshold at
+    /// least 1) can still change the operations, and `missing` aren't there
+    /// yet (possibly none: only the authority's surrender is missing).
+    Staging {
+        committee: Vec<ContractMaintenanceVerifyingKey>,
+        counter: u32,
+        missing: Vec<Circuit>,
+    },
+}
+
+/// Check a contract's operations and maintenance authority against what
+/// Metis deploys. Fails if an operation isn't a compiled circuit with
+/// exactly its compiled key (another build, an extra entry point), if
+/// anyone could update the contract (threshold 0), or if it can't be
+/// changed any more but lacks operations (an abandoned staged deploy).
+pub fn team_contract_status(state: &ContractState<Db>) -> Result<TeamContractStatus> {
+    let mut seen = 0;
+    for (ep, op) in state.operations.iter().map(|kv| (kv.0.clone(), kv.1.clone())) {
+        let name = String::from_utf8_lossy(&ep.0).into_owned();
+        let circuit = Circuit::from_name(&name)
+            .ok_or_else(|| anyhow!("the contract has a `{name}` entry point: not a Metis team contract"))?;
+        ensure!(
+            *op == compiled(circuit)?,
+            "the contract's `{name}` operation differs from the one compiled into Metis \
+             (a different build of team.compact?)"
+        );
+        seen += 1;
+    }
+    let missing: Vec<Circuit> = Circuit::ALL
+        .into_iter()
+        .filter(|c| state.operations.get(&entry_point(*c)).is_none())
+        .collect();
+    debug_assert_eq!(seen + missing.len(), Circuit::ALL.len());
+    let auth = &state.maintenance_authority;
+    if authority_is_final(auth) {
+        ensure!(
+            missing.is_empty(),
+            "the team contract can't be changed any more but lacks {}: an abandoned deploy, \
+             not usable",
+            names(&missing)
+        );
+        return Ok(TeamContractStatus::Final);
+    }
+    ensure!(
+        auth.threshold >= 1,
+        "anyone may change this contract's operations (maintenance threshold 0): \
+         not a Metis team contract"
+    );
+    Ok(TeamContractStatus::Staging {
+        committee: auth.committee.clone(),
+        counter: auth.counter,
+        missing,
+    })
+}
+
+fn names(circuits: &[Circuit]) -> String {
+    circuits.iter().map(|c| format!("`{}`", c.name())).collect::<Vec<_>>().join(", ")
+}
+
+/// Whether `stx`, once its fee is paid, stays within [`STAGE_BUDGET`] of
+/// a block in every cost dimension.
+fn fits(stx: &Stx, params: &LedgerParameters) -> Result<bool> {
+    let tx: tx::Unproven = Transaction::Standard(stx.clone());
+    let cost = tx
+        .cost(params, false)
+        .map_err(|e| anyhow!("computing a stage's cost: {e:?}"))?;
+    Ok(cost.normalize(params.limits.block_limits).is_some_and(|n| {
+        [n.read_time, n.compute_time, n.block_usage, n.bytes_written, n.bytes_churned]
+            .into_iter()
+            .all(|d| d <= STAGE_BUDGET)
+    }))
+}
+
+/// One transaction of a staged deploy, fees unpaid.
+pub struct Stage {
+    pub stx: Stx,
+    /// The operations it adds.
+    pub circuits: Vec<Circuit>,
+    /// Whether it leaves the contract final (its authority empty).
+    pub finishes: bool,
+}
+
+/// The first stage of a new team contract (random nonce) and its address:
+/// a deploy with as many operations as fit in [`STAGE_BUDGET`] (in
+/// [`Circuit::ALL`] order), maintained by `key`. If they all fit, the
+/// contract is deployed final right away (an empty authority, no key).
+pub fn first_stage(
     rng: &mut StdRng,
     network_id: &str,
-    genesis: &TeamGenesis,
+    params: &LedgerParameters,
+    g: &TeamGenesis,
+    key: &MaintenanceKey,
     ttl: Timestamp,
-) -> Result<(Stx, ContractAddress)> {
-    Ok(tx::deploy_contract(
-        rng,
-        network_id,
-        team_contract(genesis)?,
-        ttl,
+) -> Result<(Stage, ContractAddress)> {
+    let all = deployed_circuits(g);
+    let build = |rng: &mut StdRng, n: usize| -> Result<(Stx, ContractAddress)> {
+        let authority = if n == all.len() {
+            ContractMaintenanceAuthority::new()
+        } else {
+            staging_authority(key)
+        };
+        let contract = ContractState::new(team_initial_state(g)?, operations(&all[..n])?, authority);
+        Ok(tx::deploy_contract(rng, network_id, contract, ttl))
+    };
+    let mut best = build(rng, 0)?;
+    ensure!(fits(&best.0, params)?, "the team contract's initial state alone doesn't fit in a block");
+    let mut n = 0;
+    while n < all.len() {
+        let candidate = build(rng, n + 1)?;
+        if !fits(&candidate.0, params)? {
+            break;
+        }
+        best = candidate;
+        n += 1;
+    }
+    let (stx, address) = best;
+    Ok((
+        Stage {
+            stx,
+            circuits: all[..n].to_vec(),
+            finishes: n == all.len(),
+        },
+        address,
     ))
+}
+
+/// A maintenance update of the contract at `address` whose authority's
+/// counter is `counter`, signed by `key` as committee member 0.
+pub fn maintenance_update(
+    rng: &mut StdRng,
+    address: ContractAddress,
+    counter: u32,
+    updates: Vec<SingleUpdate>,
+    key: &MaintenanceKey,
+) -> MaintenanceUpdate<Db> {
+    let update = MaintenanceUpdate::new(address, updates, counter);
+    let signature = Signature::Schnorr(key.sign(rng, &update.data_to_sign()));
+    update.add_signature(0, signature)
+}
+
+/// The update that ends a staged deploy: an empty committee (threshold 1),
+/// with the counter the ledger requires (the update's plus one).
+pub fn surrender(counter: u32) -> SingleUpdate {
+    SingleUpdate::ReplaceAuthority(ContractMaintenanceAuthority {
+        committee: vec![],
+        threshold: 1,
+        counter: counter.saturating_add(1),
+    })
+}
+
+/// The next stage of the unfinished staged deploy at `address` (current
+/// `state`), maintained by `key`: a maintenance update adding as many of
+/// the missing operations as fit in [`STAGE_BUDGET`], with the authority's
+/// surrender if everything left fits.
+pub fn next_stage(
+    rng: &mut StdRng,
+    network_id: &str,
+    params: &LedgerParameters,
+    address: ContractAddress,
+    state: &ContractState<Db>,
+    key: &MaintenanceKey,
+    ttl: Timestamp,
+) -> Result<Stage> {
+    let (committee, counter, missing) = match team_contract_status(state)? {
+        TeamContractStatus::Final => bail!("the team contract's deploy is finished already"),
+        TeamContractStatus::Staging { committee, counter, missing } => (committee, counter, missing),
+    };
+    ensure!(
+        committee == vec![maintenance_verifying_key(key)],
+        "the team contract is maintained by other keys than this wallet's for this team: \
+         only the wallet that started its deploy can finish it"
+    );
+    let inserts = missing
+        .iter()
+        .map(|c| -> Result<SingleUpdate> {
+            Ok(SingleUpdate::VerifierKeyInsert(
+                entry_point(*c),
+                ContractOperationVersionedVerifierKey::V4(c.verifier_key()?),
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let build = |rng: &mut StdRng, n: usize, finish: bool| -> Stx {
+        let mut updates = inserts[..n].to_vec();
+        if finish {
+            updates.push(surrender(counter));
+        }
+        let update = maintenance_update(rng, address, counter, updates, key);
+        tx::maintenance(rng, network_id, update, ttl)
+    };
+    // Everything left, surrender included, in one go?
+    let all = build(rng, inserts.len(), true);
+    if fits(&all, params)? {
+        return Ok(Stage {
+            stx: all,
+            circuits: missing,
+            finishes: true,
+        });
+    }
+    let mut best = None;
+    for n in 1..=inserts.len() {
+        let candidate = build(rng, n, false);
+        if !fits(&candidate, params)? {
+            break;
+        }
+        best = Some((candidate, n));
+    }
+    let (stx, n) = best.ok_or_else(|| {
+        anyhow!("a single verifier key insert doesn't fit in a block: the staged deploy can't go on")
+    })?;
+    Ok(Stage {
+        stx,
+        circuits: missing[..n].to_vec(),
+        finishes: false,
+    })
 }
 
 // ----- calling ---------------------------------------------------------------------
 
 /// The circuit's operation in a deployed contract, checked against the
-/// compiled-in verifier key.
+/// compiled-in verifier key, in a contract that is final
+/// ([`team_contract_status`]): every compiled operation, and nobody can
+/// change them.
 pub fn team_operation(state: &ContractState<Db>, circuit: Circuit) -> Result<ContractOperation> {
-    match tx::compiled_operation(state, circuit.name().as_bytes(), circuit.verifier())? {
-        Ok(op) => Ok(op),
+    let op = match tx::compiled_operation(state, circuit.name().as_bytes(), circuit.verifier())? {
+        Ok(op) => op,
         Err(OperationMismatch::Missing) => bail!(
             "the contract has no `{}` entry point: not a Metis team contract",
             circuit.name()
@@ -1154,6 +1455,17 @@ pub fn team_operation(state: &ContractState<Db>, circuit: Circuit) -> Result<Con
             "the contract's `{}` verifier key differs from the one compiled into Metis \
              (a different build of team.compact?)",
             circuit.name()
+        ),
+    };
+    match team_contract_status(state)? {
+        TeamContractStatus::Final => Ok(op),
+        TeamContractStatus::Staging { missing, .. } => bail!(
+            "the team contract's staged deploy isn't finished: its maintenance authority can              still change its operations{}; finish the deploy before using it",
+            if missing.is_empty() {
+                String::new()
+            } else {
+                format!(", and it lacks {}", names(&missing))
+            }
         ),
     }
 }

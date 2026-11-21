@@ -815,17 +815,20 @@ fn refuses_what_the_anon_circuits_refuse() {
     assert!(removed.anon_path(&anon_leaf(&n2)).is_err());
 }
 
-/// The deploy: the team's initial state, the 15 operations with the
-/// compiled-in verifier keys, an empty authority; the address is the hash of
-/// the deploy.
+/// The first stage of the staged deploy: the deploy alone in the segment-1
+/// intent, its address the hash of the deploy, the constructor's ledger,
+/// as many compiled operations as fit, and the deployer's one-off key as
+/// the maintenance committee. Not usable until the deploy is finished.
 #[test]
 fn deploy_shape_and_address() {
     use midnight_ledger_v9::structure::ContractAction;
     let f = fixture();
     let g = genesis(&f);
     let ttl = Timestamp::from_secs(1_800_000_000);
-    let (stx, address) = deploy(&mut StdRng::seed_from_u64(1), "undeployed", &g, ttl).unwrap();
-    let intent = stx.intents.get(&1).unwrap();
+    let key = maintenance_key(b"wallet secret", &g).unwrap();
+    let (stage, address) =
+        first_stage(&mut StdRng::seed_from_u64(1), "undeployed", &INITIAL_PARAMETERS, &g, &key, ttl).unwrap();
+    let intent = stage.stx.intents.get(&1).unwrap();
     let actions: Vec<_> = intent.actions.iter_deref().cloned().collect();
     assert_eq!(actions.len(), 1);
     let ContractAction::Deploy(d) = &actions[0] else {
@@ -834,18 +837,23 @@ fn deploy_shape_and_address() {
     assert_eq!(d.address(), address);
     let state = &d.initial_state;
     assert!(*state.data.get_ref() == team_initial_state(&g).unwrap());
-    // Only the circuits the team's membership mode uses (see deployed_circuits).
-    let deployed = deployed_circuits(&g);
-    assert_eq!(state.operations.iter().count(), deployed.len());
-    for c in Circuit::ALL {
-        assert_eq!(team_operation(state, c).is_ok(), deployed.contains(&c), "{}", c.name());
-    }
-    let roster = TeamGenesis { anon_daily_limit: 0, ..g };
-    assert_eq!(deployed_circuits(&roster).len(), 11);
-    assert_eq!(deployed_circuits(&TeamGenesis { anon_daily_limit: 2, ..g }).len(), 12);
+    // Not all 15 fit in half a block.
+    assert!(!stage.finishes);
+    assert!(!stage.circuits.is_empty() && stage.circuits.len() < Circuit::ALL.len());
+    assert_eq!(state.operations.iter().count(), stage.circuits.len());
     let auth = &state.maintenance_authority;
-    assert!(auth.committee.is_empty());
+    assert_eq!(auth.committee, vec![ContractMaintenanceVerifyingKey::Schnorr(key.verifying_key())]);
     assert_eq!((auth.threshold, auth.counter), (1, 0));
+    let TeamContractStatus::Staging { missing, counter, .. } = team_contract_status(state).unwrap() else {
+        panic!("not staging")
+    };
+    assert_eq!(counter, 0);
+    assert_eq!(missing, Circuit::ALL[stage.circuits.len()..].to_vec());
+    let refused = team_operation(state, stage.circuits[0]).unwrap_err().to_string();
+    assert!(refused.contains("staged deploy isn't finished"), "{refused}");
+    // Every team gets all 15, whatever its membership mode.
+    assert_eq!(deployed_circuits(&TeamGenesis { anon_daily_limit: 0, ..g }), Circuit::ALL.to_vec());
+    assert_eq!(deployed_circuits(&TeamGenesis { anon_daily_limit: 2, ..g }), Circuit::ALL.to_vec());
     let mut bytes = Vec::new();
     tagged_serialize(&**d, &mut bytes).unwrap();
     let digest: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&bytes).into();
@@ -863,6 +871,236 @@ fn deploy_shape_and_address() {
         .to_string()
         .contains("no `propose` entry point")
     );
+}
+
+/// The maintenance key is the wallet's for this team: the same from the
+/// same wallet and genesis (so a deploy resumes), another for another team
+/// or wallet.
+#[test]
+fn maintenance_keys_are_per_wallet_and_team() {
+    let g = genesis(&fixture());
+    let vk = |secret: &[u8], g: &TeamGenesis| maintenance_key(secret, g).unwrap().verifying_key();
+    assert_eq!(vk(b"wallet a", &g), vk(b"wallet a", &g));
+    assert_ne!(vk(b"wallet a", &g), vk(b"wallet b", &g));
+    assert_ne!(vk(b"wallet a", &g), vk(b"wallet a", &TeamGenesis { policy: [9; 32], ..g }));
+    assert_ne!(vk(b"wallet a", &g), vk(b"wallet a", &TeamGenesis { anon_daily_limit: 3, ..g }));
+    assert!(maintenance_key(b"", &g).is_err());
+}
+
+/// A ledger to apply stages to, as the node does (balancing aside: the
+/// fees are paid later), at block time `T`.
+struct Chain {
+    ledger: midnight_ledger_v9::structure::LedgerState<Db>,
+}
+
+const T: u64 = 1_800_000_000;
+
+impl Chain {
+    fn new() -> Self {
+        Self {
+            ledger: midnight_ledger_v9::structure::LedgerState::new("undeployed"),
+        }
+    }
+
+    fn strictness() -> midnight_ledger_v9::verify::WellFormedStrictness {
+        let mut s = midnight_ledger_v9::verify::WellFormedStrictness::default();
+        s.enforce_balancing = false;
+        s
+    }
+
+    fn well_formed(
+        &self,
+        stx: &Stx,
+    ) -> std::result::Result<
+        midnight_ledger_v9::structure::VerifiedTransaction<Db>,
+        midnight_ledger_v9::error::MalformedTransaction<Db>,
+    > {
+        let tx: crate::native::tx::Unproven = Transaction::Standard(stx.clone());
+        tx.well_formed(&self.ledger, Self::strictness(), Timestamp::from_secs(T))
+    }
+
+    /// Apply `stx`, which must be well-formed and fully succeed.
+    fn apply(&mut self, stx: &Stx) {
+        use midnight_ledger_v9::semantics::{TransactionContext, TransactionResult};
+        let verified = self.well_formed(stx).expect("well-formed");
+        let context = TransactionContext {
+            ref_state: self.ledger.clone(),
+            block_context: midnight_onchain_runtime::context::BlockContext {
+                tblock: Timestamp::from_secs(T),
+                tblock_err: 30,
+                parent_block_hash: Default::default(),
+                last_block_time: Timestamp::from_secs(T),
+            },
+            whitelist: None,
+        };
+        let (next, result) = self.ledger.apply(&verified, &context);
+        assert!(matches!(result, TransactionResult::Success(_)), "{result:?}");
+        self.ledger = next;
+    }
+
+    fn contract(&self, address: ContractAddress) -> ContractState<Db> {
+        self.ledger.index(address).expect("the contract is on the chain")
+    }
+}
+
+/// Cost dimensions of `stx` as fractions of the block limits (`None` if
+/// it exceeds them).
+fn block_shares(stx: &Stx) -> Option<[(&'static str, f64); 5]> {
+    let tx: crate::native::tx::Unproven = Transaction::Standard(stx.clone());
+    let p = &INITIAL_PARAMETERS;
+    let n = tx.cost(p, false).unwrap().normalize(p.limits.block_limits)?;
+    Some([
+        ("read time", n.read_time.into()),
+        ("compute time", n.compute_time.into()),
+        ("block usage", n.block_usage.into()),
+        ("bytes written", n.bytes_written.into()),
+        ("bytes churned", n.bytes_churned.into()),
+    ])
+}
+
+/// Largest cost dimension of `stx` as a fraction of the block limits.
+fn block_share(stx: &Stx) -> f64 {
+    let shares = block_shares(stx).expect("within the block limits");
+    eprintln!("    {shares:.3?}");
+    shares.into_iter().map(|(_, x)| x).fold(0., f64::max)
+}
+
+/// The whole staged deploy on a ledger: each stage fits in half a block
+/// and applies; mid-way the contract is refused and only the deployer's key
+/// can go on; it ends exactly as a one-shot deploy of every circuit would
+/// (the same operations, an empty committee with threshold 1), and then no
+/// maintenance update is well-formed any more, not even one signed by the
+/// deploy's key.
+#[test]
+fn staged_deploy_ends_final_and_immutable() {
+    use midnight_ledger_v9::error::MalformedTransaction;
+    let g = genesis(&fixture());
+    let key = maintenance_key(b"wallet secret", &g).unwrap();
+    let mut rng = StdRng::seed_from_u64(3);
+    let ttl = Timestamp::from_secs(T + 600);
+    let params = &INITIAL_PARAMETERS;
+    let mut chain = Chain::new();
+
+    // What one-shot deploys would take (the node admits a transaction
+    // only within its 75% for normal transactions).
+    for n in [11, 12, 15] {
+        let (stx, _) =
+            crate::native::tx::deploy_contract(&mut rng, "undeployed", team_contract_with(&g, &Circuit::ALL[..n]).unwrap(), ttl);
+        eprintln!("one-shot deploy with {n} operations: {:.3?}", block_shares(&stx));
+    }
+    let (first, address) = first_stage(&mut rng, "undeployed", params, &g, &key, ttl).unwrap();
+    eprintln!("stage 0 (deploy): {} operations, {:.3} of a block", first.circuits.len(), block_share(&first.stx));
+    assert!(block_share(&first.stx) <= 0.5);
+    chain.apply(&first.stx);
+    let mut added = first.circuits.clone();
+    let mut updates = 0u32;
+    loop {
+        let state = chain.contract(address);
+        assert!(matches!(team_contract_status(&state).unwrap(), TeamContractStatus::Staging { .. }));
+        assert!(team_operation(&state, Circuit::Propose).is_err(), "unusable mid-way");
+        // Another wallet's key can't go on.
+        let other = maintenance_key(b"another wallet", &g).unwrap();
+        let err = next_stage(&mut rng, "undeployed", params, address, &state, &other, ttl)
+            .err()
+            .expect("refused")
+            .to_string();
+        assert!(err.contains("other keys"), "{err}");
+        let stage = next_stage(&mut rng, "undeployed", params, address, &state, &key, ttl).unwrap();
+        updates += 1;
+        eprintln!(
+            "stage {updates} (update): {} operations{}, {:.3} of a block",
+            stage.circuits.len(),
+            if stage.finishes { " + surrender" } else { "" },
+            block_share(&stage.stx)
+        );
+        assert!(block_share(&stage.stx) <= 0.5);
+        chain.apply(&stage.stx);
+        added.extend(stage.circuits.iter().copied());
+        if stage.finishes {
+            break;
+        }
+        assert!(updates < 15, "no progress");
+    }
+    assert_eq!(added, Circuit::ALL.to_vec());
+
+    let state = chain.contract(address);
+    assert_eq!(team_contract_status(&state).unwrap(), TeamContractStatus::Final);
+    let auth = &state.maintenance_authority;
+    assert!(auth.committee.is_empty());
+    assert_eq!((auth.threshold, auth.counter), (1, updates));
+    assert!(state.operations == team_contract(&g).unwrap().operations, "as a one-shot deploy");
+    for c in Circuit::ALL {
+        team_operation(&state, c).unwrap();
+    }
+    assert!(next_stage(&mut rng, "undeployed", params, address, &state, &key, ttl).is_err());
+
+    // After the end: the deploy's key taking control back, removing an
+    // operation, or an update with no signature at all are all malformed.
+    let take_back = SingleUpdate::ReplaceAuthority(ContractMaintenanceAuthority {
+        committee: vec![ContractMaintenanceVerifyingKey::Schnorr(key.verifying_key())],
+        threshold: 1,
+        counter: updates + 1,
+    });
+    let remove = SingleUpdate::VerifierKeyRemove(
+        EntryPointBuf(b"propose".to_vec()),
+        midnight_ledger_v9::structure::ContractOperationVersion::V4,
+    );
+    for upd in [take_back.clone(), remove] {
+        let signed = maintenance_update(&mut rng, address, updates, vec![upd], &key);
+        let stx = crate::native::tx::maintenance(&mut rng, "undeployed", signed, ttl);
+        let err = chain.well_formed(&stx).expect_err("refused");
+        assert!(matches!(err, MalformedTransaction::KeyNotInCommittee { key_id: 0, .. }), "{err:?}");
+    }
+    let unsigned = MaintenanceUpdate::new(address, vec![take_back], updates);
+    let stx = crate::native::tx::maintenance(&mut rng, "undeployed", unsigned, ttl);
+    let err = chain.well_formed(&stx).expect_err("refused");
+    assert!(
+        matches!(err, MalformedTransaction::ThresholdMissed { signatures: 0, threshold: 1, .. }),
+        "{err:?}"
+    );
+}
+
+/// Contracts Metis refuses whatever their ledger: an abandoned staged
+/// deploy (final but incomplete), one anyone may update (threshold 0), an
+/// operation that isn't the compiled one, an extra entry point.
+#[test]
+fn refuses_unfinished_or_foreign_contracts() {
+    let g = genesis(&fixture());
+    let all = team_contract(&g).unwrap();
+    assert_eq!(team_contract_status(&all).unwrap(), TeamContractStatus::Final);
+
+    let mut abandoned = team_contract_with(&g, &Circuit::ALL[..5]).unwrap();
+    let err = team_contract_status(&abandoned).unwrap_err().to_string();
+    assert!(err.contains("abandoned") && err.contains("`check_in`"), "{err}");
+    assert!(team_operation(&abandoned, Circuit::Propose).is_err());
+
+    abandoned.maintenance_authority.threshold = 0;
+    let err = team_contract_status(&abandoned).unwrap_err().to_string();
+    assert!(err.contains("threshold 0"), "{err}");
+    let mut open = all.clone();
+    open.maintenance_authority.threshold = 0;
+    assert!(team_contract_status(&open).is_err());
+    assert!(team_operation(&open, Circuit::Propose).is_err());
+
+    let mut swapped = all.clone();
+    swapped.operations = swapped
+        .operations
+        .insert(EntryPointBuf(b"propose".to_vec()), compiled(Circuit::Approve).unwrap());
+    let err = team_operation(&swapped, Circuit::Approve).unwrap_err().to_string();
+    assert!(err.contains("`propose` operation differs"), "{err}");
+
+    let mut with_ir = all.clone();
+    let mut op = compiled(Circuit::Approve).unwrap();
+    op.ir = Some(midnight_storage::arena::Sp::new(midnight_onchain_runtime::state::IrBuf(vec![1])));
+    with_ir.operations = with_ir.operations.insert(EntryPointBuf(b"approve".to_vec()), op);
+    assert!(team_contract_status(&with_ir).is_err());
+
+    let mut extra = all.clone();
+    extra.operations = extra
+        .operations
+        .insert(EntryPointBuf(b"backdoor".to_vec()), compiled(Circuit::Approve).unwrap());
+    let err = team_contract_status(&extra).unwrap_err().to_string();
+    assert!(err.contains("`backdoor` entry point"), "{err}");
 }
 
 /// Proves real calls in-process with the team prover keys, through the

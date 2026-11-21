@@ -20,9 +20,9 @@ use midnight_ledger_v9::dust::{
 };
 use midnight_ledger_v9::events::Event;
 use midnight_ledger_v9::structure::{
-    ContractDeploy, Intent, LedgerParameters, ProofMarker, ProofPreimageMarker, Signature,
-    SignatureVerifyingKey, SigningKey as LedgerSigningKey, StandardTransaction, Transaction,
-    UnshieldedOffer, UtxoOutput, UtxoSpend,
+    ContractDeploy, Intent, LedgerParameters, MaintenanceUpdate, ProofMarker, ProofPreimageMarker,
+    Signature, SignatureVerifyingKey, SigningKey as LedgerSigningKey, StandardTransaction,
+    Transaction, UnshieldedOffer, UtxoOutput, UtxoSpend,
 };
 use midnight_onchain_runtime::context::QueryContext;
 use midnight_onchain_runtime::ops::{Key, Op};
@@ -221,6 +221,19 @@ pub fn deploy_contract(
     let address = deploy.address();
     let intent = Intent::new(rng, None, None, vec![], vec![], vec![deploy], None, ttl);
     (standard(network_id, intent), address)
+}
+
+/// A contract maintenance update (signed by its committee already), alone in
+/// the segment-1 intent, fees unpaid. The ledger applies it in the intent's
+/// fallible phase.
+pub fn maintenance(
+    rng: &mut StdRng,
+    network_id: &str,
+    update: MaintenanceUpdate<Db>,
+    ttl: Timestamp,
+) -> Stx {
+    let intent = Intent::new(rng, None, None, vec![], vec![update], vec![], None, ttl);
+    standard(network_id, intent)
 }
 
 pub fn decode_contract_state(bytes: &[u8]) -> Result<ContractState<Db>> {
