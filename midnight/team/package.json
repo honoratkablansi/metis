@@ -9,7 +9,7 @@
     "node": ">=22"
   },
   "scripts": {
-    "test": "node --test test/team.test.mjs",
+    "test": "node --test test/team.test.mjs test/anon.test.mjs",
     "vectors": "node test/vectors.mjs",
     "fixtures": "node test/fixtures.mjs"
   },

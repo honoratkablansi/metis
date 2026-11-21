@@ -23,6 +23,13 @@ export type Witnesses<PS> = {
   lead_secret(context: __compactRuntime.WitnessContext<Ledger, PS>): [PS, Uint8Array];
   next_secret(context: __compactRuntime.WitnessContext<Ledger, PS>): [PS, Uint8Array];
   payer_secret(context: __compactRuntime.WitnessContext<Ledger, PS>): [PS, Uint8Array];
+  anon_secret(context: __compactRuntime.WitnessContext<Ledger, PS>): [PS, Uint8Array];
+  anon_path(context: __compactRuntime.WitnessContext<Ledger, PS>,
+            leaf_0: Uint8Array): [PS, { leaf: Uint8Array,
+                                        path: { sibling: { field: bigint },
+                                                goes_left: boolean
+                                              }[]
+                                      }];
 }
 
 export type ImpureCircuits<PS> = {
@@ -53,6 +60,17 @@ export type ImpureCircuits<PS> = {
              identity_0: Uint8Array): Promise<__compactRuntime.CircuitResults<PS, []>>;
   remove_member(context: __compactRuntime.CircuitContext<PS>, id_0: Uint8Array): Promise<__compactRuntime.CircuitResults<PS, []>>;
   anchor_batch(context: __compactRuntime.CircuitContext<PS>, root_0: Uint8Array): Promise<__compactRuntime.CircuitResults<PS, []>>;
+  add_anon_member(context: __compactRuntime.CircuitContext<PS>,
+                  leaf_0: Uint8Array): Promise<__compactRuntime.CircuitResults<PS, []>>;
+  remove_anon_member(context: __compactRuntime.CircuitContext<PS>,
+                     index_0: bigint): Promise<__compactRuntime.CircuitResults<PS, []>>;
+  set_anon_limit(context: __compactRuntime.CircuitContext<PS>,
+                 limit_0: bigint,
+                 seq_0: bigint): Promise<__compactRuntime.CircuitResults<PS, []>>;
+  anchor_anon(context: __compactRuntime.CircuitContext<PS>,
+              event_id_0: Uint8Array,
+              day_0: bigint,
+              k_0: bigint): Promise<__compactRuntime.CircuitResults<PS, []>>;
 }
 
 export type ProvableCircuits<PS> = {
@@ -83,6 +101,17 @@ export type ProvableCircuits<PS> = {
              identity_0: Uint8Array): Promise<__compactRuntime.CircuitResults<PS, []>>;
   remove_member(context: __compactRuntime.CircuitContext<PS>, id_0: Uint8Array): Promise<__compactRuntime.CircuitResults<PS, []>>;
   anchor_batch(context: __compactRuntime.CircuitContext<PS>, root_0: Uint8Array): Promise<__compactRuntime.CircuitResults<PS, []>>;
+  add_anon_member(context: __compactRuntime.CircuitContext<PS>,
+                  leaf_0: Uint8Array): Promise<__compactRuntime.CircuitResults<PS, []>>;
+  remove_anon_member(context: __compactRuntime.CircuitContext<PS>,
+                     index_0: bigint): Promise<__compactRuntime.CircuitResults<PS, []>>;
+  set_anon_limit(context: __compactRuntime.CircuitContext<PS>,
+                 limit_0: bigint,
+                 seq_0: bigint): Promise<__compactRuntime.CircuitResults<PS, []>>;
+  anchor_anon(context: __compactRuntime.CircuitContext<PS>,
+              event_id_0: Uint8Array,
+              day_0: bigint,
+              k_0: bigint): Promise<__compactRuntime.CircuitResults<PS, []>>;
 }
 
 export type PureCircuits = {
@@ -94,6 +123,10 @@ export type PureCircuits = {
   payer_id(secret_0: Uint8Array): Uint8Array;
   next_commitment(next_0: Uint8Array): Uint8Array;
   proposal_hash(p_0: Proposal): Uint8Array;
+  anon_leaf(secret_0: Uint8Array): Uint8Array;
+  anon_nullifier(secret_0: Uint8Array, day_0: bigint, k_0: bigint): Uint8Array;
+  anon_limit_request(limit_0: bigint, seq_0: bigint): Uint8Array;
+  DAY_SECS(): bigint;
 }
 
 export type Circuits<PS> = {
@@ -106,6 +139,15 @@ export type Circuits<PS> = {
   next_commitment(context: __compactRuntime.CircuitContext<PS>,
                   next_0: Uint8Array): Promise<__compactRuntime.CircuitResults<PS, Uint8Array>>;
   proposal_hash(context: __compactRuntime.CircuitContext<PS>, p_0: Proposal): Promise<__compactRuntime.CircuitResults<PS, Uint8Array>>;
+  anon_leaf(context: __compactRuntime.CircuitContext<PS>, secret_0: Uint8Array): Promise<__compactRuntime.CircuitResults<PS, Uint8Array>>;
+  anon_nullifier(context: __compactRuntime.CircuitContext<PS>,
+                 secret_0: Uint8Array,
+                 day_0: bigint,
+                 k_0: bigint): Promise<__compactRuntime.CircuitResults<PS, Uint8Array>>;
+  anon_limit_request(context: __compactRuntime.CircuitContext<PS>,
+                     limit_0: bigint,
+                     seq_0: bigint): Promise<__compactRuntime.CircuitResults<PS, Uint8Array>>;
+  DAY_SECS(context: __compactRuntime.CircuitContext<PS>): Promise<__compactRuntime.CircuitResults<PS, bigint>>;
   propose(context: __compactRuntime.CircuitContext<PS>,
           p_0: Proposal,
           now_0: bigint): Promise<__compactRuntime.CircuitResults<PS, []>>;
@@ -133,6 +175,17 @@ export type Circuits<PS> = {
              identity_0: Uint8Array): Promise<__compactRuntime.CircuitResults<PS, []>>;
   remove_member(context: __compactRuntime.CircuitContext<PS>, id_0: Uint8Array): Promise<__compactRuntime.CircuitResults<PS, []>>;
   anchor_batch(context: __compactRuntime.CircuitContext<PS>, root_0: Uint8Array): Promise<__compactRuntime.CircuitResults<PS, []>>;
+  add_anon_member(context: __compactRuntime.CircuitContext<PS>,
+                  leaf_0: Uint8Array): Promise<__compactRuntime.CircuitResults<PS, []>>;
+  remove_anon_member(context: __compactRuntime.CircuitContext<PS>,
+                     index_0: bigint): Promise<__compactRuntime.CircuitResults<PS, []>>;
+  set_anon_limit(context: __compactRuntime.CircuitContext<PS>,
+                 limit_0: bigint,
+                 seq_0: bigint): Promise<__compactRuntime.CircuitResults<PS, []>>;
+  anchor_anon(context: __compactRuntime.CircuitContext<PS>,
+              event_id_0: Uint8Array,
+              day_0: bigint,
+              k_0: bigint): Promise<__compactRuntime.CircuitResults<PS, []>>;
 }
 
 export type Ledger = {
@@ -213,6 +266,30 @@ export type Ledger = {
     [Symbol.iterator](): Iterator<[Uint8Array, Notice]>
   };
   readonly epoch: bigint;
+  anon_tree: {
+    isFull(): boolean;
+    checkRoot(rt_0: { field: bigint }): boolean;
+    root(): __compactRuntime.MerkleTreeDigest;
+    firstFree(): bigint;
+    pathForLeaf(index_0: bigint, leaf_0: Uint8Array): __compactRuntime.MerkleTreePath<Uint8Array>;
+    findPathForLeaf(leaf_0: Uint8Array): __compactRuntime.MerkleTreePath<Uint8Array> | undefined;
+    history(): Iterator<__compactRuntime.MerkleTreeDigest>
+  };
+  readonly anon_size: bigint;
+  anon_nullifiers: {
+    isEmpty(): boolean;
+    size(): bigint;
+    member(elem_0: Uint8Array): boolean;
+    [Symbol.iterator](): Iterator<Uint8Array>
+  };
+  anon_anchors: {
+    isEmpty(): boolean;
+    size(): bigint;
+    member(elem_0: Uint8Array): boolean;
+    [Symbol.iterator](): Iterator<Uint8Array>
+  };
+  readonly anon_limit: bigint;
+  readonly anon_limit_seq: bigint;
 }
 
 export declare class Contract<PS = any, W extends Witnesses<PS> = Witnesses<PS>> {
@@ -228,7 +305,8 @@ export declare class Contract<PS = any, W extends Witnesses<PS> = Witnesses<PS>>
                first_identity_0: Uint8Array,
                payer_chain_id_0: Uint8Array,
                inactive_0: bigint,
-               notice_0: bigint): Promise<__compactRuntime.ConstructorResult<PS>>;
+               notice_0: bigint,
+               anon_daily_limit_0: bigint): Promise<__compactRuntime.ConstructorResult<PS>>;
 }
 
 export declare function ledger(state: __compactRuntime.StateValue | __compactRuntime.ChargedState): Ledger;

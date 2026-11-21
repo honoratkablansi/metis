@@ -24,7 +24,9 @@ export const bytes = (n) => new Uint8Array(32).fill(n);
 export const hex = (b) => Buffer.from(b).toString('hex');
 
 // Reference witness implementation: secrets come from the private state,
-// which the caller sets per call ({ lead, next, payer }).
+// which the caller sets per call ({ lead, next, payer, anon, anonPath }).
+// anon_path returns `anonPath` when given (tests pass stale or forged
+// paths), else looks the leaf up in the current tree.
 export const witnesses = {
   lead_secret: ({ privateState }) => {
     if (!privateState?.lead) throw new Error('no lead secret');
@@ -38,7 +40,32 @@ export const witnesses = {
     if (!privateState?.payer) throw new Error('no payer secret');
     return [privateState, privateState.payer];
   },
+  anon_secret: ({ privateState }) => {
+    if (!privateState?.anon) throw new Error('no anon secret');
+    return [privateState, privateState.anon];
+  },
+  anon_path: ({ privateState, ledger }, leaf) => {
+    const path = privateState?.anonPath ?? ledger.anon_tree.findPathForLeaf(leaf);
+    if (!path) throw new Error('leaf not in the anonymous member tree');
+    return [privateState, path];
+  },
 };
+
+// The UTC day number of block time t (seconds).
+export const dayOf = (t) => BigInt(t) / DAY;
+
+// An anonymous member: one secret; its leaf goes in the contract's tree.
+export class AnonMember {
+  constructor(tag) {
+    this.secret = bytes(0xc0 + tag);
+  }
+  get leaf() {
+    return pureCircuits.anon_leaf(this.secret);
+  }
+  nullifier(day, k) {
+    return pureCircuits.anon_nullifier(this.secret, day, k);
+  }
+}
 
 // A person with a chain of per-generation secrets: gen(n) is secret n.
 export class Person {
@@ -87,6 +114,7 @@ export class Team {
     payerSecret = bytes(0xee),
     inactive = MIN_INACTIVE,
     notice = MIN_NOTICE,
+    anonLimit = 3n,
     time = 1_800_000_000n,
   }) {
     const t = new Team();
@@ -103,6 +131,7 @@ export class Team {
       pureCircuits.payer_id(payerSecret),
       inactive,
       notice,
+      anonLimit,
     );
     t.state = res.currentContractState.data; // ChargedState
     return t;
@@ -156,6 +185,18 @@ export class Team {
       }),
       approvers,
     );
+  }
+
+  addAnon(lead, member) {
+    return this.call('add_anon_member', { lead: lead.secret }, member.leaf);
+  }
+  removeAnon(lead, index) {
+    return this.call('remove_anon_member', { lead: lead.secret }, BigInt(index));
+  }
+  // Post event `id` as member `m` today (by block time) with counter k.
+  // `extra` overrides the private state (e.g. { anonPath }) or the day.
+  anchorAnon(m, id, k, { day = dayOf(this.time), ...extra } = {}) {
+    return this.call('anchor_anon', { anon: m.secret, ...extra }, id, day, BigInt(k));
   }
 
   leadIds() {
