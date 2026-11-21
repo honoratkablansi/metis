@@ -5,8 +5,15 @@
 > follow everything in an activity feed. The team's rules are fixed when the
 > team is created and can change only when every lead agrees, on-chain.
 
-Status: **design, not started** (2026-11-20; decisions of 2026-11-20 folded in,
-§13). Nothing here is built. Facts about Midnight and Compact marked ⏳ must be
+Status: **in progress** (branch `teams`, 2026-11-21). Built and tested: T0
+(identities, pre-rotation, signed and encrypted events, acceptance rules,
+backup v4), the team contract (T1, compiled and execution-tested), T2
+(shared-folder carrier, sync, the app's Teams UI, `metis team …`), T3 relay
+and encrypted attachments, and the policy document and batch-anchoring
+trees (T4 groundwork). Not built yet: the Rust client of the team contract
+(in progress), on-chain facts and governance in the app, pruning, the team
+wallet and anchoring on the chain, anonymous mode (T5). §14 lists where the
+build departs from this design. Facts about Midnight and Compact marked ⏳ must be
 checked by compiling and running code before the phase that needs them (see
 NOTARIZE.md for why).
 
@@ -585,3 +592,27 @@ parallel; everything after needs both.
 - A shared team wallet pays anonymous posts, members' calls and anchor
   batches (§3.5, §4.3).
 - Event ids are anchored in batches (§6.3).
+
+## 14. As built (2026-11-21)
+
+- **No `bind` circuit.** An identity's key log is self-certifying (its id is
+  the hash of its inception), so the contract maps chain ids to identity
+  ids and signing keys are checked against the key log. On-chain
+  pre-rotation covers the chain secret; the key log covers signing keys.
+- **Per-team chain secrets.** A person's chain id in a team is derived from
+  their generation's chain secret and the team id, so the same person isn't
+  linkable across teams on-chain.
+- **Proposals carry a random nonce**, so an adopted proposal can't be
+  replayed and the same change can be proposed again later.
+- **Prover keys are downloaded, not built in or committed** (151 MB): Metis
+  embeds the verifier keys and ZKIR, and fetches a prover key on first use,
+  checked against the hashes in `midnight/team/managed/team/keys/provers.sha256`.
+- **Until the contract client lands**, a team's leads come from its local
+  config (set at creation, or from the invite), and the relay trusts the
+  first identity that posts to a team as its lead.
+- **Member-only state lives in `team_tasks`** (the definition each device
+  last synced), so co-leads don't overwrite each other's edits.
+- **Relay access** is a per-team list on the relay (lead, member, pending,
+  removed) that leads keep in line with the team on every sync; unknown
+  identities can post only their join request.
+
