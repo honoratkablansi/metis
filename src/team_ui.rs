@@ -74,6 +74,8 @@ pub struct TeamUi {
     pub chain_busy: HashSet<Id>,
     /// Anchoring in progress (fee payer), per team.
     anchoring: HashSet<Id>,
+    /// Fee requests being paid (fee payer).
+    sponsoring: HashSet<crate::team::event::EventId>,
     /// Share with Team: `roster` or `chain`.
     pub draft_membership: &'static str,
     /// On-chain member ids from join requests, per team.
@@ -125,6 +127,7 @@ impl TeamUi {
             draft_anchor_comments: false,
             chain_busy: HashSet::new(),
             anchoring: HashSet::new(),
+            sponsoring: HashSet::new(),
             draft_membership: "roster",
             join_chain_ids: HashMap::new(),
         }
@@ -362,6 +365,7 @@ impl Workspace {
             log::error!("storing the adopted policy: {e:#}");
         }
         self.team_anchor_if_due(team, view, &state, cx);
+        self.team_pay_fee_requests(team, view, &state, cx);
         let mut config = self.store.team_config(team).unwrap_or_default();
         let done: Vec<String> = config
             .get("pruned")
@@ -444,6 +448,111 @@ impl Workspace {
                 });
             })
             .detach();
+        }
+        #[cfg(not(feature = "native"))]
+        let _ = (team, view, state, cx);
+    }
+
+    /// A member's contract call, paid by the team wallet (`docs/TEAMS.md`
+    /// §3.5): built and proved here without a wallet, then handed to the fee
+    /// payer in an encrypted `fee.request`.
+    #[cfg(feature = "native")]
+    fn team_member_chain_call(
+        &mut self,
+        team: Id,
+        what: &'static str,
+        build: impl Fn(u64, &crate::team::contract::TeamState) -> anyhow::Result<crate::team::program::Action> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(row) = self.store.team(team).ok().flatten() else { return };
+        let Ok(address) = crate::notary::from_hex32(&row.contract_address) else { return };
+        let settings = cx.global::<crate::settings::Settings>().notarize.clone();
+        let endpoints = match crate::notarize::team_endpoints(&settings, &row.network) {
+            Ok(e) => e,
+            Err(e) => return self.show_error(anyhow::anyhow!("{e}"), cx),
+        };
+        self.show_message(format!("{what}: proving on this computer…"), cx);
+        let task = cx.background_executor().spawn(async move { crate::native::sponsor::team_call_unpaid(&endpoints, address, &build) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(bytes) => {
+                    let body = Body::FeeRequest { what: what.into(), tx: crate::team::crypto::to_b64(&bytes) };
+                    this.team_with_session(team, cx, move |s, _| s.append(&body, None).map(drop));
+                    this.show_message(format!("{what}: sent to the team's fee payer."), cx);
+                }
+                Err(e) => this.show_error(anyhow::anyhow!("{what}: {e:#}"), cx),
+            });
+        })
+        .detach();
+    }
+
+    /// The fee payer's job: pay members' fee requests within the policy's
+    /// daily quota, and answer each with a `fee.done`.
+    fn team_pay_fee_requests(&mut self, team: Id, view: &TeamView, state: &crate::team::contract::TeamState, cx: &mut Context<Self>) {
+        #[cfg(feature = "native")]
+        {
+            let Some(me) = self.teams.identity.clone() else { return };
+            let Some(notary) = self.notarize.notary.clone() else { return };
+            let Ok(Some(row)) = self.store.team(team) else { return };
+            let Some(policy) = crate::team::governance::active_policy(view, state, row.policy.as_deref()) else { return };
+            if policy.fee_payer.who != to_hex(&me.id) || notary.config().network.id() != row.network {
+                return;
+            }
+            let Ok(address) = crate::notary::from_hex32(&row.contract_address) else { return };
+            let answered: HashSet<String> = view
+                .bodies
+                .values()
+                .filter_map(|b| match b {
+                    Body::FeeDone { request, .. } => Some(request.clone()),
+                    _ => None,
+                })
+                .collect();
+            let day_ago = (chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339();
+            for f in view.feed.iter().rev() {
+                let Some(Body::FeeRequest { tx, .. }) = view.bodies.get(&f.id) else { continue };
+                let id_hex = to_hex(&f.id);
+                if answered.contains(&id_hex) || self.teams.sponsoring.contains(&f.id) || f.author == Some(me.id) {
+                    continue;
+                }
+                // Paid requests by the same member in the last day.
+                let used = view
+                    .feed
+                    .iter()
+                    .filter(|g| g.time > day_ago)
+                    .filter(|g| match view.bodies.get(&g.id) {
+                        Some(Body::FeeDone { request, tx_hash: Some(_), .. }) => view
+                            .feed
+                            .iter()
+                            .any(|r| to_hex(&r.id) == *request && r.author == f.author),
+                        _ => false,
+                    })
+                    .count();
+                if used >= policy.fee_payer.fee_quota as usize {
+                    let body = Body::FeeDone { request: id_hex, tx_hash: None, error: Some("the member's daily quota is used up".into()) };
+                    self.team_with_session(team, cx, move |s, _| s.append(&body, None).map(drop));
+                    continue;
+                }
+                let Ok(bytes) = crate::team::crypto::from_b64(tx) else { continue };
+                self.teams.sponsoring.insert(f.id);
+                let notary = notary.clone();
+                let event = f.id;
+                let task = cx
+                    .background_executor()
+                    .spawn(async move { notary.team_sponsor(&bytes, address, &["rotate_member", "anchor_anon"]) });
+                cx.spawn(async move |this, cx| {
+                    let result = task.await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.teams.sponsoring.remove(&event);
+                        let body = match result {
+                            Ok(tx_hash) => Body::FeeDone { request: to_hex(&event), tx_hash: Some(tx_hash), error: None },
+                            Err(e) => Body::FeeDone { request: to_hex(&event), tx_hash: None, error: Some(e.to_string()) },
+                        };
+                        this.team_with_session(team, cx, move |s, _| s.append(&body, None).map(drop));
+                    });
+                })
+                .detach();
+            }
         }
         #[cfg(not(feature = "native"))]
         let _ = (team, view, state, cx);
@@ -605,7 +714,20 @@ impl Workspace {
         let Ok(root) = crate::team::identity::IdentityRoot::from_phrase(phrase) else { return };
         let teams: Vec<(Id, String)> = self.store.teams().unwrap_or_default().into_iter().map(|t| (t.id, t.uuid)).collect();
         for (team, uuid) in teams {
-            let (Some(state), Ok(uuid)) = (self.teams.chain.get(&team), uuid::Uuid::parse_str(&uuid)) else { continue };
+            let (Some(state), Ok(uuid)) = (self.teams.chain.get(&team).cloned(), uuid::Uuid::parse_str(&uuid)) else { continue };
+            let state = &state;
+            #[cfg(feature = "native")]
+            if let Some(from) = crate::team::chain::my_generation(me, &uuid, state, crate::team::chain::ChainRole::Member)
+                && from < me.key_log.current_generation()
+                && let Ok((old_id, new_id, new_next, next_secret)) = crate::team::chain::rotation(&root, from, &uuid, crate::team::chain::ChainRole::Member)
+            {
+                self.team_member_chain_call(
+                    team,
+                    "Replacing your member key on Midnight",
+                    move |_, _| Ok(crate::team::program::Action::RotateMember { old_id, new_id, new_next, next_secret }),
+                    cx,
+                );
+            }
             let Some(from) = crate::team::chain::my_generation(me, &uuid, state, crate::team::chain::ChainRole::Lead) else { continue };
             if from >= me.key_log.current_generation() {
                 continue;

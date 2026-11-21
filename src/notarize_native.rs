@@ -270,6 +270,17 @@ impl NativeNotary {
         )
     }
 
+    /// Pay for a team member's sealed, unpaid call and wait for its block.
+    pub fn team_sponsor(&self, member_tx: &[u8], contract: [u8; 32], entry_points: &[&str]) -> Result<String, NotaryError> {
+        let _one_at_a_time = lock(&self.sending);
+        let allowed = native::sponsor::Allowed { contract, entry_points };
+        self.send(
+            "team sponsor",
+            |s, hooks| native::sponsor::sponsor(s, &self.endpoints, member_tx, &allowed, hooks).map(|l| l.tx_hash),
+            |_| {},
+        )
+    }
+
     pub fn notarize(&self, commitment: &[u8; 32]) -> Result<NotarizeOutcome, NotaryError> {
         let _one_at_a_time = lock(&self.sending);
         let contract = self.config.contract_address.as_deref().ok_or_else(|| {

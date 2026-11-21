@@ -273,6 +273,19 @@ pub enum Body {
     /// Receipts for a batch the fee payer anchored (`docs/TEAMS.md` §6.3).
     /// Anyone checks them against the contract; posting one proves nothing
     /// by itself.
+    /// A member asks the fee payer to pay for a contract call they built and
+    /// proved (`docs/TEAMS.md` §3.5): the sealed transaction, base64.
+    #[serde(rename = "fee.request")]
+    FeeRequest { what: String, tx: String },
+    /// The payer's answer to a `fee.request` (its event id, hex).
+    #[serde(rename = "fee.done")]
+    FeeDone {
+        request: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tx_hash: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
     #[serde(rename = "anchor.receipts")]
     AnchorReceipts {
         tx_hash: String,
@@ -303,6 +316,8 @@ impl Body {
             Body::Notarized { .. } => "notarized",
             Body::LeadOffer { .. } => "lead.offer",
             Body::AnchorReceipts { .. } => "anchor.receipts",
+            Body::FeeRequest { .. } => "fee.request",
+            Body::FeeDone { .. } => "fee.done",
         }
     }
 
