@@ -113,6 +113,8 @@ pub enum View {
     Filter(String),
     Project(Id),
     Label(Id),
+    /// Teams' activity feed (`team_ui.rs`).
+    Activity,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,6 +131,8 @@ pub enum PrefPage {
     Backups,
     /// Accounts → Midnight (Notarize).
     Midnight,
+    /// Accounts → Teams.
+    Teams,
 }
 
 impl PrefPage {
@@ -145,13 +149,14 @@ impl PrefPage {
             PrefPage::QuickAdd => "Quick Add",
             PrefPage::Backups => "Backups",
             PrefPage::Midnight => "Midnight",
+            PrefPage::Teams => "Teams",
         }
     }
 
     /// Where the back button goes.
     pub fn parent(self) -> PrefPage {
         match self {
-            PrefPage::Midnight => PrefPage::Accounts,
+            PrefPage::Midnight | PrefPage::Teams => PrefPage::Accounts,
             _ => PrefPage::Main,
         }
     }
@@ -187,6 +192,15 @@ pub enum Modal {
     RestorePhrase,
     /// The details panel's description, in a large editor ("expand").
     Description(Id),
+    /// The team recovery phrase, once, right after the identity is made.
+    TeamPhrase,
+    /// Type the team recovery phrase (replace key, or restore).
+    TeamPhraseEntry,
+    /// Turn a project into a team project.
+    TeamCreate(Id),
+    /// Join a team from an invite file.
+    TeamJoin(PathBuf),
+    TeamSettings(Id),
 }
 
 /// Reminder chosen in the add dialog, applied once the task exists.
@@ -339,6 +353,8 @@ pub struct Workspace {
     pub notarize: crate::notarize_ui::NotarizeUi,
     /// About's Check for Updates (`update.rs`).
     pub update: crate::update::UpdateUi,
+    /// Teams (`team_ui.rs`).
+    pub teams: crate::team_ui::TeamUi,
     toast_counter: u64,
 
     pub title_input: Entity<InputState>,
@@ -469,6 +485,7 @@ impl Workspace {
             async {}
         }));
         let notarize = crate::notarize_ui::NotarizeUi::new(window, cx);
+        let teams = crate::team_ui::TeamUi::new(window, cx);
 
         let settings = cx.global::<Settings>().clone();
         let mut this = Self {
@@ -495,6 +512,7 @@ impl Workspace {
             anchors: Default::default(),
             notarize,
             update: Default::default(),
+            teams,
             toast_counter: 0,
             title_input,
             description_input,
@@ -512,6 +530,7 @@ impl Workspace {
         this.run_automatic_backup(cx);
         this.refresh_backup_list(cx);
         this.start_reminder_loop(cx);
+        this.teams_start(cx);
         // Starts nothing while Notarize is off.
         this.notarize_sync(cx);
         this
@@ -832,7 +851,9 @@ impl Workspace {
 
     pub fn toggle_expanded(&mut self, id: Id, window: &mut Window, cx: &mut Context<Self>) {
         let settings = cx.global::<Settings>().clone();
-        if settings.open_task_sidebar || settings.always_show_details_sidebar {
+        // Team tasks open in the details panel, where their thread is.
+        let team_task = self.team_task_of(id).is_some();
+        if settings.open_task_sidebar || settings.always_show_details_sidebar || team_task {
             self.commit_edit(window, cx);
             self.detail_item =
                 if self.detail_item == Some(id) && !settings.always_show_details_sidebar {
@@ -1442,6 +1463,15 @@ impl Workspace {
             return;
         };
         self.commit_edit(window, cx);
+        let invite = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .is_some_and(|v| v.get("format").and_then(|f| f.as_str()) == Some("metis.team-invite.v1"));
+        if invite {
+            self.modal = Some(Modal::TeamJoin(path));
+            cx.notify();
+            return;
+        }
         match crate::import::detect_file(&path) {
             crate::import::FileKind::External => self.modal = Some(Modal::ConfirmImport(path)),
             crate::import::FileKind::MetisBackup => self.modal = Some(Modal::ConfirmRestore(path)),

@@ -281,7 +281,28 @@ impl<'a> Session<'a> {
             .collect();
         out.view = view::build(&eval, &events);
         self.mirror(&out.view)?;
+        if self.team.role == "lead" && Self::needs_new_key(&eval, &events) {
+            self.new_epoch(facts, None)?;
+        }
         Ok(out)
+    }
+
+    /// Someone replaced their key after the latest team key was made: the
+    /// old key may be in a thief's hands, so a lead makes a new one, wrapped
+    /// to everyone's current keys (`docs/TEAMS.md` §2.2).
+    fn needs_new_key(eval: &Evaluation, events: &[Event]) -> bool {
+        let time_of = |pred: &dyn Fn(&Body) -> bool| {
+            events
+                .iter()
+                .filter(|ev| eval.status(&ev.id()) == Some(&Status::Valid))
+                .filter(|ev| eval.events.get(&ev.id()).and_then(|e| e.body.as_ref()).is_some_and(pred))
+                .map(|ev| ev.time.clone())
+                .max()
+        };
+        let rotated = time_of(&|b| matches!(b, Body::KeyRotate { .. }));
+        let max_epoch = eval.keys.iter().map(|k| k.epoch).max();
+        let keyed = time_of(&|b| matches!(b, Body::KeyEpoch { epoch, .. } if Some(*epoch) == max_epoch));
+        matches!((rotated, keyed), (Some(r), Some(k)) if r > k)
     }
 
     /// Our unpublished events' bytes (to hand to a carrier in the background).

@@ -155,6 +155,7 @@ impl Workspace {
             PrefPage::QuickAdd => self.prefs_quick_add(cx),
             PrefPage::Backups => self.prefs_backups(cx),
             PrefPage::Midnight => self.prefs_midnight(cx),
+            PrefPage::Teams => self.prefs_teams(cx),
         };
         let _ = window;
         div()
@@ -329,7 +330,20 @@ impl Workspace {
             .into_any_element()
         };
         let notarize = cx.global::<Settings>().notarize.enabled;
+        let teams = self.store.teams().map(|t| t.len()).unwrap_or(0);
+        let team_subtitle = match (&self.teams.identity, teams) {
+            (None, _) => "Share projects with people you choose".to_string(),
+            (Some(_), 0) => "Identity set up · no teams yet".to_string(),
+            (Some(_), 1) => "1 team".to_string(),
+            (Some(_), n) => format!("{n} teams"),
+        };
         vec![
+            group(
+                Some("Teams"),
+                vec![nav_row("acc-teams", "users", "Teams", Some(team_subtitle), PrefPage::Teams, cx)],
+                cx,
+            )
+            .into_any_element(),
             group(
                 Some("Notarize"),
                 vec![nav_row(
@@ -1261,6 +1275,11 @@ impl Workspace {
             Modal::RecoveryPhrase => (self.render_recovery_phrase(cx), false),
             Modal::RestorePhrase => (self.render_restore_phrase(cx), false),
             Modal::Description(id) => (self.render_description_dialog(id, cx), false),
+            Modal::TeamPhrase => (self.render_team_phrase(cx), false),
+            Modal::TeamPhraseEntry => (self.render_team_phrase_entry(cx), false),
+            Modal::TeamCreate(project) => (self.render_team_create(project, cx), false),
+            Modal::TeamJoin(path) => (self.render_team_join(path, cx), false),
+            Modal::TeamSettings(team) => (self.render_team_settings(team, cx), false),
         };
         Some(
             div()

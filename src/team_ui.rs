@@ -1,0 +1,1420 @@
+//! Teams in the app (`docs/TEAMS.md` §9, phase T2): Preferences → Accounts →
+//! Teams, the team dialogs, the project menu entries, the task details
+//! section, the Activity view, the status bar item, and the sync loop.
+//!
+//! Keyring access and carrier I/O run on GPUI's background executor; the
+//! database is touched only on the UI thread (like Notarize). While the
+//! device has no team identity, nothing here runs.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use gpui::{AnyElement, ClipboardItem, Context, Entity, FontWeight, SharedString, Window, div, prelude::*, px};
+use gpui_component::Disableable as _;
+use gpui_component::Sizable as _;
+use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::input::{Input, InputState};
+use serde_json::json;
+
+use crate::store::Id;
+use crate::team::carrier::Carrier;
+use crate::team::crypto::to_hex;
+use crate::team::event::{Body, TaskStatus};
+use crate::team::identity::IdentityId;
+use crate::team::keystore;
+use crate::team::session::{self, Invite, Session};
+use crate::team::verify::Role;
+use crate::team::view::TeamView;
+use crate::team::Identity;
+use crate::ui::{MenuItem, group, icon, pref_row, theme};
+use crate::workspace::{Modal, PrefPage, View, Workspace};
+
+/// How often teams are synced while the app runs.
+const SYNC_EVERY: Duration = Duration::from_secs(20);
+
+pub struct TeamInputs {
+    pub name: Entity<InputState>,
+    pub phrase: Entity<InputState>,
+    pub comment: Entity<InputState>,
+    pub folder: Entity<InputState>,
+}
+
+/// Team state kept by the workspace.
+pub struct TeamUi {
+    pub identity: Option<Identity>,
+    /// Loading the identity from the keyring has finished (with or without one).
+    pub loaded: bool,
+    pub identity_error: Option<String>,
+    pub views: HashMap<Id, TeamView>,
+    pub join_requests: HashMap<Id, Vec<(IdentityId, String)>>,
+    pub errors: HashMap<Id, String>,
+    syncing: HashSet<Id>,
+    carriers: HashMap<Id, Arc<Mutex<Box<dyn Carrier>>>>,
+    next_sync: Option<Instant>,
+    /// The recovery phrase, shown once right after the identity is made.
+    pub phrase: Option<String>,
+    pub busy: bool,
+    ticking: bool,
+    pub inputs: TeamInputs,
+    /// Activity view filter: one team, or all.
+    pub activity_team: Option<Id>,
+}
+
+impl TeamUi {
+    pub fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
+        let input = |placeholder: &str, window: &mut Window, cx: &mut Context<Workspace>| {
+            let placeholder = placeholder.to_string();
+            cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
+        };
+        Self {
+            identity: None,
+            loaded: false,
+            identity_error: None,
+            views: HashMap::new(),
+            join_requests: HashMap::new(),
+            errors: HashMap::new(),
+            syncing: HashSet::new(),
+            carriers: HashMap::new(),
+            next_sync: None,
+            phrase: None,
+            busy: false,
+            ticking: false,
+            inputs: TeamInputs {
+                name: input("Your name, as your team will see it", window, cx),
+                phrase: cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .multi_line(true)
+                        .auto_grow(3, 6)
+                        .placeholder("Your 24-word team recovery phrase")
+                }),
+                comment: cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .multi_line(true)
+                        .auto_grow(1, 6)
+                        .placeholder("Comment for the team…")
+                }),
+                folder: input("A folder your team already shares (Syncthing, Nextcloud…)", window, cx),
+            },
+            activity_team: None,
+        }
+    }
+
+}
+
+/// The text shown for a feed entry ("commented", "took", …).
+fn verb(kind: &str) -> &'static str {
+    match kind {
+        "identity" => "joined",
+        "member.certify" => "accepted a member",
+        "member.revoke" => "removed a member",
+        "key.rotate" => "replaced their key",
+        "policy.propose" => "proposed a change",
+        "policy.reject" => "rejected a proposal",
+        "task.publish" => "added",
+        "task.edit" => "edited",
+        "task.remove" => "removed",
+        "task.commit" => "will do",
+        "task.release" => "released",
+        "task.status" => "updated",
+        "comment" => "commented on",
+        "attachment" => "attached a file to",
+        "notarized" => "notarized",
+        _ => "posted",
+    }
+}
+
+fn status_label(s: TaskStatus) -> &'static str {
+    match s {
+        TaskStatus::InProgress => "In progress",
+        TaskStatus::Blocked => "Blocked",
+        TaskStatus::Done => "Done",
+        TaskStatus::Reopened => "Reopened",
+    }
+}
+
+fn short_time(t: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(t)
+        .map(|d| d.with_timezone(&chrono::Local).format("%-d %b %H:%M").to_string())
+        .unwrap_or_else(|_| t.to_string())
+}
+
+impl Workspace {
+    // ----- lifecycle --------------------------------------------------------
+
+    /// At startup: read the team identity from the keyring (in the
+    /// background), then sync every team now and then.
+    pub fn teams_start(&mut self, cx: &mut Context<Self>) {
+        let Ok(Some((id, key_log, _name))) = self.store.team_identity() else {
+            self.teams.loaded = true;
+            return;
+        };
+        let task = cx.background_executor().spawn(async move { keystore::default_store().load() });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.teams.loaded = true;
+                match result {
+                    Ok(Some(keys)) if keys.current().is_some() => {
+                        this.teams.identity = Some(Identity { id, key_log, keys });
+                        this.teams_tick_loop(cx);
+                    }
+                    Ok(_) => {
+                        this.teams.identity_error =
+                            Some("This device's team keys are missing from the keyring. Restore them from your recovery phrase.".into())
+                    }
+                    Err(e) => this.teams.identity_error = Some(format!("{e:#}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn teams_tick_loop(&mut self, cx: &mut Context<Self>) {
+        if self.teams.ticking {
+            return;
+        }
+        self.teams.ticking = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                let keep = this
+                    .update(cx, |this, cx| {
+                        if this.teams.identity.is_none() {
+                            this.teams.ticking = false;
+                            return false;
+                        }
+                        if this.teams.next_sync.is_none_or(|t| Instant::now() >= t) {
+                            this.teams.next_sync = Some(Instant::now() + SYNC_EVERY);
+                            this.team_sync_all(cx);
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+            }
+        })
+        .detach();
+    }
+
+    pub fn team_sync_all(&mut self, cx: &mut Context<Self>) {
+        let teams = self.store.teams().unwrap_or_default();
+        for t in teams {
+            self.team_sync(t.id, cx);
+        }
+    }
+
+    /// Sync one team: prepare and collect outgoing events here, publish and
+    /// fetch in the background, then store, evaluate and mirror here.
+    pub fn team_sync(&mut self, team: Id, cx: &mut Context<Self>) {
+        let Some(me) = self.teams.identity.clone() else { return };
+        if !self.teams.syncing.insert(team) {
+            return;
+        }
+        let prepared = (|| -> anyhow::Result<_> {
+            let row = self.store.team(team)?.ok_or_else(|| anyhow::anyhow!("no such team"))?;
+            let facts = session::local_facts(&self.store, &row)?;
+            let mut s = Session::open(&mut self.store, team, &me)?;
+            s.prepare(&facts)?;
+            let outgoing = s.outgoing()?;
+            let carrier = match self.teams.carriers.get(&team) {
+                Some(c) => c.clone(),
+                None => {
+                    let c = Arc::new(Mutex::new(session::carrier_for(&self.store, &row)?));
+                    self.teams.carriers.insert(team, c.clone());
+                    c
+                }
+            };
+            Ok((facts, outgoing, carrier))
+        })();
+        let (facts, outgoing, carrier) = match prepared {
+            Ok(p) => p,
+            Err(e) => {
+                self.teams.syncing.remove(&team);
+                self.teams.errors.insert(team, format!("{e:#}"));
+                cx.notify();
+                return;
+            }
+        };
+        let task = cx.background_executor().spawn(async move {
+            let mut c = carrier.lock().map_err(|_| anyhow::anyhow!("carrier lock poisoned"))?;
+            let mut published = vec![];
+            for raw in outgoing {
+                let ev = crate::team::event::Event::from_bytes(&raw)?;
+                c.publish(&ev)?;
+                published.push(raw);
+            }
+            let fetched = c.fetch_new()?;
+            anyhow::Ok((published, fetched))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.teams.syncing.remove(&team);
+                let applied = result.and_then(|(published, fetched)| {
+                    let mut s = Session::open(&mut this.store, team, &me)?;
+                    s.mark_published(&published)?;
+                    s.ingest(fetched, &facts)
+                });
+                match applied {
+                    Ok(out) => {
+                        this.teams.errors.remove(&team);
+                        this.team_notify_new(team, &me, &out.view);
+                        this.teams.join_requests.insert(team, out.join_requests);
+                        this.teams.views.insert(team, out.view);
+                    }
+                    Err(e) => {
+                        this.teams.errors.insert(team, format!("{e:#}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Desktop notifications for new comments and status changes by others
+    /// on tasks we hold, or on any task when we lead.
+    fn team_notify_new(&mut self, team: Id, me: &Identity, view: &TeamView) {
+        let Some(old) = self.teams.views.get(&team) else { return };
+        let seen: HashSet<_> = old.feed.iter().map(|f| f.id).collect();
+        let lead = view.is_lead(&me.id);
+        for f in view.feed.iter().filter(|f| !seen.contains(&f.id)) {
+            if f.author == Some(me.id) || !matches!(f.kind, "comment" | "task.status" | "task.commit") {
+                continue;
+            }
+            let task = f.task.as_ref().and_then(|t| view.tasks.get(t));
+            let mine = task.is_some_and(|t| t.committed == Some(me.id));
+            if !(lead || mine) {
+                continue;
+            }
+            let who = f.author.map(|a| view.name_of(&a)).unwrap_or_default();
+            let title = task.map(|t| t.def.title.clone()).unwrap_or_default();
+            let body = match view.bodies.get(&f.id) {
+                Some(Body::Comment { text, .. }) => text.clone(),
+                Some(Body::TaskStatusChange { status, .. }) => status_label(*status).to_string(),
+                _ => verb(f.kind).to_string(),
+            };
+            if let Err(e) = notify_rust::Notification::new()
+                .appname("Metis")
+                .summary(&format!("{who} · {title}"))
+                .body(&body)
+                .show()
+            {
+                log::warn!("desktop notification failed: {e}");
+            }
+        }
+    }
+
+    // ----- identity ---------------------------------------------------------
+
+    fn team_create_identity(&mut self, cx: &mut Context<Self>) {
+        let name = self.teams.inputs.name.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            return self.show_message("Type the name your team will see first.", cx);
+        }
+        self.teams.busy = true;
+        let task = cx.background_executor().spawn(async move {
+            let store = keystore::default_store();
+            Identity::create(&*store).map(|(me, root)| (me, root.phrase()))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.teams.busy = false;
+                match result.and_then(|(me, phrase)| {
+                    this.store.set_team_identity(&me.id, &me.key_log, &name)?;
+                    Ok((me, phrase))
+                }) {
+                    Ok((me, phrase)) => {
+                        this.teams.identity = Some(me);
+                        this.teams.identity_error = None;
+                        this.teams.phrase = Some(phrase);
+                        this.modal = Some(Modal::TeamPhrase);
+                        this.teams_tick_loop(cx);
+                    }
+                    Err(e) => this.show_error(e, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Rotate Key (§2.2) or, without an identity here, restore it from the
+    /// phrase (a new computer).
+    fn team_apply_phrase(&mut self, cx: &mut Context<Self>) {
+        let phrase = self.teams.inputs.phrase.read(cx).value().trim().to_string();
+        let current = self.teams.identity.clone();
+        let stored = self.store.team_identity().ok().flatten();
+        self.teams.busy = true;
+        let task = cx.background_executor().spawn(async move {
+            let store = keystore::default_store();
+            match current {
+                Some(mut me) => me.rotate(&phrase, &*store).map(|()| (me, true)),
+                None => {
+                    let generation = stored.as_ref().map_or(0, |(_, log, _)| log.current_generation());
+                    let me = Identity::restore(&phrase, generation, &*store)?;
+                    if let Some((id, _, _)) = stored
+                        && id != me.id
+                    {
+                        anyhow::bail!("that recovery phrase belongs to another identity");
+                    }
+                    Ok((me, false))
+                }
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.teams.busy = false;
+                let done = result.and_then(|(me, rotated)| {
+                    let name = this.store.team_identity()?.map(|(_, _, n)| n).unwrap_or_default();
+                    this.store.set_team_identity(&me.id, &me.key_log, &name)?;
+                    if rotated {
+                        for t in this.store.teams()? {
+                            Session::open(&mut this.store, t.id, &me)?.announce_rotation()?;
+                        }
+                    }
+                    Ok((me, rotated))
+                });
+                match done {
+                    Ok((me, rotated)) => {
+                        this.teams.identity = Some(me);
+                        this.teams.identity_error = None;
+                        this.modal = Some(Modal::Preferences(PrefPage::Teams));
+                        this.show_message(
+                            if rotated {
+                                "Key replaced. Your teams will stop accepting the old one."
+                            } else {
+                                "Team identity restored on this computer."
+                            },
+                            cx,
+                        );
+                        this.teams.next_sync = None;
+                        this.teams_tick_loop(cx);
+                    }
+                    Err(e) => this.show_error(e, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ----- team actions -----------------------------------------------------
+
+    fn team_create(&mut self, project: Id, cx: &mut Context<Self>) {
+        let Some(me) = self.teams.identity.clone() else { return };
+        let folder = self.teams.inputs.folder.read(cx).value().trim().to_string();
+        if folder.is_empty() || !std::path::Path::new(&folder).is_dir() {
+            return self.show_message("Choose a folder that exists and that your team shares.", cx);
+        }
+        let name = self.store.project(project).map(|p| p.name.clone()).unwrap_or_default();
+        let my_name = self.store.team_identity().ok().flatten().map(|(_, _, n)| n).unwrap_or_default();
+        match session::create_team(&mut self.store, &me, &my_name, project, &name, json!({"folder": folder})) {
+            Ok(team) => {
+                self.modal = Some(Modal::TeamSettings(team));
+                self.show_message(format!("“{name}” is now a team project. Invite people from Team Settings."), cx);
+                self.team_sync(team, cx);
+            }
+            Err(e) => self.show_error(e, cx),
+        }
+        cx.notify();
+    }
+
+    fn team_save_invite(&mut self, team: Id, cx: &mut Context<Self>) {
+        let config = self.store.team_config(team).unwrap_or_default();
+        let carrier = config.get("carrier").cloned().unwrap_or_default();
+        let invite = match session::invite(&mut self.store, team, carrier) {
+            Ok(i) => i,
+            Err(e) => return self.show_error(e, cx),
+        };
+        let json = match serde_json::to_vec_pretty(&invite.to_json()) {
+            Ok(j) => j,
+            Err(e) => return self.show_error(e.into(), cx),
+        };
+        let name = format!("{}.metis-team-invite.json", invite.name.replace(['/', '\\'], "-"));
+        let dir = dirs::document_dir().unwrap_or_else(|| Self::backup_dir(cx));
+        let receiver = cx.prompt_for_new_path(&dir, Some(&name));
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(path))) = receiver.await else { return };
+            let written = write_private(&path, &json);
+            let _ = this.update(cx, |this, cx| match written {
+                Ok(()) => this.show_message(
+                    format!("Invite saved to {}. Send it privately: whoever has it can ask to join.", path.display()),
+                    cx,
+                ),
+                Err(e) => this.show_error(anyhow::anyhow!("writing {}: {e}", path.display()), cx),
+            });
+        })
+        .detach();
+    }
+
+    fn team_join(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let Some(me) = self.teams.identity.clone() else { return };
+        let invite = match std::fs::read(&path)
+            .map_err(anyhow::Error::from)
+            .and_then(|b| Invite::from_json(&serde_json::from_slice(&b)?))
+        {
+            Ok(i) => i,
+            Err(e) => return self.show_error(e, cx),
+        };
+        let my_name = self.store.team_identity().ok().flatten().map(|(_, _, n)| n).unwrap_or_default();
+        match session::join(&mut self.store, &me, &my_name, &invite) {
+            Ok(team) => {
+                self.modal = None;
+                self.show_message(
+                    format!("Asked to join “{}”. Its tasks appear once a lead accepts you.", invite.name),
+                    cx,
+                );
+                if let Some(p) = self.store.team(team).ok().flatten().and_then(|t| t.project_id) {
+                    self.view = View::Project(p);
+                }
+                self.team_sync(team, cx);
+            }
+            Err(e) => self.show_error(e, cx),
+        }
+        cx.notify();
+    }
+
+    fn team_with_session(
+        &mut self,
+        team: Id,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Session<'_>, &crate::team::verify::Facts) -> anyhow::Result<()>,
+    ) {
+        let Some(me) = self.teams.identity.clone() else { return };
+        let result = (|| {
+            let row = self.store.team(team)?.ok_or_else(|| anyhow::anyhow!("no such team"))?;
+            let facts = session::local_facts(&self.store, &row)?;
+            let mut s = Session::open(&mut self.store, team, &me)?;
+            f(&mut s, &facts)
+        })();
+        match result {
+            Ok(()) => self.team_sync(team, cx),
+            Err(e) => self.show_error(e, cx),
+        }
+        cx.notify();
+    }
+
+    /// The team and task id of a task in a team project, if it's published.
+    pub fn team_task_of(&self, item: Id) -> Option<(Id, String)> {
+        let it = self.store.item(item)?;
+        let team = self.store.team_of_project(it.project_id).ok().flatten()?;
+        let uuid = self.store.item_team_uuid(item).ok().flatten()?;
+        Some((team.id, uuid))
+    }
+
+    fn team_comment(&mut self, item: Id, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((team, uuid)) = self.team_task_of(item) else { return };
+        let text = self.teams.inputs.comment.read(cx).value().trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        self.teams.inputs.comment.update(cx, |i, cx| i.set_value("", window, cx));
+        self.team_with_session(team, cx, move |s, _| s.comment(&uuid, &text, None).map(drop));
+    }
+
+    // ----- menus ------------------------------------------------------------
+
+    /// Project ⋮ menu entries.
+    pub fn team_project_menu(&self, project: Id) -> Vec<MenuItem> {
+        let team = self.store.team_of_project(project).ok().flatten();
+        match team {
+            Some(t) => {
+                let id = t.id;
+                let mut items = vec![MenuItem::entry("Team Settings…", move |this, _, cx| {
+                    this.modal = Some(Modal::TeamSettings(id));
+                    cx.notify();
+                })
+                .icon("users", None)];
+                items.push(
+                    MenuItem::entry("Sync Team Now", move |this, _, cx| this.team_sync(id, cx)).icon("refresh-cw", None),
+                );
+                items
+            }
+            None => vec![
+                MenuItem::entry("Share with Team…", move |this, _, cx| {
+                    this.modal = Some(Modal::TeamCreate(project));
+                    cx.notify();
+                })
+                .icon("users", None)
+                .disabled(self.teams.identity.is_none().then_some("Set up your team identity in Preferences → Accounts → Teams")),
+            ],
+        }
+    }
+
+    // ----- preferences ------------------------------------------------------
+
+    pub fn prefs_teams(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let t = theme(cx).clone();
+        let mut body = vec![];
+        let busy = self.teams.busy;
+        match (&self.teams.identity, self.store.team_identity().ok().flatten()) {
+            (Some(me), Some((_, _, name))) => {
+                let fingerprint = to_hex(&me.id)[..16].to_string();
+                let generation = me.key_log.current_generation();
+                let rotate_sub = format!(
+                    "Key generation {generation}. Do this if this computer or its keys may be compromised; needs your recovery phrase."
+                );
+                let rows = vec![
+                    pref_row("tm-name", "Name", Some("How your teams see you"), div().text_sm().child(name), cx).into_any_element(),
+                    pref_row(
+                        "tm-id",
+                        "Identity",
+                        Some("Give this to a lead to check it's really you"),
+                        div().text_sm().font_family("monospace").child(fingerprint),
+                        cx,
+                    )
+                    .into_any_element(),
+                    pref_row(
+                        "tm-rotate",
+                        "Replace Key…",
+                        Some(rotate_sub.as_str()),
+                        icon("chevron-right", px(16.), t.text_muted),
+                        cx,
+                    )
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.modal = Some(Modal::TeamPhraseEntry);
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                    pref_row(
+                        "tm-join",
+                        "Join a Team…",
+                        Some("Open an invite file a lead sent you"),
+                        icon("chevron-right", px(16.), t.text_muted),
+                        cx,
+                    )
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| this.pick_file("Open team invite", Modal::TeamJoin, cx)))
+                    .into_any_element(),
+                ];
+                body.push(group(Some("Your Team Identity"), rows, cx).into_any_element());
+
+                let teams = self.store.teams().unwrap_or_default();
+                let rows: Vec<AnyElement> = teams
+                    .iter()
+                    .map(|team| {
+                        let id = team.id;
+                        let status = if let Some(e) = self.teams.errors.get(&id) {
+                            format!("Sync failed: {e}")
+                        } else if let Some(v) = self.teams.views.get(&id) {
+                            let role = v.people.get(&me.id).map(|p| p.role);
+                            let role = match role {
+                                Some(Role::Lead) => "Lead",
+                                Some(Role::Member) => "Member",
+                                Some(Role::Removed) => "Removed",
+                                _ => "Waiting to be accepted",
+                            };
+                            format!("{role} · {} people · {} tasks", v.people.len(), v.tasks.values().filter(|t| !t.removed).count())
+                        } else {
+                            "Not synced yet".into()
+                        };
+                        pref_row(
+                            SharedString::from(format!("tm-team-{id}")),
+                            team.name.clone(),
+                            Some(status.as_str()),
+                            icon("chevron-right", px(16.), t.text_muted),
+                            cx,
+                        )
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.modal = Some(Modal::TeamSettings(id));
+                            cx.notify();
+                        }))
+                        .into_any_element()
+                    })
+                    .collect();
+                if !rows.is_empty() {
+                    body.push(group(Some("Teams"), rows, cx).into_any_element());
+                }
+            }
+            (_, stored) => {
+                if let Some(err) = &self.teams.identity_error {
+                    body.push(
+                        div().px(px(4.)).text_sm().text_color(t.danger).child(err.clone()).into_any_element(),
+                    );
+                }
+                let create = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .p(px(12.))
+                    .child(div().text_sm().child(
+                        "Teams let you share a project with people you choose. Each member commits to tasks and posts updates; leads follow everything in an activity feed. Everything is signed and end-to-end encrypted.",
+                    ))
+                    .when(stored.is_none(), |d| {
+                        d.child(Input::new(&self.teams.inputs.name)).child(
+                            div().flex().justify_end().child(
+                                Button::new("tm-create")
+                                    .label(if busy { "Creating…" } else { "Create Team Identity" })
+                                    .primary()
+                                    .disabled(busy)
+                                    .on_click(cx.listener(|this, _, _, cx| this.team_create_identity(cx))),
+                            ),
+                        )
+                    })
+                    .child(
+                        div().flex().justify_end().child(
+                            Button::new("tm-restore")
+                                .label("Restore From Phrase…")
+                                .ghost()
+                                .small()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.modal = Some(Modal::TeamPhraseEntry);
+                                    cx.notify();
+                                })),
+                        ),
+                    );
+                body.push(group(Some("Teams"), vec![create.into_any_element()], cx).into_any_element());
+            }
+        }
+        body.push(
+            div()
+                .px(px(4.))
+                .text_xs()
+                .text_color(t.text_muted)
+                .child(
+                    "Your identity's keys stay in the OS keyring; its recovery phrase is the only way to replace them if this computer is compromised. Team events travel through the shared folder you choose, encrypted; nobody without the team key can read them.",
+                )
+                .into_any_element(),
+        );
+        body
+    }
+
+    // ----- dialogs ----------------------------------------------------------
+
+    pub fn render_team_phrase(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let t = theme(cx).clone();
+        let phrase = self.teams.phrase.clone().unwrap_or_default();
+        let words: Vec<AnyElement> = phrase
+            .split(' ')
+            .enumerate()
+            .map(|(i, w)| {
+                div()
+                    .flex()
+                    .gap(px(6.))
+                    .w(px(130.))
+                    .text_sm()
+                    .child(div().w(px(20.)).text_color(t.text_muted).child(format!("{}.", i + 1)))
+                    .child(w.to_string())
+                    .into_any_element()
+            })
+            .collect();
+        let copy = phrase.clone();
+        self.dialog_frame("team-phrase", 480., cx)
+            .child(self.dialog_header("Team Recovery Phrase", "team-phrase-x", cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .px(px(16.))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .p(px(10.))
+                            .rounded(px(8.))
+                            .bg(t.danger.opacity(0.1))
+                            .child(icon("triangle-alert", px(16.), t.danger))
+                            .child(div().flex_1().text_xs().child(
+                                "Write these words down now and keep them offline. Metis won't show them again. They are the only way to replace your key if this computer is stolen or compromised, and to use your identity on another computer.",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(6.))
+                            .p(px(12.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(t.border_variant)
+                            .bg(t.background)
+                            .children(words),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.))
+                    .p(px(16.))
+                    .child(Button::new("team-phrase-copy").label("Copy").outline().on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                            this.show_message("Recovery phrase copied. Clear your clipboard once you've stored it.", cx);
+                        },
+                    )))
+                    .child(Button::new("team-phrase-done").label("I've Written It Down").primary().on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.teams.phrase = None;
+                            this.modal = Some(Modal::Preferences(PrefPage::Teams));
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .into_any_element()
+    }
+
+    pub fn render_team_phrase_entry(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let t = theme(cx).clone();
+        let rotating = self.teams.identity.is_some();
+        let busy = self.teams.busy;
+        self.dialog_frame("team-phrase-entry", 480., cx)
+            .child(self.dialog_header(if rotating { "Replace Key" } else { "Restore Team Identity" }, "team-pe-x", cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .px(px(16.))
+                    .child(div().text_sm().child(if rotating {
+                        "Type your recovery phrase. Metis makes your next key from it and tells your teams; anything signed with the old key after your last update is refused, and leads move the team to a new key."
+                    } else {
+                        "Type your recovery phrase to use your team identity on this computer."
+                    }))
+                    .child(Input::new(&self.teams.inputs.phrase))
+                    .child(div().text_xs().text_color(t.text_muted).child("Make sure nobody can see your screen.")),
+            )
+            .child(
+                div().flex().justify_end().gap(px(8.)).p(px(16.)).child(
+                    Button::new("team-pe-apply")
+                        .label(if busy { "Working…" } else if rotating { "Replace Key" } else { "Restore" })
+                        .primary()
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, _, cx| this.team_apply_phrase(cx))),
+                ),
+            )
+            .into_any_element()
+    }
+
+    pub fn render_team_create(&mut self, project: Id, cx: &mut Context<Self>) -> AnyElement {
+        let t = theme(cx).clone();
+        let name = self.store.project(project).map(|p| p.name.clone()).unwrap_or_default();
+        self.dialog_frame("team-create", 520., cx)
+            .child(self.dialog_header("Share with Team", "team-create-x", cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .px(px(16.))
+                    .child(div().text_sm().child(format!(
+                        "“{name}” becomes a team project. You'll be its lead: its tasks are shared with the people you accept, who can commit to them, post updates and comment."
+                    )))
+                    .child(div().text_sm().font_weight(FontWeight::BOLD).child("Where updates travel"))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .child(div().flex_1().child(Input::new(&self.teams.inputs.folder)))
+                            .child(Button::new("team-folder-browse").label("Browse…").outline().on_click(cx.listener(
+                                |_this, _, window, cx| {
+                                    let receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
+                                        files: false,
+                                        directories: true,
+                                        multiple: false,
+                                        prompt: Some("Shared folder".into()),
+                                    });
+                                    cx.spawn_in(window, async move |this, cx| {
+                                        let Ok(Ok(Some(paths))) = receiver.await else { return };
+                                        let Some(path) = paths.into_iter().next() else { return };
+                                        let _ = this.update_in(cx, |this, window, cx| {
+                                            this.teams.inputs.folder.update(cx, |i, cx| {
+                                                i.set_value(path.display().to_string(), window, cx)
+                                            });
+                                        });
+                                    })
+                                    .detach();
+                                },
+                            ))),
+                    )
+                    .child(div().text_xs().text_color(t.text_muted).child(
+                        "Each person writes only their own files there, and they're encrypted, so Syncthing, Nextcloud, Dropbox or a network share is fine. A relay server and the on-chain options come with later versions.",
+                    )),
+            )
+            .child(
+                div().flex().justify_end().gap(px(8.)).p(px(16.)).child(
+                    Button::new("team-create-go")
+                        .label("Share")
+                        .primary()
+                        .on_click(cx.listener(move |this, _, _, cx| this.team_create(project, cx))),
+                ),
+            )
+            .into_any_element()
+    }
+
+    pub fn render_team_join(&mut self, path: PathBuf, cx: &mut Context<Self>) -> AnyElement {
+        let t = theme(cx).clone();
+        let invite = std::fs::read(&path)
+            .map_err(anyhow::Error::from)
+            .and_then(|b| Invite::from_json(&serde_json::from_slice(&b)?));
+        let content = match &invite {
+            Ok(i) => div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(div().text_sm().child(format!("You're invited to “{}”.", i.name)))
+                .child(div().text_xs().text_color(t.text_muted).child(
+                    "Joining sends the team's leads a request with your name and identity. You'll see the team's tasks once a lead accepts you.",
+                )),
+            Err(e) => div().text_sm().text_color(t.danger).child(format!("This isn't a team invite: {e}")),
+        };
+        let ok = invite.is_ok() && self.teams.identity.is_some();
+        let p = path.clone();
+        self.dialog_frame("team-join", 480., cx)
+            .child(self.dialog_header("Join Team", "team-join-x", cx))
+            .child(div().px(px(16.)).child(content))
+            .when(self.teams.identity.is_none(), |d| {
+                d.child(div().px(px(16.)).pt(px(8.)).text_xs().text_color(t.danger).child(
+                    "Set up your team identity first (Preferences → Accounts → Teams).",
+                ))
+            })
+            .child(
+                div().flex().justify_end().gap(px(8.)).p(px(16.)).child(
+                    Button::new("team-join-go")
+                        .label("Ask to Join")
+                        .primary()
+                        .disabled(!ok)
+                        .on_click(cx.listener(move |this, _, _, cx| this.team_join(p.clone(), cx))),
+                ),
+            )
+            .into_any_element()
+    }
+
+    pub fn render_team_settings(&mut self, team: Id, cx: &mut Context<Self>) -> AnyElement {
+        let t = theme(cx).clone();
+        let Some(row) = self.store.team(team).ok().flatten() else {
+            return self.dialog_frame("team-settings", 520., cx).child("No such team").into_any_element();
+        };
+        let me = self.teams.identity.as_ref().map(|i| i.id);
+        let view = self.teams.views.get(&team).cloned().unwrap_or_default();
+        let lead = me.is_some_and(|m| view.is_lead(&m)) || (view.people.is_empty() && row.role == "lead");
+        let mut sections: Vec<AnyElement> = vec![];
+
+        // Join requests (leads).
+        let requests = self.teams.join_requests.get(&team).cloned().unwrap_or_default();
+        if lead && !requests.is_empty() {
+            let rows: Vec<AnyElement> = requests
+                .into_iter()
+                .map(|(id, name)| {
+                    let n2 = name.clone();
+                    div()
+                        .id(SharedString::from(format!("tm-req-{}", to_hex(&id))))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .px(px(12.))
+                        .py(px(8.))
+                        .child(icon("user-plus", px(16.), t.text))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(div().text_sm().child(if name.is_empty() { "Someone".into() } else { name.clone() }))
+                                .child(div().text_xs().text_color(t.text_muted).font_family("monospace").child(to_hex(&id)[..16].to_string())),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("tm-accept-{}", to_hex(&id))))
+                                .label("Accept")
+                                .small()
+                                .primary()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let n = n2.clone();
+                                    this.team_with_session(team, cx, move |s, f| s.accept(f, &id, &n));
+                                })),
+                        )
+                        .into_any_element()
+                })
+                .collect();
+            sections.push(group(Some("Asking to Join"), rows, cx).into_any_element());
+        }
+
+        // People.
+        let rows: Vec<AnyElement> = view
+            .people
+            .values()
+            .filter(|p| matches!(p.role, Role::Lead | Role::Member))
+            .map(|p| {
+                let id = p.id;
+                let role = if p.role == Role::Lead { "Lead" } else { "Member" };
+                let doing = view.tasks_of(&id).count();
+                let removable = lead && p.role == Role::Member;
+                div()
+                    .id(SharedString::from(format!("tm-person-{}", to_hex(&id))))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(12.))
+                    .py(px(8.))
+                    .child(icon(if p.role == Role::Lead { "crown" } else { "user" }, px(16.), t.text))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_sm().child(format!(
+                                "{}{}",
+                                view.name_of(&id),
+                                if Some(id) == me { " (you)" } else { "" }
+                            )))
+                            .child(div().text_xs().text_color(t.text_muted).child(format!(
+                                "{role} · {doing} task{} · key {}",
+                                if doing == 1 { "" } else { "s" },
+                                p.current().map_or(0, |e| e.generation)
+                            ))),
+                    )
+                    .when(removable, |d| {
+                        d.child(
+                            Button::new(SharedString::from(format!("tm-remove-{}", to_hex(&id))))
+                                .label("Remove")
+                                .small()
+                                .ghost()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.team_with_session(team, cx, move |s, f| s.remove(f, &id, None));
+                                })),
+                        )
+                    })
+                    .into_any_element()
+            })
+            .collect();
+        if !rows.is_empty() {
+            sections.push(group(Some("People"), rows, cx).into_any_element());
+        }
+        if let Some(e) = self.teams.errors.get(&team) {
+            sections.push(div().px(px(4.)).text_xs().text_color(t.danger).child(e.clone()).into_any_element());
+        }
+        let config = self.store.team_config(team).unwrap_or_default();
+        let folder = config.get("carrier").and_then(|c| c.get("folder")).and_then(|f| f.as_str()).unwrap_or("").to_string();
+        sections.push(
+            div()
+                .px(px(4.))
+                .text_xs()
+                .text_color(t.text_muted)
+                .child(format!(
+                    "Updates travel through {}. {} event(s) couldn't be verified and are not shown.",
+                    if folder.is_empty() { "nothing yet".to_string() } else { folder },
+                    view.rejected
+                ))
+                .into_any_element(),
+        );
+
+        let mut buttons = div().flex().justify_end().gap(px(8.)).p(px(16.));
+        buttons = buttons.child(
+            Button::new("tm-sync")
+                .label("Sync Now")
+                .ghost()
+                .on_click(cx.listener(move |this, _, _, cx| this.team_sync(team, cx))),
+        );
+        if lead {
+            buttons = buttons.child(
+                Button::new("tm-invite")
+                    .label("Save Invite…")
+                    .primary()
+                    .on_click(cx.listener(move |this, _, _, cx| this.team_save_invite(team, cx))),
+            );
+        }
+        self.dialog_frame("team-settings", 520., cx)
+            .max_h(px(640.))
+            .child(self.dialog_header("Team Settings", "team-settings-x", cx))
+            .child(
+                div()
+                    .id("team-settings-body")
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .px(px(16.))
+                    .overflow_y_scroll()
+                    .child(div().text_lg().font_weight(FontWeight::BOLD).child(row.name.clone()))
+                    .children(sections),
+            )
+            .child(buttons)
+            .into_any_element()
+    }
+
+    // ----- task details -----------------------------------------------------
+
+    /// The details panel's team section for a published team task.
+    pub fn team_detail_section(&self, item: Id, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (team, uuid) = self.team_task_of(item)?;
+        let t = theme(cx).clone();
+        let me = self.teams.identity.as_ref()?.id;
+        let view = self.teams.views.get(&team)?.clone();
+        let task = view.tasks.get(&uuid)?.clone();
+        let lead = view.is_lead(&me);
+        let mine = task.committed == Some(me);
+
+        let holder = match task.committed {
+            Some(h) if h == me => "You're doing this".to_string(),
+            Some(h) => format!("{} is doing this", view.name_of(&h)),
+            None => "Nobody has taken this yet".to_string(),
+        };
+        let status = task.status.map(status_label).unwrap_or("No status");
+        let u1 = uuid.clone();
+        let u2 = uuid.clone();
+        let header = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(icon("users", px(16.), t.text))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().text_sm().child(holder))
+                    .child(div().text_xs().text_color(t.text_muted).child(match &task.status_reason {
+                        Some(r) => format!("{status}: {r}"),
+                        None => status.to_string(),
+                    })),
+            )
+            .when(task.committed.is_none(), |d| {
+                d.child(
+                    Button::new("team-take")
+                        .label("I'll Do This")
+                        .small()
+                        .primary()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let u = u1.clone();
+                            this.team_with_session(team, cx, move |s, _| s.commit(&u));
+                        })),
+                )
+            })
+            .when(mine, |d| {
+                d.child(
+                    Button::new("team-release")
+                        .label("Release")
+                        .small()
+                        .ghost()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let u = u2.clone();
+                            this.team_with_session(team, cx, move |s, _| s.release(&u));
+                        })),
+                )
+            })
+            .when(mine || lead, |d| {
+                let u = uuid.clone();
+                d.child(
+                    div()
+                        .relative()
+                        .child(self.track_anchor("team-status"))
+                        .child(Button::new("team-status").label("Status").small().outline().on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                let items = [TaskStatus::InProgress, TaskStatus::Blocked, TaskStatus::Done, TaskStatus::Reopened]
+                                    .into_iter()
+                                    .map(|st| {
+                                        let u = u.clone();
+                                        MenuItem::entry(status_label(st), move |this, _, cx| {
+                                            let u = u.clone();
+                                            this.team_with_session(team, cx, move |s, _| s.set_status(&u, st, None));
+                                        })
+                                    })
+                                    .collect();
+                                this.open_menu_below("team-status", true, items, window, cx);
+                            },
+                        ))),
+                )
+            });
+
+        let entries: Vec<AnyElement> = task
+            .thread
+            .iter()
+            .filter(|id| !view.replaced.contains_key(*id))
+            .filter_map(|id| {
+                let body = view.bodies.get(id)?;
+                let f = view.feed.iter().find(|f| f.id == *id)?;
+                let who = f.author.map(|a| view.name_of(&a)).unwrap_or_else(|| "Anonymous member".into());
+                let text = match body {
+                    Body::Comment { text, .. } => text.clone(),
+                    Body::TaskStatusChange { status, reason, .. } => match reason {
+                        Some(r) => format!("set status to {}: {r}", status_label(*status)),
+                        None => format!("set status to {}", status_label(*status)),
+                    },
+                    Body::TaskCommit { .. } if f.applied => "took this task".into(),
+                    Body::TaskCommit { .. } => "wanted to take this task (already taken)".into(),
+                    Body::TaskRelease { .. } => "released this task".into(),
+                    Body::Attachment { name, .. } => format!("attached {name}"),
+                    Body::Notarized { .. } => "notarized the result".into(),
+                    _ => return None,
+                };
+                let comment = matches!(body, Body::Comment { .. });
+                Some(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .py(px(6.))
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(6.))
+                                .text_xs()
+                                .child(div().font_weight(FontWeight::BOLD).child(who))
+                                .child(div().text_color(t.text_muted).child(short_time(&f.time)))
+                                .when(!f.applied, |d| d.child(div().text_color(t.text_muted).child("· not applied"))),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .whitespace_normal()
+                                .when(!comment, |d| d.text_color(t.text_muted))
+                                .child(text),
+                        )
+                        .into_any_element(),
+                )
+            })
+            .collect();
+
+        let composer = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(Input::new(&self.teams.inputs.comment))
+            .child(
+                div().flex().justify_end().child(
+                    Button::new("team-comment-send")
+                        .label("Comment")
+                        .small()
+                        .primary()
+                        .on_click(cx.listener(move |this, _, window, cx| this.team_comment(item, window, cx))),
+                ),
+            );
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .p(px(12.))
+                .rounded(px(10.))
+                .bg(t.elevated)
+                .border_1()
+                .border_color(t.border_variant)
+                .child(header)
+                .children(entries)
+                .child(composer)
+                .into_any_element(),
+        )
+    }
+
+    // ----- Activity view ------------------------------------------------------
+
+    pub fn has_teams(&self) -> bool {
+        self.store.teams().is_ok_and(|t| !t.is_empty())
+    }
+
+    pub fn render_activity_body(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let t = theme(cx).clone();
+        let teams = self.store.teams().unwrap_or_default();
+        let mut rows: Vec<AnyElement> = vec![];
+
+        // Filter chips.
+        let filter = self.teams.activity_team;
+        let mut chips = div().flex().flex_wrap().gap(px(6.)).pb(px(8.));
+        let chip = |id: SharedString, label: String, on: bool| {
+            div()
+                .id(id)
+                .px(px(10.))
+                .py(px(3.))
+                .rounded(px(12.))
+                .text_xs()
+                .cursor_pointer()
+                .border_1()
+                .border_color(if on { t.accent } else { t.border_variant })
+                .when(on, |d| d.bg(t.accent.opacity(0.12)))
+                .child(label)
+        };
+        chips = chips.child(chip("act-all".into(), "All teams".into(), filter.is_none()).on_click(cx.listener(|this, _, _, cx| {
+            this.teams.activity_team = None;
+            cx.notify();
+        })));
+        for team in &teams {
+            let id = team.id;
+            chips = chips.child(
+                chip(SharedString::from(format!("act-team-{id}")), team.name.clone(), filter == Some(id)).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.teams.activity_team = Some(id);
+                        cx.notify();
+                    },
+                )),
+            );
+        }
+        rows.push(chips.into_any_element());
+
+        // Join requests first.
+        for team in &teams {
+            if filter.is_some_and(|f| f != team.id) {
+                continue;
+            }
+            for (_, name) in self.teams.join_requests.get(&team.id).cloned().unwrap_or_default() {
+                let id = team.id;
+                rows.push(
+                    div()
+                        .id(SharedString::from(format!("act-req-{id}-{name}")))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .p(px(10.))
+                        .rounded(px(8.))
+                        .bg(t.accent.opacity(0.08))
+                        .cursor_pointer()
+                        .child(icon("user-plus", px(16.), t.accent))
+                        .child(div().flex_1().text_sm().child(format!(
+                            "{} asks to join {}",
+                            if name.is_empty() { "Someone" } else { &name },
+                            team.name
+                        )))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.modal = Some(Modal::TeamSettings(id));
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                );
+            }
+        }
+
+        let mut entries: Vec<(String, AnyElement)> = vec![];
+        for team in &teams {
+            if filter.is_some_and(|f| f != team.id) {
+                continue;
+            }
+            let Some(view) = self.teams.views.get(&team.id) else { continue };
+            for f in view.feed.iter().take(200) {
+                let who = f.author.map(|a| view.name_of(&a)).unwrap_or_else(|| "Anonymous member".into());
+                let task_title = f.task.as_ref().and_then(|t| view.tasks.get(t)).map(|t| t.def.title.clone());
+                let extra = match view.bodies.get(&f.id) {
+                    Some(Body::Comment { text, .. }) => Some(text.clone()),
+                    Some(Body::TaskStatusChange { status, reason, .. }) => Some(match reason {
+                        Some(r) => format!("{}: {r}", status_label(*status)),
+                        None => status_label(*status).to_string(),
+                    }),
+                    _ => None,
+                };
+                let item = f.task.as_ref().and_then(|u| self.store.item_by_team_uuid(u).ok().flatten());
+                let line = format!(
+                    "{who} {}{}",
+                    verb(f.kind),
+                    task_title.map(|t| format!(" “{t}”")).unwrap_or_default()
+                );
+                let el = div()
+                    .id(SharedString::from(format!("act-{}", to_hex(&f.id))))
+                    .flex()
+                    .gap(px(10.))
+                    .px(px(8.))
+                    .py(px(8.))
+                    .rounded(px(8.))
+                    .when(item.is_some(), |d| d.cursor_pointer().hover(|s| s.bg(t.element_hover)))
+                    .child(icon(
+                        match f.kind {
+                            "comment" => "message-square",
+                            "task.commit" | "task.release" => "hand",
+                            "task.status" => "activity",
+                            "identity" | "member.certify" | "member.revoke" => "users",
+                            "key.rotate" => "key-round",
+                            _ => "circle-dot",
+                        },
+                        px(16.),
+                        t.text_muted,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(div().text_sm().child(line))
+                            .when_some(extra, |d, x| {
+                                d.child(div().text_sm().text_color(t.text_muted).whitespace_normal().line_clamp(3).child(x))
+                            })
+                            .child(div().text_xs().text_color(t.text_muted).child(format!(
+                                "{} · {}{}",
+                                team.name,
+                                short_time(&f.time),
+                                if f.applied { "" } else { " · not applied" }
+                            ))),
+                    )
+                    .when_some(item, |d, id| d.on_click(cx.listener(move |this, _, window, cx| this.open_details(id, window, cx))))
+                    .into_any_element();
+                entries.push((f.time.clone(), el));
+            }
+        }
+        entries.sort_by(|a, b| b.0.cmp(&a.0));
+        let empty = entries.is_empty();
+        rows.extend(entries.into_iter().map(|(_, e)| e));
+        if empty {
+            rows.push(
+                div()
+                    .py(px(24.))
+                    .text_sm()
+                    .text_color(t.text_muted)
+                    .child(if teams.is_empty() {
+                        "No team projects yet. Share a project from its ⋮ menu, or join a team from Preferences → Accounts → Teams."
+                    } else {
+                        "Nothing yet. Updates from your teams show up here."
+                    })
+                    .into_any_element(),
+            );
+        }
+        rows
+    }
+
+    // ----- status bar ---------------------------------------------------------
+
+    pub fn team_status_item(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.teams.identity.is_none() || !self.has_teams() {
+            return None;
+        }
+        let t = theme(cx).clone();
+        let (text, color) = if !self.teams.syncing.is_empty() {
+            ("Team sync…".to_string(), t.text_muted)
+        } else if let Some(e) = self.teams.errors.values().next() {
+            (format!("Team sync failed: {}", e.chars().take(60).collect::<String>()), t.danger)
+        } else {
+            ("Teams up to date".to_string(), t.text_muted)
+        };
+        let requests: usize = self.teams.join_requests.values().map(Vec::len).sum();
+        Some(
+            div()
+                .id("sb-teams")
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .h(px(20.))
+                .px(px(6.))
+                .rounded(px(4.))
+                .cursor_pointer()
+                .hover(|s| s.bg(t.element_hover))
+                .child(icon("users", px(13.), color))
+                .child(div().text_color(color).child(if requests > 0 {
+                    format!("{text} · {requests} asking to join")
+                } else {
+                    text
+                }))
+                .on_click(cx.listener(|this, _, window, cx| this.navigate(View::Activity, window, cx)))
+                .into_any_element(),
+        )
+    }
+}
+
+/// Write a file only its owner can read (an invite is a secret until used).
+fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    opts.open(path)?.write_all(bytes)
+}
