@@ -713,6 +713,102 @@ impl Workspace {
         .detach();
     }
 
+    /// Run (or resume) a team contract's staged deploy in the background. If
+    /// it stops halfway, the address and genesis are kept in the team's
+    /// config, and Team Settings offers to finish it.
+    #[cfg(feature = "native")]
+    fn team_run_deploy(
+        &mut self,
+        team: Id,
+        notary: Arc<crate::notarize::Notary>,
+        genesis: crate::team::program::TeamGenesis,
+        resume: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let network = notary.config().network.id().to_string();
+        let seen: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(resume.clone()));
+        let seen_bg = seen.clone();
+        let task = cx.background_executor().spawn(async move {
+            let on_address = move |a: &str| {
+                if let Ok(mut s) = seen_bg.lock() {
+                    *s = Some(a.to_string());
+                }
+            };
+            notary.team_deploy(&genesis, resume.as_deref(), &on_address)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                let mut config = this.store.team_config(team).unwrap_or_default();
+                match result {
+                    Ok(address) => {
+                        if let Some(o) = config.as_object_mut() {
+                            o.remove("pending_deploy");
+                        }
+                        let _ = this.store.set_team_config(team, &config);
+                        if let Err(e) = this.store.set_team_chain(team, &network, &address) {
+                            return this.show_error(e, cx);
+                        }
+                        this.show_message("The team is recorded on Midnight. Invite people from Team Settings.", cx);
+                        this.team_sync(team, cx);
+                    }
+                    Err(e) => {
+                        let address = seen.lock().ok().and_then(|s| s.clone());
+                        config["pending_deploy"] = json!({
+                            "address": address,
+                            "network": network,
+                            "policy": to_hex(&genesis.policy),
+                            "first_lead": to_hex(&genesis.first_lead),
+                            "first_next": to_hex(&genesis.first_next),
+                            "first_identity": to_hex(&genesis.first_identity),
+                            "payer": to_hex(&genesis.payer),
+                            "inactive_secs": genesis.inactive_secs,
+                            "notice_secs": genesis.notice_secs,
+                            "anon_daily_limit": genesis.anon_daily_limit,
+                        });
+                        let _ = this.store.set_team_config(team, &config);
+                        this.show_error(anyhow::anyhow!("recording the team on Midnight stopped: {e}. Finish it from Team Settings."), cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Finish an interrupted staged deploy (Team Settings).
+    fn team_resume_deploy(&mut self, team: Id, cx: &mut Context<Self>) {
+        #[cfg(feature = "native")]
+        {
+            let Some(notary) = self.notarize.notary.clone() else {
+                return self.show_message("Turn on Notarize first.", cx);
+            };
+            let config = self.store.team_config(team).unwrap_or_default();
+            let p = &config["pending_deploy"];
+            let h = |k: &str| crate::team::crypto::from_hex_n::<32>(p[k].as_str().unwrap_or(""));
+            let genesis = (|| -> anyhow::Result<_> {
+                Ok(crate::team::program::TeamGenesis {
+                    policy: h("policy")?,
+                    first_lead: h("first_lead")?,
+                    first_next: h("first_next")?,
+                    first_identity: h("first_identity")?,
+                    payer: h("payer")?,
+                    inactive_secs: p["inactive_secs"].as_u64().unwrap_or(0),
+                    notice_secs: p["notice_secs"].as_u64().unwrap_or(0),
+                    anon_daily_limit: p["anon_daily_limit"].as_u64().unwrap_or(0) as u8,
+                })
+            })();
+            let genesis = match genesis {
+                Ok(g) => g,
+                Err(e) => return self.show_error(e, cx),
+            };
+            let resume = p["address"].as_str().map(String::from);
+            self.show_message("Finishing the team's record on Midnight…", cx);
+            self.team_run_deploy(team, notary, genesis, resume, cx);
+        }
+        #[cfg(not(feature = "native"))]
+        let _ = (team, cx);
+    }
+
     /// After a key replacement: rotate our lead id in every on-chain team
     /// where the chain knows an older generation of ours (needs the phrase).
     fn team_rotate_on_chain(&mut self, me: &Identity, phrase: &str, cx: &mut Context<Self>) {
@@ -828,23 +924,8 @@ impl Workspace {
                 Ok(g) => g,
                 Err(e) => return self.show_error(e, cx),
             };
-            let network = notary.config().network.id().to_string();
-            self.show_message(format!("Recording “{name}” on Midnight… This takes a minute and a small DUST fee."), cx);
-            let task = cx.background_executor().spawn(async move { notary.team_deploy(&genesis) });
-            cx.spawn(async move |this, cx| {
-                let result = task.await;
-                let _ = this.update(cx, |this, cx| match result {
-                    Ok(address) => {
-                        if let Err(e) = this.store.set_team_chain(team, &network, &address) {
-                            return this.show_error(e, cx);
-                        }
-                        this.show_message(format!("“{name}” is recorded on Midnight. Invite people from Team Settings."), cx);
-                        this.team_sync(team, cx);
-                    }
-                    Err(e) => this.show_error(anyhow::anyhow!("recording the team on Midnight failed: {e}"), cx),
-                });
-            })
-            .detach();
+            self.show_message(format!("Recording “{name}” on Midnight… This takes a couple of minutes and a small DUST fee."), cx);
+            self.team_run_deploy(team, notary, genesis, None, cx);
         }
         #[cfg(not(feature = "native"))]
         {
@@ -1986,6 +2067,14 @@ impl Workspace {
         );
 
         let mut buttons = div().flex().justify_end().gap(px(8.)).p(px(16.));
+        if lead && row.contract_address.is_empty() && !config["pending_deploy"].is_null() {
+            buttons = buttons.child(
+                Button::new("tm-resume-deploy")
+                    .label("Finish Recording on Midnight")
+                    .outline()
+                    .on_click(cx.listener(move |this, _, _, cx| this.team_resume_deploy(team, cx))),
+            );
+        }
         buttons = buttons.child(
             Button::new("tm-sync")
                 .label("Sync Now")
@@ -2769,6 +2858,13 @@ fn read_team_state(indexer_url: &str, address: &str) -> anyhow::Result<crate::te
     let bytes = crate::native::chain::Indexer::new(indexer_url)?
         .contract_state(address)?
         .ok_or_else(|| anyhow::anyhow!("the indexer knows no team contract at {address}"))?;
+    // Only a finished, immutable team contract with the compiled circuits
+    // is trusted (a staged deploy that stopped halfway isn't).
+    let cs = crate::native::tx::decode_contract_state(&bytes)?;
+    match crate::team::program::team_contract_status(&cs)? {
+        crate::team::program::TeamContractStatus::Final => {}
+        _ => anyhow::bail!("the team contract at {address} isn't finished: its deploy stopped halfway; the lead who created it can resume it"),
+    }
     crate::team::contract::TeamState::decode(&bytes)
 }
 

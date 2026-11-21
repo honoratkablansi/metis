@@ -1349,9 +1349,14 @@ impl Notary {
     /// Deploy a team contract (`docs/TEAMS.md` §3.3) from the Notarize
     /// wallet. Returns its address. Native backend only.
     #[cfg(feature = "native")]
-    pub fn team_deploy(&self, genesis: &crate::team::program::TeamGenesis) -> Result<String, NotaryError> {
+    pub fn team_deploy(
+        &self,
+        genesis: &crate::team::program::TeamGenesis,
+        resume: Option<&str>,
+        on_address: &(dyn Fn(&str) + Sync),
+    ) -> Result<String, NotaryError> {
         match &self.0 {
-            Engine::Native(n) => n.team_deploy(genesis),
+            Engine::Native(n) => n.team_deploy(genesis, resume, on_address),
             Engine::Sidecar(_) => Err(NotaryError::Config("Teams on Midnight need the built-in Notarize engine.".into())),
         }
     }

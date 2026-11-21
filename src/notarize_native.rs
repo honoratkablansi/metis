@@ -245,11 +245,22 @@ impl NativeNotary {
 
     /// Deploy a team contract in stages, one transaction (and one sync) at
     /// a time, until it is final. Returns its address.
-    pub fn team_deploy(&self, genesis: &crate::team::program::TeamGenesis) -> Result<String, NotaryError> {
+    /// `resume`: the address of a staged deploy that stopped halfway.
+    /// `on_address` learns the address as soon as the first stage landed,
+    /// so an interrupted deploy can be resumed.
+    pub fn team_deploy(
+        &self,
+        genesis: &crate::team::program::TeamGenesis,
+        resume: Option<&str>,
+        on_address: &(dyn Fn(&str) + Sync),
+    ) -> Result<String, NotaryError> {
         let _one_at_a_time = lock(&self.sending);
         native::team_deploy_stages(
-            None,
+            resume.map(String::from),
             |at| {
+                if let Some(a) = at {
+                    on_address(a);
+                }
                 self.send(
                     "team deploy",
                     |s, hooks| native::team_deploy_synced(s, &self.endpoints, genesis, at, hooks),
