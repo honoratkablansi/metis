@@ -256,7 +256,7 @@ Metis downloads each on first use and checks it against the hashes in
 points at a local copy).
 
 Everything also works from the command line (`metis team …`, see below).
-The design is in [docs/TEAMS.md](docs/TEAMS.md).
+The design is in [docs/TEAMS.md](https://github.com/honoratkablansi/midnight-dapp-dev-planning/blob/main/projects/solutions/metis/doc/TEAMS.md).
 
 ## Habits
 
@@ -337,7 +337,7 @@ contract's prover keys come from `midnight/stake/`). The contract and its
 review are in [midnight/stake/FINDINGS.md](midnight/stake/FINDINGS.md).
 
 The design, including what's planned next, is in
-[docs/HABITS.md](docs/HABITS.md).
+[docs/HABITS.md](https://github.com/honoratkablansi/midnight-dapp-dev-planning/blob/main/projects/solutions/metis/doc/HABITS.md).
 
 ## Command line
 
@@ -366,8 +366,8 @@ Data lives in `$XDG_DATA_HOME/metis/` (override with `METIS_DATA_DIR`).
 
 ## Developing Notarize
 
-Notarize is designed in [docs/NOTARIZE.md](docs/NOTARIZE.md). Mainnet isn't supported yet;
-[docs/MAINNET.md](docs/MAINNET.md) lists what it needs. The in-app
+Notarize is designed in [docs/NOTARIZE.md](https://github.com/honoratkablansi/midnight-dapp-dev-planning/blob/main/projects/solutions/metis/doc/NOTARIZE.md). Mainnet isn't supported yet;
+[docs/MAINNET.md](https://github.com/honoratkablansi/midnight-dapp-dev-planning/blob/main/projects/solutions/metis/doc/MAINNET.md) lists what it needs. The in-app
 backend is `src/notarize_native.rs` over `src/native/` (cargo feature
 `native`, on by default). Its Midnight side lives in `midnight/`: the notary
 contract (`midnight/contract`), a local devnet with test wallets and

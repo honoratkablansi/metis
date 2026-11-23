@@ -26,7 +26,7 @@ here fails the release. See "Releases" in the README.
     locked). Unsettled weeks come back after 2 days. **Stakes…** shows your
     stakes and the weeks you referee.
 
-  Designed in [docs/HABITS.md](docs/HABITS.md).
+  Designed in [docs/HABITS.md](https://github.com/honoratkablansi/midnight-dapp-dev-planning/blob/main/projects/solutions/metis/doc/HABITS.md).
 - **Teams.** Share a project with people you choose (Project ⋮ → Share
   with Team). Members commit to tasks (**I'll Do This**), set a status
   (in progress, blocked, done), comment and attach files in the task's
@@ -42,7 +42,7 @@ here fails the release. See "Releases" in the README.
   change needs every lead's approval, an inactive lead can be removed
   after a notice period, members can be listed on-chain, and updates are
   anchored in batches. `metis team …` does it all from the command line.
-  Designed in [docs/TEAMS.md](docs/TEAMS.md).
+  Designed in [docs/TEAMS.md](https://github.com/honoratkablansi/midnight-dapp-dev-planning/blob/main/projects/solutions/metis/doc/TEAMS.md).
 - **Icon & Color Sets.** Preferences → Appearance has a new choice of
   three Midnight sets, inspired by the Midnight brand colours (black, white
   and blue). Each comes with its own isometric icons, drawn in the same
@@ -115,7 +115,7 @@ here fails the release. See "Releases" in the README.
 - The zero-knowledge parameters (about 33 MB) are downloaded the first time
   you notarize, checked against pinned hashes, and cached.
 
-Design and verification: [docs/NOTARIZE.md](docs/NOTARIZE.md).
+Design and verification: [docs/NOTARIZE.md](https://github.com/honoratkablansi/midnight-dapp-dev-planning/blob/main/projects/solutions/metis/doc/NOTARIZE.md).
 
 ## v0.1.5
 
