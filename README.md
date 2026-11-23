@@ -118,7 +118,7 @@ Data lives in `$XDG_DATA_HOME/metis/` (override with `METIS_DATA_DIR`).
 
 ## Developing Notarize
 
-Notarize is designed in [docs/NOTARIZE.md](docs/NOTARIZE.md). Its Midnight
+Notarize is designed in [docs/NOTARIZE.md](https://github.com/honoratkablansi/midnight-dapp-dev-planning/blob/main/projects/solutions/metis/doc/NOTARIZE.md). Its Midnight
 side lives in `midnight/`: the notary contract (`midnight/contract`), the
 Node sidecar that Metis talks to over stdin/stdout (`midnight/sidecar`), and
 a local devnet with test wallets and end-to-end tests (`midnight/devnet`).
