@@ -382,6 +382,25 @@ tests. In development Metis finds the sidecar
 at `midnight/sidecar/dist/main.js` (`npm ci && npm run build` there);
 `METIS_SIDECAR` and `METIS_NODE` override it and the `node` binary.
 
+## Documentation
+
+All of Metis's documentation (design docs, plans and mockups) lives in the
+planning repository, in
+[projects/solutions/metis/doc](https://github.com/honoratkablansi/midnight-dapp-dev-planning/tree/main/projects/solutions/metis/doc),
+not in this repository. Put new documents there too. Only the README's
+screenshots stay here, in `docs/screenshots/`.
+
+| Document | What it covers |
+|---|---|
+| [DESIGN.md](https://github.com/honoratkablansi/midnight-dapp-dev-planning/blob/main/projects/solutions/metis/doc/DESIGN.md) | Overall design and scope |
+| [NOTARIZE.md](https://github.com/honoratkablansi/midnight-dapp-dev-planning/blob/main/projects/solutions/metis/doc/NOTARIZE.md) | Notarize on Midnight |
+| [MAINNET.md](https://github.com/honoratkablansi/midnight-dapp-dev-planning/blob/main/projects/solutions/metis/doc/MAINNET.md) | What mainnet support needs |
+| [TEAMS.md](https://github.com/honoratkablansi/midnight-dapp-dev-planning/blob/main/projects/solutions/metis/doc/TEAMS.md) | Teams |
+| [HABITS.md](https://github.com/honoratkablansi/midnight-dapp-dev-planning/blob/main/projects/solutions/metis/doc/HABITS.md) | Habits, seals and stakes |
+| [ANDROID.md](https://github.com/honoratkablansi/midnight-dapp-dev-planning/blob/main/projects/solutions/metis/doc/ANDROID.md) | Android app plan and repository layout |
+| [ANDROID-UX.md](https://github.com/honoratkablansi/midnight-dapp-dev-planning/blob/main/projects/solutions/metis/doc/ANDROID-UX.md) | Android visual and UX concept, with mockups |
+| [LOGO.md](https://github.com/honoratkablansi/midnight-dapp-dev-planning/blob/main/projects/solutions/metis/doc/LOGO.md) | Logo and brand marks |
+
 ## Releases
 
 Pushing a `v*` tag builds Linux and Windows assets and publishes a GitHub
