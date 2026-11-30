@@ -19,9 +19,10 @@ val cargoTargetDir: File = System.getenv("METIS_ANDROID_TARGET_DIR")?.let(::File
 /** The version: `-Pmetis.version=1.2.3` (the release workflow passes the tag). */
 val metisVersion: String = (findProperty("metis.version") as String?)?.removePrefix("v") ?: "0.1.0"
 
-/** 1.2.3 → 1002003; anything else (dev builds) → 1. */
+/** 1.2.3 → 1002003; anything else (dev builds like 0.0.0-dev+sha) → 1. */
 val metisVersionCode: Int = Regex("^(\\d+)\\.(\\d+)\\.(\\d+)").find(metisVersion)
-    ?.destructured?.let { (a, b, c) -> a.toInt() * 1_000_000 + b.toInt() * 1_000 + c.toInt() } ?: 1
+    ?.destructured?.let { (a, b, c) -> a.toInt() * 1_000_000 + b.toInt() * 1_000 + c.toInt() }
+    ?.takeIf { it > 0 } ?: 1
 
 /** rustls-platform-verifier's Android component must match the crate in Cargo.lock. */
 val rustlsVerifierVersion: String = File(repoRoot, "Cargo.lock").readLines().let { lines ->
@@ -51,17 +52,6 @@ android {
         ndk { abiFilters += rustAbis }
     }
 
-    buildTypes {
-        release {
-            isMinifyEnabled = true
-            isShrinkResources = true
-            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            // Signed with the debug key unless a release key is configured
-            // (METIS_KEYSTORE / METIS_KEYSTORE_PASSWORD / METIS_KEY_ALIAS).
-            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
-        }
-    }
-
     signingConfigs {
         val store = System.getenv("METIS_KEYSTORE")
         if (store != null) {
@@ -71,6 +61,17 @@ android {
                 keyAlias = System.getenv("METIS_KEY_ALIAS") ?: "metis"
                 keyPassword = System.getenv("METIS_KEY_PASSWORD") ?: System.getenv("METIS_KEYSTORE_PASSWORD")
             }
+        }
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            // Signed with the debug key unless a release key is configured
+            // (METIS_KEYSTORE / METIS_KEYSTORE_PASSWORD / METIS_KEY_ALIAS).
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
         }
     }
 
