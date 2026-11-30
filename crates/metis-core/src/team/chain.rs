@@ -140,6 +140,9 @@ pub fn my_generation(
     })
 }
 
+/// `(old_id, new_id, new_next_commitment, next_secret)` for an on-chain rotation.
+pub type RotationArgs = ([u8; 32], [u8; 32], [u8; 32], [u8; 32]);
+
 /// The arguments of a rotation on-chain for generation `from` → `from + 1`
 /// (needs the phrase for the commitment to `from + 2`).
 pub fn rotation(
@@ -147,7 +150,7 @@ pub fn rotation(
     from: u32,
     team: &uuid::Uuid,
     role: ChainRole,
-) -> Result<([u8; 32], [u8; 32], [u8; 32], [u8; 32])> {
+) -> Result<RotationArgs> {
     let old = ids_from_root(root, from, team, role);
     let new = ids_from_root(root, from + 1, team, role);
     let next_secret = team_secret(&root.generation(from + 1), team);

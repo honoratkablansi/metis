@@ -127,17 +127,17 @@ mod tests {
         let plain: Vec<u8> = (0..(CHUNK * 2 + 123)).map(|i| (i % 251) as u8).collect();
         let blob = seal(&key, &id, &plain).unwrap();
         let h = sha256(&plain);
-        assert_eq!(open(&[key.clone()], &id, &blob, &h).unwrap(), plain);
+        assert_eq!(open(std::slice::from_ref(&key), &id, &blob, &h).unwrap(), plain);
         // Plaintext doesn't appear in the ciphertext.
         assert!(!blob.windows(64).any(|w| w == &plain[1000..1064]));
         // Wrong key, wrong blob id, wrong hash.
         assert!(open(&[TeamKey::generate(3).unwrap()], &id, &blob, &h).is_err());
-        assert!(open(&[key.clone()], &[8u8; 32], &blob, &h).is_err());
-        assert!(open(&[key.clone()], &id, &blob, &[0; 32]).is_err());
+        assert!(open(std::slice::from_ref(&key), &[8u8; 32], &blob, &h).is_err());
+        assert!(open(std::slice::from_ref(&key), &id, &blob, &[0; 32]).is_err());
         // A flipped byte, a dropped last chunk, extra bytes.
         let mut bad = blob.clone();
         bad[100] ^= 1;
-        assert!(open(&[key.clone()], &id, &bad, &h).is_err());
+        assert!(open(std::slice::from_ref(&key), &id, &bad, &h).is_err());
         let first_len = u32::from_be_bytes(blob[20..24].try_into().unwrap()) as usize;
         let second_end = 24
             + first_len
@@ -146,12 +146,12 @@ mod tests {
         let mut cut = blob[..second_end].to_vec();
         cut[16..20].copy_from_slice(&2u32.to_be_bytes()); // claim only 2 chunks
         assert!(
-            open(&[key.clone()], &id, &cut, &h).is_err(),
+            open(std::slice::from_ref(&key), &id, &cut, &h).is_err(),
             "dropping the last chunk is detected"
         );
         let mut extra = blob.clone();
         extra.push(0);
-        assert!(open(&[key.clone()], &id, &extra, &h).is_err());
+        assert!(open(std::slice::from_ref(&key), &id, &extra, &h).is_err());
         // Empty files work too.
         let empty = seal(&key, &id, b"").unwrap();
         assert_eq!(open(&[key], &id, &empty, &sha256(b"")).unwrap(), b"");

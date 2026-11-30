@@ -8,8 +8,6 @@
 //! - [`contract`]: the team contract's hashes, proposals and ledger (§3.3).
 //! - [`program`]: building its calls and deploy (`native` feature).
 
-#![allow(dead_code)] // The UI and sync engine that use all of this come in T2.
-
 pub mod anchor;
 pub mod blob;
 pub mod carrier;

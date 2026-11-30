@@ -202,7 +202,7 @@ fn uncertified_join_waits_and_members_cant_lead() {
     let c = stranger.post(comment("hi"), Sealing::Team(&key));
     let e = evaluate(
         &facts(&[&lead]),
-        &lead.secrets(&[key.clone()], &[invite.clone()]),
+        &lead.secrets(std::slice::from_ref(&key), std::slice::from_ref(&invite)),
         &[a, j.clone(), c.clone()],
     );
     assert_eq!(
@@ -540,7 +540,7 @@ fn wrong_team_unknown_author_and_anonymous() {
     let f = facts(&[&w.lead]);
     let e = evaluate(
         &f,
-        &w.lead.secrets(&[w.key.clone()], &[w.invite.clone()]),
+        &w.lead.secrets(std::slice::from_ref(&w.key), std::slice::from_ref(&w.invite)),
         &evs,
     );
     assert_eq!(status(&e, &other_team), Status::Rejected(Reason::WrongTeam));
@@ -550,11 +550,11 @@ fn wrong_team_unknown_author_and_anonymous() {
     // anchored proof inside it, valid once anchored.
     let mut anon = w.events[0].clone();
     anon.author = super::event::Author::Anon;
-    let e = evaluate(&f, &w.lead.secrets(&[w.key.clone()], &[]), &[anon.clone()]);
+    let e = evaluate(&f, &w.lead.secrets(std::slice::from_ref(&w.key), &[]), &[anon.clone()]);
     assert_eq!(status(&e, &anon), Status::Rejected(Reason::NotMember));
     let mut fa = f.clone();
     fa.membership = Membership::Anonymous;
-    let e = evaluate(&fa, &w.lead.secrets(&[w.key.clone()], &[]), &[anon.clone()]);
+    let e = evaluate(&fa, &w.lead.secrets(std::slice::from_ref(&w.key), &[]), &[anon.clone()]);
     assert_eq!(status(&e, &anon), Status::Pending(Reason::AwaitingAnchor));
 }
 
@@ -774,7 +774,7 @@ fn anonymous_posts_count_once_anchored() {
     // Certified members still post signed updates in an anonymous team.
     let e = evaluate(
         &f,
-        &w.lead.secrets(&[w.key.clone()], &[w.invite.clone()]),
+        &w.lead.secrets(std::slice::from_ref(&w.key), std::slice::from_ref(&w.invite)),
         &evs,
     );
     assert_eq!(e.people[&w.member.id()].role, Role::Member);
@@ -782,7 +782,7 @@ fn anonymous_posts_count_once_anchored() {
     f.anon_anchored.insert(anon.id());
     let e = evaluate(
         &f,
-        &w.lead.secrets(&[w.key.clone()], &[w.invite.clone()]),
+        &w.lead.secrets(std::slice::from_ref(&w.key), std::slice::from_ref(&w.invite)),
         &evs,
     );
     assert_eq!(status(&e, &anon), Status::Valid);

@@ -6,8 +6,8 @@
 //! background executor; results come back to the UI thread, which owns the
 //! database. While Notarize is off, nothing here starts or polls anything.
 //! The backend (native by default, the sidecar as a developer option) is
-//! behind [`Notary`]; only a few rows differ (no proof server row, no NIGHT
-//! balance and no DUST registration with the native one yet).
+//! behind [`Notary`]; only a few rows differ (the native backend proves
+//! in-process and needs no proof server row).
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};

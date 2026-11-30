@@ -24,9 +24,7 @@ pub mod keys;
 pub mod night;
 pub mod persist;
 pub mod prover;
-// The team wallet's fee payer (`docs/TEAMS.md` §3.5): only the devnet test
-// uses it until the team UI does.
-#[cfg_attr(not(test), allow(dead_code))]
+/// The team wallet's fee payer (`docs/TEAMS.md` §3.5).
 pub mod sponsor;
 pub mod stake;
 pub mod team_keys;
