@@ -62,6 +62,7 @@ fun SettingsScreen(vm: MetisViewModel, nav: NavHostController) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val settings by vm.settings.collectAsState()
+    val shell by vm.shell.collectAsState()
     val s = settings ?: return
     var choice by remember { mutableStateOf("") }
     var confirmClear by remember { mutableStateOf(false) }
@@ -130,7 +131,7 @@ fun SettingsScreen(vm: MetisViewModel, nav: NavHostController) {
 
             item { Header("Browse and home") }
             item { Row2("Views on Browse", s.viewsVisible.joinToString(", ") { viewTitle(it) }.ifEmpty { "None" }) { nav.navigate(network.midnight.metis.ui.Routes.VIEWS) } }
-            item { Row2("Home view", homeLabel(s.homeView, vm)) { choice = "home" } }
+            item { Row2("Home view", homeLabel(s.homeView, shell.projects)) { choice = "home" } }
 
             item { Header("Tasks") }
             item { Row2("Default priority", priorityLabel(s.defaultPriority)) { choice = "priority" } }
@@ -223,9 +224,8 @@ fun SettingsScreen(vm: MetisViewModel, nav: NavHostController) {
             choice = ""; vm.updateSettings { it.copy(backupMaxCount = n) }
         }
         "home" -> {
-            val shell = vm.shell.value
             val keys = HOME_VIEWS + shell.projects.filter { !it.isInbox }.map { "project:${it.id}" }
-            ChoiceDialog("Home view", keys, { homeLabel(it, vm) }, s.homeView, { choice = "" }) { k ->
+            ChoiceDialog("Home view", keys, { homeLabel(it, shell.projects) }, s.homeView, { choice = "" }) { k ->
                 choice = ""; vm.updateSettings { it.copy(homeView = k) }
             }
         }
@@ -259,9 +259,9 @@ fun viewTitle(view: String) = when (view) {
     "all-items" -> "All Tasks"; "habits" -> "Habits"; else -> view
 }
 
-private fun homeLabel(key: String, vm: MetisViewModel): String =
+private fun homeLabel(key: String, projects: List<uniffi.metis_ffi.ProjectRecord>): String =
     key.removePrefix("project:").toLongOrNull()?.takeIf { key.startsWith("project:") }
-        ?.let { id -> vm.shell.value.projects.firstOrNull { it.id == id }?.name ?: "A deleted project" }
+        ?.let { id -> projects.firstOrNull { it.id == id }?.name ?: "A deleted project" }
         ?: viewTitle(key)
 
 private fun read(context: android.content.Context, uri: Uri): String? =

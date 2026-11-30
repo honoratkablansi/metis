@@ -152,9 +152,12 @@ fun MetisRoot(vm: MetisViewModel, launch: Launch?, onLaunchHandled: () -> Unit) 
     val route = entry?.destination?.route ?: Top.Today.route
     // The tab is the top-level screen under the current one, so it stays
     // highlighted in a project or a task opened from it.
-    val backStack by nav.currentBackStack.collectAsState()
-    val selected = backStack.lastOrNull { e -> Top.entries.any { it.route == e.destination.route } }
-        ?.destination?.route?.let { r -> Top.entries.firstOrNull { it.route == r } }
+    var lastTop by androidx.compose.runtime.saveable.rememberSaveable { androidx.compose.runtime.mutableStateOf(Top.Today.route) }
+    val currentTop = Top.entries.firstOrNull { it.route == route }
+    LaunchedEffect(currentTop) {
+        if (currentTop != null) lastTop = currentTop.route
+    }
+    val selected = currentTop ?: Top.entries.firstOrNull { it.route == lastTop }
     val clock = settings?.clockFormat ?: "H24"
 
     val itemColors = NavigationSuiteDefaults.itemColors(
@@ -213,8 +216,8 @@ fun MetisRoot(vm: MetisViewModel, launch: Launch?, onLaunchHandled: () -> Unit) 
                     ) { Icon(Icons.Filled.Add, "Add task") }
                 }
             },
-        ) { _ ->
-          androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxSize()) {
+        ) { innerPadding ->
+          androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxSize().padding(innerPadding)) {
             // Wide screens (>= 840dp, tablets and unfolded foldables): Task
             // Details opens in a pane beside the list, as on the desktop.
             val wide = maxWidth >= 840.dp

@@ -92,7 +92,7 @@ class MainActivity : ComponentActivity() {
             Intent.ACTION_VIEW -> intent.data?.let { uri ->
                 // A small JSON file: an invite, a proof, or a backup.
                 val head = runCatching {
-                    contentResolver.openInputStream(uri)?.use { it.readNBytes(256 * 1024).decodeToString() }
+                    contentResolver.openInputStream(uri)?.use { readUpTo(it, 256 * 1024).decodeToString() }
                 }.getOrNull().orEmpty()
                 when {
                     looksLikeInvite(head) -> Launch.Invite(head)
@@ -102,6 +102,19 @@ class MainActivity : ComponentActivity() {
             }
             else -> null
         }
+    }
+
+    private fun readUpTo(stream: java.io.InputStream, maxBytes: Int): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var remaining = maxBytes
+        while (remaining > 0) {
+            val n = stream.read(buf, 0, minOf(buf.size, remaining))
+            if (n <= 0) break
+            out.write(buf, 0, n)
+            remaining -= n
+        }
+        return out.toByteArray()
     }
 
     companion object {
