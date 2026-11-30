@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Metis makes no network calls unless asked, so nothing goes to cloud
+     backups; device-to-device transfer moves the database. Notarization salts
+     are in the database: without them a proof can't be made. -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="root" />
+        <exclude domain="file" />
+        <exclude domain="database" />
+        <exclude domain="sharedpref" />
+        <exclude domain="external" />
+    </cloud-backup>
+    <device-transfer>
+        <include domain="file" path="data/" />
+        <include domain="file" path="config/" />
+    </device-transfer>
+</data-extraction-rules>

@@ -1,0 +1,47 @@
+[package]
+name = "metis-ffi"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "UniFFI bindings over metis-core for the Android app"
+publish = false
+
+[lib]
+# cdylib: libmetis_ffi.so for Android. lib: lets the host tests and
+# uniffi-bindgen link against it.
+crate-type = ["cdylib", "lib"]
+name = "metis_ffi"
+
+[[bin]]
+# Generates the Kotlin bindings from the compiled library:
+#   cargo run -p metis-ffi --bin uniffi-bindgen -- generate --library <lib.so> --language kotlin --out-dir <dir>
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen"]
+
+[features]
+default = []
+bindgen = ["uniffi/cli"]
+# Notarize, habit seals and stakes with the in-process prover.
+native = ["metis-core/native"]
+
+[dependencies]
+anyhow = "1.0.104"
+chrono = "0.4.45"
+log = "0.4.35"
+metis-core = { path = "../metis-core", default-features = false }
+serde_json = "1.0.154"
+uniffi = "0.33.0"
+
+[target.'cfg(target_os = "android")'.dependencies]
+android_logger = "0.15"
+# The Midnight crates download over TLS with the platform verifier, which needs
+# the app context on Android (`Java_network_midnight_metis_TlsInit_init`).
+jni = { version = "0.22", default-features = false }
+rustls-platform-verifier = "0.7"
+
+[dev-dependencies]
+tempfile = "3"
+tiny_http = "0.12"
+rusqlite = { version = "0.37", features = ["bundled"] }
+anyhow = "1.0.104"

@@ -7,40 +7,36 @@
 // `attach_parent_console` keeps CLI output working from a terminal.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+// Modules shared with the Android app live in crates/metis-core.
+use metis_core::cli;
+use metis_core::habit;
+use metis_core::habit_seal;
+use metis_core::habit_stake;
+use metis_core::import;
+use metis_core::notarize;
+use metis_core::notary;
+use metis_core::quick_parse;
+use metis_core::seed;
+use metis_core::settings;
+use metis_core::store;
+use metis_core::team;
+#[cfg(feature = "native")]
+use metis_core::native;
+#[cfg(feature = "native")]
+use metis_core::stake;
 mod board;
-mod cli;
 mod content;
 mod detail;
-mod habit;
-mod habit_cli;
-mod habit_seal;
 mod habit_seal_ui;
-mod habit_stake;
 mod habit_stake_ui;
 mod habit_team_ui;
 mod habits_ui;
-mod import;
-mod indexer;
-#[cfg(feature = "native")]
-mod native;
-mod notarize;
-#[cfg(feature = "native")]
-mod notarize_native;
 mod notarize_ui;
-mod notary;
 mod platform;
 mod preferences;
 mod productivity;
-mod quick_parse;
-mod seed;
-mod settings;
 mod sidebar;
-mod sidecar;
-#[cfg(feature = "native")]
-mod stake;
 mod status_bar;
-mod store;
-mod team;
 mod team_ui;
 mod theme;
 mod title_bar;

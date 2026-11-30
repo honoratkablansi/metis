@@ -1,0 +1,13 @@
+/.gradle/
+/build/
+/app/build/
+/local.properties
+/.kotlin/
+/captures/
+*.apk
+*.aab
+*.keystore
+*.jks
+# Built by `cargo ndk` and uniffi-bindgen (see app/build.gradle.kts).
+/app/src/main/jniLibs/
+/app/build/generated/

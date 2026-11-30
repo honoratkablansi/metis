@@ -7,6 +7,14 @@ here fails the release. See "Releases" in the README.
 
 ## Unreleased
 
+- **Android app.** `android/` holds a Kotlin and Jetpack Compose app over the
+  same Rust core as the desktop app: tasks, projects (list and board),
+  labels, Quick Add, Habits, reminders, backups, widgets, Teams (Activity
+  tab) and Midnight (Notarize, habit seals, stakes on test networks). Releases
+  include a signed APK. See "Android" in the README. To share that code, the
+  crate became a Cargo workspace: the desktop app stays at the root, the core
+  moved to `crates/metis-core`, and `crates/metis-ffi` holds the Android
+  bindings. The desktop app behaves the same.
 - **New logo.** A cube that is half solid, half wireframe, for private and
   public state. It replaces the old mark in the title bar, the About dialog,
   the app icons (Linux, Windows) and the README.

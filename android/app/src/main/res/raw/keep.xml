@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The isometric icons are looked up by name (MetisIcon, getIdentifier), so
+     the resource shrinker can't see they're used. -->
+<resources xmlns:tools="http://schemas.android.com/tools"
+    tools:keep="@drawable/iso_*" />
