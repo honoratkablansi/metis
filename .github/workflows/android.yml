@@ -1,0 +1,65 @@
+name: Android
+
+# Runs when the Android app or the code it shares changes (ANDROID.md in the
+# planning repository: path filters keep desktop-only changes out of here).
+on:
+  push:
+    branches: [main]
+    paths:
+      - "android/**"
+      - "crates/**"
+      - "assets/fonts/**"
+      - "assets/icons/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/android.yml"
+  pull_request:
+    paths:
+      - "android/**"
+      - "crates/**"
+      - "assets/fonts/**"
+      - "assets/icons/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/android.yml"
+  workflow_dispatch:
+
+jobs:
+  core:
+    name: metis-core and metis-ffi tests
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config cmake clang libssl-dev libdbus-1-dev
+      - name: Test the shared core and the bindings
+        run: cargo test --locked -p metis-core -p metis-ffi
+
+  apk:
+    name: Debug APK
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;android-36 build-tools;36.0.0 ndk;28.2.13676358"
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+      - name: Build, unit-test and lint
+        working-directory: android
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/28.2.13676358
+        run: ./gradlew --console=plain assembleDebug testDebugUnitTest lintDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: metis-debug-apk
+          path: android/app/build/outputs/apk/debug/*.apk

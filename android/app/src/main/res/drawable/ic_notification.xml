@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Status-bar icon: the small-size symbol (metis-symbol-small.svg), white. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp"
+    android:viewportWidth="256" android:viewportHeight="256">
+    <path android:fillColor="#FFFFFFFF" android:pathData="M128,24 L128,120.49 L44.43,72.25Z M37.93,83.51 L128,135.51 L128,232 L37.93,180Z" />
+    <path android:fillColor="#FFFFFFFF" android:fillType="evenOdd" android:pathData="M128,24 L218.07,76 L218.07,180 L128,232Z M143,67.3 L173.07,84.66 L143,102.02Z M143,136.66 L188.07,110.64 L188.07,162.68 L143,188.7Z" />
+</vector>

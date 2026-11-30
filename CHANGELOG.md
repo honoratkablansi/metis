@@ -7,6 +7,13 @@ here fails the release. See "Releases" in the README.
 
 ## Unreleased
 
+- **Android app (in development).** `android/` holds a Kotlin and Jetpack
+  Compose app over the same Rust core as the desktop app. It has tasks,
+  projects, labels, Quick Add, Habits, reminders and backups (see "Android" in
+  the README). To share that code, the crate became a Cargo workspace: the
+  desktop app stays at the root, the core moved to `crates/metis-core`, and
+  `crates/metis-ffi` holds the Android bindings. The desktop app behaves the
+  same.
 - **Habits.** A weekly habit tracker: **Habits** in the sidebar shows the
   week as a grid, one click ticks a day, and each habit shows its progress
   (`2/3`) and how many weeks in a row it met its target. Habits can belong

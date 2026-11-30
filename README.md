@@ -95,6 +95,29 @@ Midnight crates' native code), plus the GPUI system libraries (Vulkan,
 Wayland and/or X11, fontconfig, freetype). `shell.nix` lists them and pins
 the Rust toolchain.
 
+`cargo test` tests the desktop app; `cargo test --workspace` also tests the
+shared core (`crates/metis-core`) and the Android bindings
+(`crates/metis-ffi`).
+
+## Android (in development)
+
+The Android app is in `android/`: Kotlin and Jetpack Compose over the same
+Rust core as the desktop app, through UniFFI (`crates/metis-ffi`). It reads
+and writes the same database format and backups. It has Today, Inbox,
+projects (list and board), labels, the other views, Quick Add with the same
+natural-language parsing, Task Details, Habits, search, reminders with Done /
+Snooze notifications, backups, Planify import, the four Icon & Color Sets, and
+"Verify a proof". It has no Teams, Notarize or stakes yet.
+
+```sh
+nix-shell android/shell.nix --run 'cd android && ./gradlew assembleDebug'
+```
+
+The shell brings the Android SDK and NDK, JDK 21, `cargo-ndk` and rustup (add
+the targets once: `rustup target add aarch64-linux-android x86_64-linux-android`).
+Gradle builds the Rust library and its Kotlin bindings itself, in
+`target-android/`. `android/TODO.md` tracks what's done.
+
 ## Notarize (optional)
 
 Notarize proves that a task or project existed in a given form by a given
