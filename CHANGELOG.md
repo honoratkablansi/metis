@@ -7,6 +7,8 @@ here fails the release. See "Releases" in the README.
 
 ## Unreleased
 
+## v0.2.0
+
 - **Android app.** `android/` holds a Kotlin and Jetpack Compose app over the
   same Rust core as the desktop app: tasks, projects (list and board),
   labels, Quick Add, Habits, reminders, backups, widgets, Teams (Activity

@@ -16,8 +16,8 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` to do
 - [x] (User) Add GitHub Actions secrets for signed APK releases (`METIS_KEYSTORE_B64`, `METIS_KEYSTORE_PASSWORD`, `METIS_KEY_ALIAS`)
 - [ ] (User) Test release ARM64 APK on a physical Android phone and record memory + proving times (`android/TODO.md`)
 - [x] Make `honoratkablansi/metis` PUBLIC before releasing and publish the `team-keys-v1` release asset (15 `.prover` files from `midnight/team/managed/team/keys/`, `--latest=false`; verified unauthenticated `/releases/latest` → `v0.1.7` and `team-keys-v1` download)
-- [~] Dry-run `.github/workflows/release.yml` via `workflow_dispatch` (run #46426656274: Linux AppImage ✓, Windows `.exe` + installer ✓; re-run signed Android APK once secrets are added)
-- [ ] Promote `## Unreleased` in `CHANGELOG.md` to `## v0.2.0`, add fresh `## Unreleased`, commit, sign-tag (`git tag -s v0.2.0`), and push
+- [x] Dry-run `.github/workflows/release.yml` via `workflow_dispatch` (run #46530426638: Linux AppImage ✓, Windows `.exe` + installer ✓, signed Android APK ✓)
+- [~] Promote `## Unreleased` in `CHANGELOG.md` to `## v0.2.0`, add fresh `## Unreleased`, commit, sign-tag (`git tag -s v0.2.0`), and push
 
 ## Phase 3 — Make Habit Staking Release-Ready (H7 release)
 - [ ] Implement fetch-on-first-use + pinned SHA-256 verification for stake prover keys in `crates/metis-core/src/stake/keys.rs` (mirroring `native::team_keys`)
