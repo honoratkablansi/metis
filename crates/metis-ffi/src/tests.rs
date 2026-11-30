@@ -54,7 +54,7 @@ fn opens_a_database_with_an_inbox() {
 fn quick_add_parses_like_the_desktop() {
     let (core, _dir, _g) = core();
     let home = core
-        .add_project("Home".into(), String::new(), "blue".into())
+        .add_project("Home".into(), String::new(), "blue".into(), None)
         .unwrap();
     let id = add(&core, "Pay rent tomorrow 9am p1 #home @bills");
     let t = core.task(id).unwrap().task;
@@ -170,7 +170,7 @@ fn scheduled_groups_by_day() {
 fn project_view_lists_sections_in_order() {
     let (core, _dir, _g) = core();
     let p = core
-        .add_project("Work".into(), "💼".into(), "red".into())
+        .add_project("Work".into(), "💼".into(), "red".into(), None)
         .unwrap();
     let s1 = core.add_section(p, "Doing".into()).unwrap();
     let _s2 = core.add_section(p, "Done".into()).unwrap();
@@ -245,7 +245,7 @@ fn update_task_edits_every_field() {
     let (core, _dir, _g) = core();
     let id = add(&core, "Draft");
     let p = core
-        .add_project("Side".into(), String::new(), "green".into())
+        .add_project("Side".into(), String::new(), "green".into(), None)
         .unwrap();
     let l = core.add_label("deep".into()).unwrap();
     core.update_task(TaskEdit {
@@ -296,7 +296,7 @@ fn completed_view_and_stats() {
 fn projects_can_be_edited_archived_and_deleted() {
     let (core, _dir, _g) = core();
     let p = core
-        .add_project("Old".into(), String::new(), "grey".into())
+        .add_project("Old".into(), String::new(), "grey".into(), None)
         .unwrap();
     core.update_project(p, "New".into(), "🌱".into(), "green".into(), "desc".into())
         .unwrap();
@@ -552,7 +552,274 @@ fn verify_proof_accepts_an_exported_proof_offline() {
 }
 
 #[test]
+fn sub_projects_attachments_and_view_settings() {
+    let (core, _dir, _g) = core();
+    let parent = core
+        .add_project("Home".into(), String::new(), "red".into(), None)
+        .unwrap();
+    let child = core
+        .add_project("Garden".into(), String::new(), "green".into(), Some(parent))
+        .unwrap();
+    assert_eq!(core.project(child).unwrap().parent_id, Some(parent));
+    assert!(core.set_project_parent(parent, Some(child)).is_err());
+    core.set_project_parent(child, None).unwrap();
+    assert_eq!(core.project(child).unwrap().parent_id, None);
+
+    let id = add(&core, "With a file");
+    let a = core
+        .add_attachment(id, "content://docs/receipt.pdf".into())
+        .unwrap();
+    let d = core.task(id).unwrap();
+    assert_eq!(d.attachments.len(), 1);
+    assert_eq!(d.attachments[0].path, "content://docs/receipt.pdf");
+    core.delete_attachment(a).unwrap();
+    assert!(core.task(id).unwrap().attachments.is_empty());
+
+    let mut s = core.settings();
+    s.views_visible = vec!["today".into(), "nonsense".into(), "pinboard".into()];
+    s.complete_with_undo = true;
+    s.backup_max_count = 0;
+    core.update_settings(s).unwrap();
+    let s = core.settings();
+    assert_eq!(
+        s.views_visible,
+        vec!["today".to_string(), "pinboard".to_string()]
+    );
+    assert!(s.complete_with_undo);
+    assert_eq!(s.backup_max_count, 1);
+}
+
+#[test]
 fn version_is_set() {
     assert!(!metis_version().is_empty());
     assert_eq!(auto_reminder_choices().len(), AUTO_REMINDER_CHOICES.len());
+}
+
+// ----- teams (A2) -----
+
+/// A vault in memory, standing in for the Android Keystore.
+#[derive(Default)]
+struct TestVault(Mutex<std::collections::HashMap<String, String>>);
+
+impl SecretVault for TestVault {
+    fn get(&self, account: String) -> Option<String> {
+        self.0.lock().unwrap().get(&account).cloned()
+    }
+    fn set(&self, account: String, value: String) -> bool {
+        self.0.lock().unwrap().insert(account, value);
+        true
+    }
+}
+
+/// The member's key store (core side).
+#[derive(Default)]
+struct MemKeys(Mutex<Option<metis_core::team::keystore::StoredKeys>>);
+
+impl metis_core::team::keystore::KeyStore for MemKeys {
+    fn load(&self) -> anyhow::Result<Option<metis_core::team::keystore::StoredKeys>> {
+        Ok(self.0.lock().unwrap().clone())
+    }
+    fn save(&self, keys: &metis_core::team::keystore::StoredKeys) -> anyhow::Result<()> {
+        *self.0.lock().unwrap() = Some(keys.clone());
+        Ok(())
+    }
+}
+
+fn start_relay(dir: &std::path::Path) -> String {
+    let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+    let port = server.server_addr().to_ip().unwrap().port();
+    let relay = Arc::new(metis_core::team::relay::Relay::open(&dir.join("relay.db")).unwrap());
+    std::thread::spawn(move || relay.serve_on(server));
+    format!("http://127.0.0.1:{port}")
+}
+
+#[test]
+fn teams_lead_on_android_member_elsewhere() {
+    use metis_core::team::session::{self as ts, Invite, Session};
+    let (core, dir, _g) = core();
+    set_secret_vault(Arc::new(TestVault::default()));
+    let base = start_relay(dir.path());
+
+    // Identity: once only, a 24-word phrase.
+    assert!(core.team_identity().is_none());
+    let phrase = core.create_team_identity("Lea".into()).unwrap();
+    assert_eq!(phrase.split_whitespace().count(), 24);
+    assert_eq!(core.team_identity().unwrap().name, "Lea");
+    assert!(core.create_team_identity("Again".into()).is_err());
+
+    // Share a project with a task through the relay.
+    let p = core
+        .add_project("Launch".into(), String::new(), "blue".into(), None)
+        .unwrap();
+    let spec = core
+        .quick_add(QuickAddRequest {
+            text: "Write the spec".into(),
+            description: String::new(),
+            project_id: Some(p),
+            section_id: None,
+            parent_id: None,
+            view: None,
+            label_id: None,
+            priority: None,
+            due: None,
+            due_time: None,
+            deadline: None,
+            pinned: false,
+            label_ids: Vec::new(),
+            reminder_at: None,
+        })
+        .unwrap();
+    let team = core.create_team(p, base.clone()).unwrap();
+    assert_eq!(core.team_of_project(p).unwrap().id, team);
+    assert_eq!(core.teams().unwrap()[0].carrier, base);
+    let v = core.team_view(team).unwrap();
+    assert!(v.i_am_lead);
+    assert_eq!(v.tasks.len(), 1, "the task was published");
+    assert_eq!(v.tasks[0].item_id, Some(spec));
+
+    // A member joins with the invite (from another device: core API).
+    let invite: Invite =
+        Invite::from_json(&serde_json::from_str(&core.team_invite(team).unwrap()).unwrap())
+            .unwrap();
+    let keys = MemKeys::default();
+    let max = metis_core::team::Identity::restore(
+        &metis_core::team::identity::IdentityRoot::generate()
+            .unwrap()
+            .phrase(),
+        0,
+        &keys,
+    )
+    .unwrap();
+    let mut ms = metis_core::store::Store::open(rusqlite_mem()).unwrap();
+    let mteam = ts::join(&mut ms, &max, "Max", &invite).unwrap();
+    let msync = |ms: &mut metis_core::store::Store| {
+        let row = ms.team(mteam).unwrap().unwrap();
+        let facts = ts::local_facts(ms, &row).unwrap();
+        let mut c = ts::carrier_for(ms, &row, &max).unwrap();
+        Session::open(ms, mteam, &max)
+            .unwrap()
+            .sync(c.as_mut(), &facts)
+            .unwrap()
+    };
+    msync(&mut ms);
+
+    // The lead sees the request and accepts.
+    let out = core.sync_team(team).unwrap();
+    assert_eq!(out.join_requests.len(), 1);
+    assert_eq!(out.join_requests[0].name, "Max");
+    core.team_accept(team, out.join_requests[0].id.clone())
+        .unwrap();
+    let people = core.team_view(team).unwrap().people;
+    assert!(people.iter().any(|x| x.name == "Max" && x.role == "member"));
+
+    // The member now reads the task, takes it and comments.
+    let synced = msync(&mut ms);
+    let task = synced
+        .view
+        .tasks
+        .values()
+        .next()
+        .expect("member sees the task")
+        .uuid
+        .clone();
+    Session::open(&mut ms, mteam, &max)
+        .unwrap()
+        .commit(&task)
+        .unwrap();
+    Session::open(&mut ms, mteam, &max)
+        .unwrap()
+        .comment(&task, "On it", None)
+        .unwrap();
+    msync(&mut ms);
+
+    core.sync_team(team).unwrap();
+    let t = core.team_task(spec).unwrap();
+    assert_eq!(t.committed.as_deref(), Some("Max"));
+    assert!(!t.committed_is_me);
+    let thread = core.team_thread(spec);
+    assert!(
+        thread
+            .iter()
+            .any(|f| f.text == "commented: On it" && f.author == "Max"),
+        "{thread:?}"
+    );
+
+    // The lead sets a status and comments from Android.
+    core.team_set_status(spec, "blocked".into(), Some("waiting for legal".into()))
+        .unwrap();
+    core.team_comment(spec, "Thanks!".into()).unwrap();
+    let t = core.team_task(spec).unwrap();
+    assert_eq!(t.status, "blocked");
+    assert!(
+        core.team_thread(spec)
+            .iter()
+            .any(|f| f.text == "commented: Thanks!" && f.author_is_me)
+    );
+    assert!(core.team_comment(spec, "  ".into()).is_err());
+
+    // Habit weeks: shared and vouched for.
+    let h = core
+        .add_habit(HabitDraftRecord {
+            name: "Run".into(),
+            emoji: String::new(),
+            color: "green".into(),
+            weekly_target: 1,
+            project_id: Some(p),
+        })
+        .unwrap();
+    core.toggle_habit_day(h, core.today()).unwrap();
+    let week = core.habit_week(0).start;
+    core.share_habit_week(h, week).unwrap();
+    let shared = core
+        .team_view(team)
+        .unwrap()
+        .feed
+        .into_iter()
+        .find(|f| f.kind == "habit.week")
+        .unwrap();
+    assert_eq!(shared.text, "shared Run: 1/1 this week");
+    msync(&mut ms);
+    let week_id = shared.id.clone();
+    Session::open(&mut ms, mteam, &max)
+        .unwrap()
+        .append(
+            &metis_core::team::event::Body::HabitVouch {
+                week: week_id,
+                met: true,
+            },
+            None,
+        )
+        .unwrap();
+    msync(&mut ms);
+    core.sync_team(team).unwrap();
+    let shared = core
+        .team_view(team)
+        .unwrap()
+        .feed
+        .into_iter()
+        .find(|f| f.kind == "habit.week")
+        .unwrap();
+    assert_eq!((shared.vouched, shared.doubted), (1, 0));
+
+    // Removing a member.
+    let max_id = core
+        .team_view(team)
+        .unwrap()
+        .people
+        .into_iter()
+        .find(|x| x.name == "Max")
+        .unwrap()
+        .id;
+    core.team_remove(team, max_id).unwrap();
+    assert!(
+        core.team_view(team)
+            .unwrap()
+            .people
+            .iter()
+            .any(|x| x.name == "Max" && x.role == "removed")
+    );
+}
+
+fn rusqlite_mem() -> rusqlite::Connection {
+    rusqlite::Connection::open_in_memory().unwrap()
 }

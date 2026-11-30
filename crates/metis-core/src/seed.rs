@@ -219,6 +219,13 @@ fn keyring_error(e: keyring::Error) -> SeedError {
 
 impl SeedStore for KeyringSeedStore {
     fn load(&self) -> Result<Option<Seed>, SeedError> {
+        if let Some(vault) = crate::secrets::vault() {
+            return match vault.get(ACCOUNT) {
+                Ok(Some(hex)) => Seed::from_hex(&hex).map(Some),
+                Ok(None) => Ok(None),
+                Err(e) => Err(SeedError::Unavailable(format!("{e:#}"))),
+            };
+        }
         match Self::entry()?.get_password() {
             Ok(hex) => Seed::from_hex(&hex).map(Some),
             Err(keyring::Error::NoEntry) => Ok(None),
@@ -227,13 +234,22 @@ impl SeedStore for KeyringSeedStore {
     }
 
     fn save(&self, seed: &Seed) -> Result<(), SeedError> {
+        if let Some(vault) = crate::secrets::vault() {
+            return vault
+                .set(ACCOUNT, &seed.to_hex())
+                .map_err(|e| SeedError::Unavailable(format!("{e:#}")));
+        }
         Self::entry()?
             .set_password(&seed.to_hex())
             .map_err(keyring_error)
     }
 
     fn describe(&self) -> &'static str {
-        "OS keyring"
+        if crate::secrets::vault().is_some() {
+            "Android Keystore"
+        } else {
+            "OS keyring"
+        }
     }
 }
 

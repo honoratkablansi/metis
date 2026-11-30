@@ -73,6 +73,33 @@ impl Store {
         self.reload_habits()
     }
 
+    /// Make `id` a sub-project of `parent` (or a top-level project).
+    /// Refuses the Inbox and cycles.
+    pub fn set_project_parent(&mut self, id: Id, parent: Option<Id>) -> Result<()> {
+        if self.project(id).is_some_and(|p| p.is_inbox) {
+            bail!("the Inbox can't be a sub-project");
+        }
+        if let Some(mut p) = parent {
+            if self.project(p).is_some_and(|x| x.is_inbox) {
+                bail!("projects can't go under the Inbox");
+            }
+            loop {
+                if p == id {
+                    bail!("a project can't be inside itself");
+                }
+                match self.project(p).and_then(|x| x.parent_id) {
+                    Some(up) => p = up,
+                    None => break,
+                }
+            }
+        }
+        self.conn.execute(
+            "UPDATE projects SET parent_id=?2 WHERE id=?1",
+            params![id, parent],
+        )?;
+        self.reload()
+    }
+
     pub fn rename_section(&mut self, id: Id, name: &str) -> Result<()> {
         self.conn
             .execute("UPDATE sections SET name=?2 WHERE id=?1", params![id, name])?;
@@ -142,6 +169,20 @@ mod tests {
             .unwrap();
         assert_eq!(s.project(inbox).unwrap().name, "Inbox");
         assert_eq!(s.project(inbox).unwrap().emoji, "📥");
+    }
+
+    #[test]
+    fn sub_projects_refuse_cycles() {
+        let mut s = store();
+        let a = s.add_project("A", "", "red").unwrap();
+        let b = s.add_project("B", "", "red").unwrap();
+        s.set_project_parent(b, Some(a)).unwrap();
+        assert_eq!(s.subprojects(a).len(), 1);
+        assert!(s.set_project_parent(a, Some(b)).is_err());
+        assert!(s.set_project_parent(a, Some(a)).is_err());
+        assert!(s.set_project_parent(a, Some(s.inbox_id())).is_err());
+        s.set_project_parent(b, None).unwrap();
+        assert!(s.subprojects(a).is_empty());
     }
 
     #[test]

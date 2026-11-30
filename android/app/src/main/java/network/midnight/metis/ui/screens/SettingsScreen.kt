@@ -85,6 +85,13 @@ fun SettingsScreen(vm: MetisViewModel, nav: NavHostController) {
             pendingRestore = withContext(Dispatchers.IO) { read(context, uri) }
         }
     }
+    var backupFolder by remember { mutableStateOf(network.midnight.metis.backup.Backups.folder(context)) }
+    val pickFolder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        uri ?: return@rememberLauncherForActivityResult
+        runCatching { network.midnight.metis.backup.Backups.setFolder(context, uri) }
+            .onSuccess { backupFolder = uri; vm.say("Backups go to the folder you picked") }
+            .onFailure { vm.say("Can't use that folder: ${it.message}") }
+    }
     val importPlanify = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri ?: return@rememberLauncherForActivityResult
         scope.launch {
@@ -121,8 +128,13 @@ fun SettingsScreen(vm: MetisViewModel, nav: NavHostController) {
                 item { Row2("Accent colour", s.accent) { choice = "accent" } }
             }
 
+            item { Header("Browse and home") }
+            item { Row2("Views on Browse", s.viewsVisible.joinToString(", ") { viewTitle(it) }.ifEmpty { "None" }) { nav.navigate(network.midnight.metis.ui.Routes.VIEWS) } }
+            item { Row2("Home view", homeLabel(s.homeView, vm)) { choice = "home" } }
+
             item { Header("Tasks") }
             item { Row2("Default priority", priorityLabel(s.defaultPriority)) { choice = "priority" } }
+            item { Toggle("Undo after completing", s.completeWithUndo, "Show Undo for a few seconds after you complete a task") { v -> vm.updateSettings { it.copy(completeWithUndo = v) } } }
             item { Row2("New tasks go", if (s.newTasksPosition == "Start") "At the top" else "At the bottom") { choice = "position" } }
             item { Toggle("Smart date recognition", s.smartDateRecognition, "Understand “tomorrow 9am p1 #Project @label” in Quick Add") { v -> vm.updateSettings { it.copy(smartDateRecognition = v) } } }
             item { Row2("Start of the week", s.startWeek) { choice = "week" } }
@@ -155,7 +167,23 @@ fun SettingsScreen(vm: MetisViewModel, nav: NavHostController) {
             item { Row2("Daily goal", "${s.dailyTaskGoal} tasks") { choice = "daily" } }
             item { Row2("Weekly goal", "${s.weeklyTaskGoal} tasks") { choice = "weekly" } }
 
+            item { Header("Midnight") }
+            item { Row2("Notarize", "Prove a task existed by a given time, on Midnight") { nav.navigate(network.midnight.metis.ui.Routes.MIDNIGHT) } }
+
             item { Header("Backups") }
+            item { Toggle("Automatic backups", s.backupAutomatic, "Once a day") { v -> vm.updateSettings { it.copy(backupAutomatic = v) } } }
+            item {
+                Row2("Backup folder", backupFolder?.let { androidx.documentfile.provider.DocumentFile.fromTreeUri(context, it)?.name } ?: "In the app (private)") { pickFolder.launch(null) }
+            }
+            item { Row2("Keep", "The newest ${s.backupMaxCount} backups") { choice = "keep" } }
+            item {
+                Row2("Back up now", "") {
+                    scope.launch {
+                        val where = withContext(Dispatchers.IO) { runCatching { network.midnight.metis.backup.Backups.backUpNow(context) } }
+                        vm.say(where.fold({ "Backup saved to $it" }, { "Backup failed: ${it.message}" }))
+                    }
+                }
+            }
             item { Row2("Export backup", "Save every task, project and habit as a .json file") { exportBackup.launch("metis-backup-${LocalDate.now()}.json") } }
             item { Row2("Restore backup", "Replace everything with a Metis backup (desktop backups work too)") { restoreBackup.launch(arrayOf("application/json", "*/*")) } }
             item { Row2("Import from Planify", "A Planify database or backup; existing tasks are kept") { importPlanify.launch(arrayOf("*/*")) } }
@@ -191,6 +219,16 @@ fun SettingsScreen(vm: MetisViewModel, nav: NavHostController) {
                 choice = ""; vm.updateSettings { it.copy(automaticReminders = i) }
             }
         }
+        "keep" -> ChoiceDialog("Keep", listOf(5, 10, 30, 60, 90), { "The newest $it backups" }, s.backupMaxCount, { choice = "" }) { n ->
+            choice = ""; vm.updateSettings { it.copy(backupMaxCount = n) }
+        }
+        "home" -> {
+            val shell = vm.shell.value
+            val keys = HOME_VIEWS + shell.projects.filter { !it.isInbox }.map { "project:${it.id}" }
+            ChoiceDialog("Home view", keys, { homeLabel(it, vm) }, s.homeView, { choice = "" }) { k ->
+                choice = ""; vm.updateSettings { it.copy(homeView = k) }
+            }
+        }
         "daily" -> ChoiceDialog("Daily goal", (1..20).toList(), { "$it tasks" }, s.dailyTaskGoal, { choice = "" }) { n ->
             choice = ""; vm.updateSettings { it.copy(dailyTaskGoal = n) }
         }
@@ -211,6 +249,20 @@ fun SettingsScreen(vm: MetisViewModel, nav: NavHostController) {
         }
     }
 }
+
+/** Views that can be the home view (as on the desktop: every view but Labels). */
+val HOME_VIEWS = listOf("inbox", "today", "scheduled", "pinboard", "completed", "tomorrow", "anytime", "unlabeled", "all-items", "habits")
+
+fun viewTitle(view: String) = when (view) {
+    "inbox" -> "Inbox"; "today" -> "Today"; "scheduled" -> "Scheduled"; "labels" -> "Labels"; "pinboard" -> "Pinboard"
+    "completed" -> "Completed"; "tomorrow" -> "Tomorrow"; "anytime" -> "Anytime"; "unlabeled" -> "Unlabeled"
+    "all-items" -> "All Tasks"; "habits" -> "Habits"; else -> view
+}
+
+private fun homeLabel(key: String, vm: MetisViewModel): String =
+    key.removePrefix("project:").toLongOrNull()?.takeIf { key.startsWith("project:") }
+        ?.let { id -> vm.shell.value.projects.firstOrNull { it.id == id }?.name ?: "A deleted project" }
+        ?: viewTitle(key)
 
 private fun read(context: android.content.Context, uri: Uri): String? =
     context.contentResolver.openInputStream(uri)?.use { it.readBytes().decodeToString() }

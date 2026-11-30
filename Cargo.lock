@@ -4956,10 +4956,14 @@ dependencies = [
  "android_logger",
  "anyhow",
  "chrono",
+ "jni",
  "log",
  "metis-core",
+ "rusqlite",
+ "rustls-platform-verifier",
  "serde_json",
  "tempfile",
+ "tiny_http",
  "uniffi",
 ]
 

@@ -65,6 +65,8 @@ Each [release](https://github.com/honoratkablansi/metis/releases) has:
   desktop shortcuts, uninstall from Settings > Apps)
 - `metis-<version>-x86_64.exe`: Windows portable executable
 - `metis-<version>-x86_64.AppImage`: Linux
+- `metis-<version>-android.apk`: Android 9 or newer (phones and tablets);
+  open it on the phone and allow installing from your browser or file manager
 
 ```sh
 chmod +x metis-*-x86_64.AppImage && ./metis-*-x86_64.AppImage
@@ -99,15 +101,39 @@ the Rust toolchain.
 shared core (`crates/metis-core`) and the Android bindings
 (`crates/metis-ffi`).
 
-## Android (in development)
+## Android
 
 The Android app is in `android/`: Kotlin and Jetpack Compose over the same
-Rust core as the desktop app, through UniFFI (`crates/metis-ffi`). It reads
-and writes the same database format and backups. It has Today, Inbox,
-projects (list and board), labels, the other views, Quick Add with the same
-natural-language parsing, Task Details, Habits, search, reminders with Done /
-Snooze notifications, backups, Planify import, the four Icon & Color Sets, and
-"Verify a proof". It has no Teams, Notarize or stakes yet.
+Rust core as the desktop app (`crates/metis-core`), through UniFFI
+(`crates/metis-ffi`). It reads and writes the same database format, settings
+names and backups, so a backup moves between the two.
+
+![Metis on Android: Today, Browse, Task Details and Habits](docs/screenshots/android/phone.png)
+
+- **Tasks**: Today, Inbox, projects (list and board, sections, sub-projects,
+  drag to reorder or to another column), labels and the other views, search,
+  Task Details with sub-tasks, reminders, deadline and attachments.
+- **Quick Add** with the same natural-language parsing (`Pay rent friday 9am
+  p2 #Home @bills`), from the + button, the share sheet (text shared from any
+  app) or the New task shortcut.
+- **Habits**, with streaks; **reminders** as notifications with Done and
+  Snooze 1h; **automatic backups**; Planify import; home-screen **widgets**
+  for Today and Habits.
+- **Teams** in an Activity tab: share a project through a relay, invite
+  people, accept join requests, take tasks, set statuses, comment, share habit
+  weeks and vouch for them. Team keys stay in the Android Keystore.
+- **Midnight**: Notarize tasks, seal habit weeks and stake on habits (test
+  networks), with the in-process prover, running in a foreground service.
+- The four Icon & Color Sets in light and dark; tablets and unfolded
+  foldables show Task Details beside the list.
+
+![The four sets: Midnight Mono, Midnight Electric, Midnight Dusk, Classic](docs/screenshots/android/styles.png)
+
+![A board, Quick Add, Activity and a team task](docs/screenshots/android/teams.png)
+
+![A notarized task, Notarize settings, a sealed week, large fonts](docs/screenshots/android/midnight.png)
+
+![Metis on a tablet](docs/screenshots/android/tablet.png)
 
 ```sh
 nix-shell android/shell.nix --run 'cd android && ./gradlew assembleDebug'
@@ -115,8 +141,16 @@ nix-shell android/shell.nix --run 'cd android && ./gradlew assembleDebug'
 
 The shell brings the Android SDK and NDK, JDK 21, `cargo-ndk` and rustup (add
 the targets once: `rustup target add aarch64-linux-android x86_64-linux-android`).
-Gradle builds the Rust library and its Kotlin bindings itself, in
-`target-android/`. `android/TODO.md` tracks what's done.
+Gradle builds the Rust library (with the Midnight prover; `-Pmetis.native=false`
+leaves it out) and its Kotlin bindings, in `target-android/`. Tests:
+
+```sh
+cargo test -p metis-core -p metis-ffi                                   # Rust
+nix-shell android/shell.nix --run 'cd android && ./gradlew testDebugUnitTest verifyRoborazziDebug'   # JVM + golden screenshots
+nix-shell android/shell.nix --run 'cd android && ./gradlew connectedDebugAndroidTest'                # on a device or emulator
+```
+
+`android/TODO.md` lists what was built and checked.
 
 ## Notarize (optional)
 

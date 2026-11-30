@@ -4,6 +4,10 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.draganddrop.dragAndDropSource
+import androidx.compose.foundation.draganddrop.dragAndDropTarget
+import androidx.compose.ui.draganddrop.mimeTypes
+import androidx.compose.ui.draganddrop.toAndroidDragEvent
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -65,6 +69,7 @@ import network.midnight.metis.ui.MetisIcon
 import network.midnight.metis.ui.MetisViewModel
 import network.midnight.metis.ui.QuickAddContext
 import network.midnight.metis.ui.Routes
+import network.midnight.metis.ui.goTop
 import network.midnight.metis.ui.SwipeTaskRow
 import network.midnight.metis.ui.TaskCheckbox
 import network.midnight.metis.ui.theme.Metis
@@ -81,11 +86,6 @@ sealed interface TaskSource {
     data class Label(val id: Long) : TaskSource
 }
 
-private fun viewTitle(view: String) = when (view) {
-    "inbox" -> "Inbox"; "today" -> "Today"; "scheduled" -> "Scheduled"; "pinboard" -> "Pinboard"
-    "completed" -> "Completed"; "tomorrow" -> "Tomorrow"; "anytime" -> "Anytime"
-    "unlabeled" -> "Unlabeled"; "all-items" -> "All Tasks"; else -> view
-}
 
 private fun emptyText(view: String): Pair<String, String> = when (view) {
     "today" -> "Nothing due today" to "Enjoy the free time, or add a task with +."
@@ -109,6 +109,19 @@ fun TaskListScreen(vm: MetisViewModel, nav: NavHostController, source: TaskSourc
     var menu by remember { mutableStateOf(false) }
     var editProject by remember { mutableStateOf(false) }
     var addSection by remember { mutableStateOf(false) }
+    var addSubproject by remember { mutableStateOf(false) }
+    var shareTeam by remember { mutableStateOf(false) }
+    var members by remember { mutableStateOf(false) }
+    var team by remember { mutableStateOf<uniffi.metis_ffi.TeamRecord?>(null) }
+    var hasIdentity by remember { mutableStateOf(false) }
+    val context = androidx.compose.ui.platform.LocalContext.current
+    LaunchedEffect(source, rev) {
+        if (source is TaskSource.Project) {
+            val (t, id) = vm.core { c -> c.teamOfProject(source.id) to (c.teamIdentity() != null) }
+            team = t
+            hasIdentity = id
+        }
+    }
     var confirmDelete by remember { mutableStateOf(false) }
     val collapsed = remember { mutableStateOf(setOf<Long>()) }
 
@@ -178,6 +191,30 @@ fun TaskListScreen(vm: MetisViewModel, nav: NavHostController, source: TaskSourc
                             IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreVert, "More") }
                             DropdownMenu(menu, onDismissRequest = { menu = false }) {
                                 DropdownMenuItem(text = { Text("Add section") }, onClick = { menu = false; addSection = true })
+                                if (project?.isInbox == false) {
+                                    DropdownMenuItem(text = { Text("Add sub-project") }, onClick = { menu = false; addSubproject = true })
+                                    val t = team
+                                    if (t == null) {
+                                        DropdownMenuItem(text = { Text("Share with a team…") }, onClick = {
+                                            menu = false
+                                            if (hasIdentity) shareTeam = true else { vm.say("Set up Teams in Activity first"); nav.goTop("activity") }
+                                        })
+                                    } else {
+                                        DropdownMenuItem(text = { Text("Invite someone…") }, onClick = {
+                                            menu = false
+                                            vm.viewModelScopeLaunch {
+                                                runCatching { vm.core { it.teamInvite(t.id) } }
+                                                    .onSuccess { shareInvite(context, t.name, it) }
+                                                    .onFailure { vm.say(it.message ?: "Can't make an invite") }
+                                            }
+                                        })
+                                        DropdownMenuItem(text = { Text("Team members") }, onClick = { menu = false; members = true })
+                                        DropdownMenuItem(text = { Text("Sync team") }, onClick = {
+                                            menu = false
+                                            vm.mutate(success = "Team synced") { it.syncTeam(t.id) }
+                                        })
+                                    }
+                                }
                                 DropdownMenuItem(
                                     text = { Text(if (showCompleted) "Hide completed" else "Show completed") },
                                     onClick = { menu = false; showCompleted = !showCompleted },
@@ -218,6 +255,20 @@ fun TaskListScreen(vm: MetisViewModel, nav: NavHostController, source: TaskSourc
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
                 )
             }
+            if (source is TaskSource.Project) {
+                val subs = shell.projects.filter { it.parentId == source.id }
+                subs.forEach { sp ->
+                    androidx.compose.foundation.layout.Row(
+                        Modifier.fillMaxWidth().clickable { nav.navigate(Routes.project(sp.id)) }.padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (sp.emoji.isNotEmpty()) Text(sp.emoji) else network.midnight.metis.ui.ColorDot(sp.color)
+                        Spacer(Modifier.width(12.dp))
+                        Text(sp.name, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
+                        if (sp.openCount > 0) Text("${sp.openCount}", color = colors.textMuted, style = MaterialTheme.typography.labelLarge)
+                    }
+                }
+            }
             if (source is TaskSource.View && source.view == "scheduled" && strip.isNotEmpty()) {
                 WeekStrip(strip)
             }
@@ -231,7 +282,14 @@ fun TaskListScreen(vm: MetisViewModel, nav: NavHostController, source: TaskSourc
                     }
                     EmptyState(if (source is TaskSource.View) viewIcon(source.view) else "list-checks", t, b)
                 }
-                isBoard && source is TaskSource.Project -> Board(vm, nav, source.id, g, clock)
+                // An empty "No section" column only takes room when there are sections.
+                isBoard && source is TaskSource.Project -> Board(vm, nav, source.id, g.filter { it.sectionId != null || it.tasks.isNotEmpty() || g.size == 1 }, clock)
+                source is TaskSource.Project || (source is TaskSource.View && source.view == "inbox") -> {
+                    val pid = (source as? TaskSource.Project)?.id ?: shell.inboxId
+                    ReorderableTaskList(vm, nav, pid, g, clock, collapsed.value, onCollapse = { id ->
+                        collapsed.value = if (id in collapsed.value) collapsed.value - id else collapsed.value + id
+                    }) { group -> SectionMenu(vm, pid, group) }
+                }
                 else -> TaskList(vm, nav, source, g, clock, collapsed.value, onCollapse = { id ->
                     collapsed.value = if (id in collapsed.value) collapsed.value - id else collapsed.value + id
                 })
@@ -241,6 +299,13 @@ fun TaskListScreen(vm: MetisViewModel, nav: NavHostController, source: TaskSourc
 
     if (editProject && project != null) {
         ProjectDialog(vm, project, onDismiss = { editProject = false })
+    }
+    if (shareTeam && source is TaskSource.Project) {
+        ShareProjectDialog(vm, source.id, onDismiss = { shareTeam = false })
+    }
+    if (members) team?.let { t -> TeamMembersDialog(vm, t.id, onDismiss = { members = false }) }
+    if (addSubproject && source is TaskSource.Project) {
+        ProjectDialog(vm, null, onDismiss = { addSubproject = false }, parentId = source.id)
     }
     if (addSection && source is TaskSource.Project) {
         TextPromptDialog("New section", "Section name", "", "Add", onDismiss = { addSection = false }) { name ->
@@ -282,35 +347,10 @@ private fun TaskList(
                 item(key = "h-$index-${group.title}") {
                     GroupHeader(group.title, group.tasks.count { !it.checked }) {
                         if (sectionId != null) {
-                            var sectionMenu by remember { mutableStateOf(false) }
-                            var rename by remember { mutableStateOf(false) }
-                            var delete by remember { mutableStateOf(false) }
                             IconButton(onClick = { onCollapse(sectionId) }) {
                                 Icon(if (sectionId in collapsed) Icons.Filled.ExpandMore else Icons.Filled.ExpandLess, if (sectionId in collapsed) "Expand" else "Collapse", tint = colors.textMuted)
                             }
-                            Box {
-                                IconButton(onClick = { sectionMenu = true }) { Icon(Icons.Filled.MoreVert, "Section menu", tint = colors.textMuted) }
-                                DropdownMenu(sectionMenu, onDismissRequest = { sectionMenu = false }) {
-                                    DropdownMenuItem(text = { Text("Add task") }, onClick = {
-                                        sectionMenu = false
-                                        vm.openQuickAdd(QuickAddContext(projectId = (source as? TaskSource.Project)?.id, sectionId = sectionId))
-                                    })
-                                    DropdownMenuItem(text = { Text("Rename") }, onClick = { sectionMenu = false; rename = true })
-                                    DropdownMenuItem(text = { Text("Delete", color = colors.danger) }, onClick = { sectionMenu = false; delete = true })
-                                }
-                            }
-                            if (rename) {
-                                TextPromptDialog("Rename section", "Section name", group.title, "Rename", onDismiss = { rename = false }) { name ->
-                                    vm.mutate { it.renameSection(sectionId, name) }
-                                    rename = false
-                                }
-                            }
-                            if (delete) {
-                                ConfirmDialog("Delete “${group.title}”?", "The section and its ${group.tasks.size} tasks are deleted.", "Delete", onDismiss = { delete = false }) {
-                                    delete = false
-                                    vm.mutate(success = "Section deleted") { it.deleteSection(sectionId) }
-                                }
-                            }
+                            (source as? TaskSource.Project)?.let { SectionMenu(vm, it.id, group) }
                         }
                     }
                 }
@@ -326,12 +366,13 @@ private fun TaskList(
 
 @Composable
 private fun TaskItem(vm: MetisViewModel, nav: NavHostController, task: TaskRecord, clock: String, showProject: Boolean, source: TaskSource) {
+    val openTask = network.midnight.metis.ui.LocalOpenTask.current
     val completedView = source is TaskSource.View && source.view == "completed"
     SwipeTaskRow(
         task = task,
         clock = clock,
         onToggle = { vm.toggleChecked(task.id, !task.checked, task.content) },
-        onOpen = { nav.navigate(Routes.task(task.id)) },
+        onOpen = { openTask(task.id) },
         onSwipeLeft = {
             if (completedView) {
                 vm.deleteTask(task.id, task.content)
@@ -415,7 +456,33 @@ private fun Board(vm: MetisViewModel, nav: NavHostController, projectId: Long, g
             return@HorizontalPager
         }
         val group = groups[page]
-        Column(Modifier.fillMaxSize()) {
+        var hovering by remember { mutableStateOf(false) }
+        // Cards are dragged with a long press (dragAndDropSource) and
+        // dropped on any column; the move goes to the end of the column.
+        val dropTarget = remember(group.sectionId) {
+            object : androidx.compose.ui.draganddrop.DragAndDropTarget {
+                override fun onEntered(event: androidx.compose.ui.draganddrop.DragAndDropEvent) { hovering = true }
+                override fun onExited(event: androidx.compose.ui.draganddrop.DragAndDropEvent) { hovering = false }
+                override fun onEnded(event: androidx.compose.ui.draganddrop.DragAndDropEvent) { hovering = false }
+                override fun onDrop(event: androidx.compose.ui.draganddrop.DragAndDropEvent): Boolean {
+                    hovering = false
+                    val clip = event.toAndroidDragEvent().clipData ?: return false
+                    val id = clip.getItemAt(0).text?.toString()?.removePrefix("metis-task:")?.toLongOrNull() ?: return false
+                    vm.mutate { it.moveTask(id, projectId, group.sectionId, null) }
+                    return true
+                }
+            }
+        }
+        Column(
+            Modifier
+                .fillMaxSize()
+                .clip(RoundedCornerShape(14.dp))
+                .background(if (hovering) colors.selected else androidx.compose.ui.graphics.Color.Transparent)
+                .dragAndDropTarget(
+                    shouldStartDragAndDrop = { e -> e.mimeTypes().contains(android.content.ClipDescription.MIMETYPE_TEXT_PLAIN) },
+                    target = dropTarget,
+                ),
+        ) {
             Row(Modifier.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.width(3.dp).height(18.dp).background(colors.text))
                 Spacer(Modifier.width(8.dp))
@@ -448,6 +515,7 @@ private fun Board(vm: MetisViewModel, nav: NavHostController, projectId: Long, g
 
 @Composable
 private fun BoardCard(vm: MetisViewModel, nav: NavHostController, task: TaskRecord, clock: String, groups: List<TaskGroup>, page: Int) {
+    val openTask = network.midnight.metis.ui.LocalOpenTask.current
     val colors = Metis.colors
     var menu by remember { mutableStateOf(false) }
     Column(
@@ -456,11 +524,16 @@ private fun BoardCard(vm: MetisViewModel, nav: NavHostController, task: TaskReco
             .clip(RoundedCornerShape(14.dp))
             .background(colors.elevated)
             .border(1.dp, colors.borderVariant, RoundedCornerShape(14.dp))
-            .clickable { nav.navigate(Routes.task(task.id)) }
+            .dragAndDropSource { _ ->
+                androidx.compose.ui.draganddrop.DragAndDropTransferData(
+                    android.content.ClipData.newPlainText("Metis task", "metis-task:${task.id}"),
+                )
+            }
+            .clickable { openTask(task.id) }
             .padding(end = 4.dp, bottom = 10.dp),
     ) {
         Row(verticalAlignment = Alignment.Top) {
-            TaskCheckbox(task.checked, task.priority, { vm.toggleChecked(task.id, !task.checked, task.content) })
+            TaskCheckbox(task.checked, task.priority, { vm.toggleChecked(task.id, !task.checked, task.content) }, label = task.content)
             Text(
                 task.content,
                 style = MaterialTheme.typography.bodyLarge,
@@ -509,6 +582,39 @@ private fun BoardCard(vm: MetisViewModel, nav: NavHostController, task: TaskReco
                     )
                 }
             }
+        }
+    }
+}
+
+/** A section's ⋮ menu: add a task to it, rename, delete. */
+@Composable
+fun SectionMenu(vm: MetisViewModel, projectId: Long, group: TaskGroup) {
+    val colors = Metis.colors
+    val sectionId = group.sectionId ?: return
+    var sectionMenu by remember { mutableStateOf(false) }
+    var rename by remember { mutableStateOf(false) }
+    var delete by remember { mutableStateOf(false) }
+    Box {
+        IconButton(onClick = { sectionMenu = true }) { Icon(Icons.Filled.MoreVert, "${group.title} menu", tint = colors.textMuted) }
+        DropdownMenu(sectionMenu, onDismissRequest = { sectionMenu = false }) {
+            DropdownMenuItem(text = { Text("Add task") }, onClick = {
+                sectionMenu = false
+                vm.openQuickAdd(QuickAddContext(projectId = projectId, sectionId = sectionId))
+            })
+            DropdownMenuItem(text = { Text("Rename") }, onClick = { sectionMenu = false; rename = true })
+            DropdownMenuItem(text = { Text("Delete", color = colors.danger) }, onClick = { sectionMenu = false; delete = true })
+        }
+    }
+    if (rename) {
+        TextPromptDialog("Rename section", "Section name", group.title, "Rename", onDismiss = { rename = false }) { name ->
+            vm.mutate { it.renameSection(sectionId, name) }
+            rename = false
+        }
+    }
+    if (delete) {
+        ConfirmDialog("Delete “${group.title}”?", "The section and its ${group.tasks.size} tasks are deleted.", "Delete", onDismiss = { delete = false }) {
+            delete = false
+            vm.mutate(success = "Section deleted") { it.deleteSection(sectionId) }
         }
     }
 }

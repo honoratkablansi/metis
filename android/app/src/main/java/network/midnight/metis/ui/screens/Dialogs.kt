@@ -34,6 +34,7 @@ import androidx.compose.material3.TimePicker
 import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -120,7 +121,16 @@ fun ColorPicker(selected: String, onSelect: (String) -> Unit) {
 
 /** New project (when [project] is null) or edit one. */
 @Composable
-fun ProjectDialog(vm: MetisViewModel, project: ProjectRecord?, onDismiss: () -> Unit, onCreated: (Long) -> Unit = {}) {
+fun ProjectDialog(
+    vm: MetisViewModel,
+    project: ProjectRecord?,
+    onDismiss: () -> Unit,
+    onCreated: (Long) -> Unit = {},
+    parentId: Long? = null,
+) {
+    val shell by vm.shell.collectAsState()
+    var parent by remember { mutableStateOf(project?.parentId ?: parentId) }
+    var pickParent by remember { mutableStateOf(false) }
     var name by remember { mutableStateOf(project?.name.orEmpty()) }
     var emoji by remember { mutableStateOf(project?.emoji.orEmpty()) }
     var color by remember { mutableStateOf(project?.color ?: "blue") }
@@ -153,6 +163,10 @@ fun ProjectDialog(vm: MetisViewModel, project: ProjectRecord?, onDismiss: () -> 
                 }
                 Text("Colour", style = MaterialTheme.typography.labelLarge)
                 ColorPicker(color) { color = it }
+                Text("Inside", style = MaterialTheme.typography.labelLarge)
+                TextButton(onClick = { pickParent = true }) {
+                    Text(shell.projects.firstOrNull { it.id == parent }?.name ?: "No parent (top level)")
+                }
             }
         },
         confirmButton = {
@@ -161,9 +175,12 @@ fun ProjectDialog(vm: MetisViewModel, project: ProjectRecord?, onDismiss: () -> 
                 onClick = {
                     if (project == null) {
                         var created = 0L
-                        vm.mutate(then = { onCreated(created) }) { created = it.addProject(name.trim(), emoji.trim(), color) }
+                        vm.mutate(then = { onCreated(created) }) { created = it.addProject(name.trim(), emoji.trim(), color, parent) }
                     } else {
-                        vm.mutate { it.updateProject(project.id, name.trim(), emoji.trim(), color, description.trim()) }
+                        vm.mutate {
+                            it.updateProject(project.id, name.trim(), emoji.trim(), color, description.trim())
+                            if (parent != project.parentId) it.setProjectParent(project.id, parent)
+                        }
                     }
                     onDismiss()
                 },
@@ -171,6 +188,24 @@ fun ProjectDialog(vm: MetisViewModel, project: ProjectRecord?, onDismiss: () -> 
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )
+    if (pickParent) {
+        // Not the project itself, nor one of its sub-projects.
+        fun inside(id: Long?): Boolean {
+            var cur = id
+            while (cur != null) {
+                if (cur == project?.id) return true
+                cur = shell.projects.firstOrNull { it.id == cur }?.parentId
+            }
+            return false
+        }
+        val choices: List<Long?> = listOf<Long?>(null) + shell.projects.filter { !it.isInbox && !inside(it.id) }.map { it.id }
+        ChoiceDialog(
+            "Inside", choices,
+            { id -> shell.projects.firstOrNull { it.id == id }?.name ?: "No parent (top level)" },
+            parent,
+            onDismiss = { pickParent = false },
+        ) { id -> parent = id; pickParent = false }
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

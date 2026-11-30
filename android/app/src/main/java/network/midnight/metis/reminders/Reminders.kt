@@ -174,6 +174,7 @@ class ReminderActionReceiver : BroadcastReceiver() {
                 }
                 NotificationManagerCompat.from(context).cancel(id.toInt())
                 ReminderScheduler.reschedule(context)
+                network.midnight.metis.widget.MetisWidgets.updateAll(context)
             } catch (e: Exception) {
                 Log.w(TAG, "reminder action: ${e.message}")
             } finally {

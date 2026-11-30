@@ -83,7 +83,16 @@ private enum class Picker { None, Project, Date, Time, Priority, Labels, Reminde
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun TaskDetailScreen(vm: MetisViewModel, nav: NavHostController, id: Long, clock: String) {
+fun TaskDetailScreen(
+    vm: MetisViewModel,
+    nav: NavHostController,
+    id: Long,
+    clock: String,
+    /** Shown in the wide-screen pane: Back closes the pane instead. */
+    onClose: (() -> Unit)? = null,
+) {
+    val openTask = network.midnight.metis.ui.LocalOpenTask.current
+    val close: () -> Unit = onClose ?: { nav.popBackStack() }
     val colors = Metis.colors
     val rev by vm.revision.collectAsState()
     val shell by vm.shell.collectAsState()
@@ -95,6 +104,16 @@ fun TaskDetailScreen(vm: MetisViewModel, nav: NavHostController, id: Long, clock
     var picker by remember { mutableStateOf(Picker.None) }
     var menu by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val attach = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            // Keep read access across restarts; the file itself isn't copied.
+            runCatching { context.contentResolver.takePersistableUriPermission(uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+            vm.mutate(success = "File attached") { it.addAttachment(id, uri.toString()) }
+        }
+    }
 
     LaunchedEffect(id, rev) {
         val d = vm.core { it.task(id) }
@@ -127,7 +146,11 @@ fun TaskDetailScreen(vm: MetisViewModel, nav: NavHostController, id: Long, clock
         topBar = {
             TopAppBar(
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = colors.background),
-                navigationIcon = { IconButton(onClick = { nav.popBackStack() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") } },
+                navigationIcon = {
+                    IconButton(onClick = close) {
+                        if (onClose != null) Icon(Icons.Filled.Close, "Close") else Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back")
+                    }
+                },
                 title = {},
                 actions = {
                     if (d != null) {
@@ -169,7 +192,7 @@ fun TaskDetailScreen(vm: MetisViewModel, nav: NavHostController, id: Long, clock
                     "Sub-task of “$parent”",
                     style = MaterialTheme.typography.labelLarge,
                     color = colors.textMuted,
-                    modifier = Modifier.clickable { t.parentId?.let { nav.navigate(Routes.task(it)) } },
+                    modifier = Modifier.clickable { t.parentId?.let { openTask(it) } },
                 )
             }
             SectionTitle("Title")
@@ -182,7 +205,7 @@ fun TaskDetailScreen(vm: MetisViewModel, nav: NavHostController, id: Long, clock
                     .padding(end = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                TaskCheckbox(t.checked, t.priority, { vm.toggleChecked(t.id, !t.checked, t.content) })
+                TaskCheckbox(t.checked, t.priority, { vm.toggleChecked(t.id, !t.checked, t.content) }, label = t.content)
                 BasicTextField(
                     state = titleState,
                     lineLimits = androidx.compose.foundation.text.input.TextFieldLineLimits.SingleLine,
@@ -228,6 +251,34 @@ fun TaskDetailScreen(vm: MetisViewModel, nav: NavHostController, id: Long, clock
                 }
             }
 
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                SectionTitle("Attachments", Modifier.weight(1f))
+                IconButton(onClick = { attach.launch(arrayOf("*/*")) }) { Icon(Icons.Filled.Add, "Attach a file") }
+            }
+            if (d.attachments.isEmpty()) {
+                Text("No files", color = colors.textMuted, style = MaterialTheme.typography.bodyMedium)
+            }
+            d.attachments.forEach { a ->
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(colors.elevated)
+                        .border(1.dp, colors.borderVariant, RoundedCornerShape(12.dp))
+                        .clickable { openAttachment(context, a.path, vm) }
+                        .padding(start = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    network.midnight.metis.ui.MetisIcon("file", null, size = 18.dp, tint = colors.textMuted)
+                    Spacer(Modifier.width(10.dp))
+                    Text(attachmentName(context, a.path), style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f), maxLines = 1)
+                    IconButton(onClick = { vm.mutate { it.deleteAttachment(a.id) } }) { Icon(Icons.Filled.Close, "Remove attachment", tint = colors.textMuted) }
+                }
+            }
+
+            TeamTaskSection(vm, t.id)
+            NotarizeSection(vm, t.id, t.content)
+
             SectionTitle("Description")
             OutlinedTextField(
                 description, { description = it },
@@ -251,10 +302,10 @@ fun TaskDetailScreen(vm: MetisViewModel, nav: NavHostController, id: Long, clock
                             .clip(RoundedCornerShape(12.dp))
                             .background(colors.elevated)
                             .border(1.dp, colors.borderVariant, RoundedCornerShape(12.dp))
-                            .clickable { nav.navigate(Routes.task(sub.id)) },
+                            .clickable { openTask(sub.id) },
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        TaskCheckbox(sub.checked, sub.priority, { vm.toggleChecked(sub.id, !sub.checked, sub.content) })
+                        TaskCheckbox(sub.checked, sub.priority, { vm.toggleChecked(sub.id, !sub.checked, sub.content) }, label = sub.content)
                         Text(sub.content, style = MaterialTheme.typography.bodyLarge, color = if (sub.checked) colors.textMuted else colors.text, modifier = Modifier.weight(1f).padding(end = 12.dp))
                     }
                 }
@@ -307,8 +358,34 @@ fun TaskDetailScreen(vm: MetisViewModel, nav: NavHostController, id: Long, clock
         ConfirmDialog("Delete “${d.task.content}”?", "Its sub-tasks and reminders are deleted too.", "Delete", onDismiss = { confirmDelete = false }) {
             confirmDelete = false
             vm.deleteTask(d.task.id, d.task.content)
-            nav.popBackStack()
+            close()
         }
+    }
+}
+
+/** The file's display name: from the provider for `content://`, else the path's last part. */
+private fun attachmentName(context: android.content.Context, path: String): String {
+    if (path.startsWith("content://")) {
+        runCatching {
+            context.contentResolver.query(android.net.Uri.parse(path), arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) return c.getString(0)
+            }
+        }
+    }
+    return path.substringAfterLast('/').substringAfterLast('\\').ifEmpty { path }
+}
+
+private fun openAttachment(context: android.content.Context, path: String, vm: MetisViewModel) {
+    if (!path.startsWith("content://")) {
+        vm.say("That file is on another device ($path)")
+        return
+    }
+    val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(path))
+        .addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+    try {
+        context.startActivity(intent)
+    } catch (e: Exception) {
+        vm.say("No app can open this file")
     }
 }
 

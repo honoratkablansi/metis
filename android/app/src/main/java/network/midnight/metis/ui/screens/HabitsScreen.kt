@@ -77,7 +77,14 @@ fun HabitsScreen(vm: MetisViewModel) {
     var week by remember { mutableStateOf<HabitWeek?>(null) }
     var editing by remember { mutableStateOf<Pair<Long?, HabitDraftRecord>?>(null) }
 
-    LaunchedEffect(rev, offset) { week = vm.core { it.habitWeek(offset) } }
+    var sealing by remember { mutableStateOf(false) }
+    var seal by remember { mutableStateOf<uniffi.metis_ffi.NotarizationRecord?>(null) }
+    val job by network.midnight.metis.midnight.NotarizeService.job.collectAsState()
+    LaunchedEffect(rev, offset, job) {
+        week = vm.core { it.habitWeek(offset) }
+        sealing = uniffi.metis_ffi.midnightAvailable() && vm.core { it.midnightSettings().enabled }
+        seal = week?.let { w -> vm.core { it.habitWeekSeal(w.start) } }
+    }
 
     Scaffold(
         containerColor = colors.background,
@@ -92,6 +99,14 @@ fun HabitsScreen(vm: MetisViewModel) {
                     }
                 },
                 actions = {
+                    val ctx = androidx.compose.ui.platform.LocalContext.current
+                    week?.let { w ->
+                        if (sealing) {
+                            TextButton(onClick = {
+                                if (offset > 0) vm.say("That week hasn't started") else network.midnight.metis.midnight.NotarizeService.sealWeek(ctx, w.start)
+                            }) { Text(if (seal == null) "Seal" else "Sealed") }
+                        }
+                    }
                     TextButton(onClick = { editing = null to HabitDraftRecord("", "", "green", 7, null) }) {
                         Icon(Icons.Filled.Add, null, Modifier.size(18.dp))
                         Spacer(Modifier.width(4.dp))
@@ -147,6 +162,14 @@ fun HabitsScreen(vm: MetisViewModel) {
 private fun HabitCard(vm: MetisViewModel, week: HabitWeek, h: HabitRow, onEdit: () -> Unit) {
     val colors = Metis.colors
     var menu by remember { mutableStateOf(false) }
+    var inTeam by remember { mutableStateOf(false) }
+    var canStake by remember { mutableStateOf(false) }
+    var staking by remember { mutableStateOf(false) }
+    LaunchedEffect(h.projectId) {
+        inTeam = h.projectId?.let { p -> vm.core { it.teamOfProject(p) } } != null
+        canStake = uniffi.metis_ffi.midnightAvailable() && vm.core { it.midnightSettings().enabled && it.stakeContract() != null }
+    }
+    if (staking) StakeDialog(vm, h.id, h.name, week.start, onDismiss = { staking = false })
     Column(
         Modifier
             .padding(horizontal = 16.dp, vertical = 4.dp)
@@ -179,6 +202,15 @@ private fun HabitCard(vm: MetisViewModel, week: HabitWeek, h: HabitRow, onEdit: 
                 IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreVert, "Habit menu", tint = colors.textMuted) }
                 DropdownMenu(menu, onDismissRequest = { menu = false }) {
                     DropdownMenuItem(text = { Text("Edit") }, onClick = { menu = false; onEdit() })
+                    if (canStake) {
+                        DropdownMenuItem(text = { Text("Stake on this habit…") }, onClick = { menu = false; staking = true })
+                    }
+                    if (inTeam) {
+                        DropdownMenuItem(text = { Text("Share this week with the team") }, onClick = {
+                            menu = false
+                            vm.mutate(success = "Shared “${h.name}” with the team") { it.shareHabitWeek(h.id, week.start) }
+                        })
+                    }
                     DropdownMenuItem(text = { Text("Best streak: ${h.bestStreak} wk") }, onClick = { menu = false }, enabled = false)
                     DropdownMenuItem(text = { Text("Archive") }, onClick = {
                         menu = false

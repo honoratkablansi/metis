@@ -13,12 +13,17 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use chrono::{Days, NaiveDate, NaiveDateTime, NaiveTime};
 use metis_core::habit::{HabitDraft, week_days, week_start};
 use metis_core::settings::{
-    AUTO_REMINDER_CHOICES, ClockFormat, NewTaskPosition, Settings, StartOfWeek,
+    AUTO_REMINDER_CHOICES, ClockFormat, CompleteTask, NewTaskPosition, Settings, StartOfWeek,
 };
 use metis_core::store::{DueReminder, Item, NewItem, Store, ViewStyle, today};
 use metis_core::style::{Appearance, StyleSet};
 
+mod midnight;
+mod teams;
 mod views;
+
+pub use midnight::*;
+pub use teams::*;
 
 uniffi::setup_scaffolding!();
 
@@ -178,11 +183,20 @@ pub struct ReminderRecord {
     pub fired: bool,
 }
 
+/// A file attached to a task: a path on the desktop, a `content://` URI
+/// on Android. The file itself is never copied.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct AttachmentRecord {
+    pub id: i64,
+    pub path: String,
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct TaskDetail {
     pub task: TaskRecord,
     pub subtasks: Vec<TaskRecord>,
     pub reminders: Vec<ReminderRecord>,
+    pub attachments: Vec<AttachmentRecord>,
     pub section_name: Option<String>,
     pub parent_content: Option<String>,
 }
@@ -348,6 +362,12 @@ pub struct SettingsRecord {
     pub home_view: String,
     pub show_tasks_count: bool,
     pub accent: String,
+    /// Views shown on Browse, in order (`settings.json` `views_order_visible`).
+    pub views_visible: Vec<String>,
+    /// Show "Undo" after completing a task.
+    pub complete_with_undo: bool,
+    pub backup_automatic: bool,
+    pub backup_max_count: i32,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -368,6 +388,9 @@ struct Inner {
 pub struct MetisCore {
     inner: Mutex<Inner>,
     cache_dir: PathBuf,
+    /// The Midnight wallet engine, kept between calls.
+    #[allow(dead_code)]
+    notary: Mutex<midnight::NotaryHolder>,
 }
 
 #[uniffi::export]
@@ -424,6 +447,7 @@ impl MetisCore {
         Ok(Arc::new(Self {
             inner: Mutex::new(Inner { store, settings }),
             cache_dir: PathBuf::from(cache_dir),
+            notary: Mutex::new(midnight::NotaryHolder::default()),
         }))
     }
 
@@ -454,12 +478,28 @@ impl MetisCore {
         self.lock().store.inbox_id()
     }
 
-    pub fn add_project(&self, name: String, emoji: String, color: String) -> Result<i64> {
+    /// A new project, top-level or inside `parent_id`.
+    pub fn add_project(
+        &self,
+        name: String,
+        emoji: String,
+        color: String,
+        parent_id: Option<i64>,
+    ) -> Result<i64> {
         let name = name.trim();
         if name.is_empty() {
             return Err(fail("a project needs a name"));
         }
-        Ok(self.lock().store.add_project(name, &emoji, &color)?)
+        let mut g = self.lock();
+        let id = g.store.add_project(name, &emoji, &color)?;
+        if parent_id.is_some() {
+            g.store.set_project_parent(id, parent_id)?;
+        }
+        Ok(id)
+    }
+
+    pub fn set_project_parent(&self, id: i64, parent_id: Option<i64>) -> Result<()> {
+        Ok(self.lock().store.set_project_parent(id, parent_id)?)
     }
 
     pub fn update_project(
@@ -657,6 +697,14 @@ impl MetisCore {
             task: task_record(s, item),
             subtasks: subtasks.into_iter().map(|i| task_record(s, i)).collect(),
             reminders,
+            attachments: s
+                .attachments_of(id)
+                .into_iter()
+                .map(|a| AttachmentRecord {
+                    id: a.id,
+                    path: a.path.clone(),
+                })
+                .collect(),
             section_name: item
                 .section_id
                 .and_then(|sid| s.section(sid))
@@ -835,6 +883,17 @@ impl MetisCore {
     pub fn add_reminder(&self, item_id: i64, at: String) -> Result<i64> {
         let at = parse_datetime(&at)?;
         Ok(self.lock().store.add_reminder(item_id, at)?)
+    }
+
+    pub fn add_attachment(&self, item_id: i64, path: String) -> Result<i64> {
+        if path.trim().is_empty() {
+            return Err(fail("no file"));
+        }
+        Ok(self.lock().store.add_attachment(item_id, &path)?)
+    }
+
+    pub fn delete_attachment(&self, id: i64) -> Result<()> {
+        Ok(self.lock().store.delete_attachment(id)?)
     }
 
     pub fn delete_reminder(&self, id: i64) -> Result<()> {
@@ -1225,6 +1284,10 @@ fn settings_record(s: &Settings) -> SettingsRecord {
         home_view: s.home_view.clone(),
         show_tasks_count: s.show_tasks_count,
         accent: s.accent.clone(),
+        views_visible: s.views_order_visible.clone(),
+        complete_with_undo: s.complete_task == CompleteTask::WithUndo,
+        backup_automatic: s.backup_automatic,
+        backup_max_count: s.backup_max_count as i32,
     }
 }
 
@@ -1260,6 +1323,19 @@ fn apply_settings(s: &mut Settings, r: &SettingsRecord) -> Result<()> {
     s.home_view = r.home_view.clone();
     s.show_tasks_count = r.show_tasks_count;
     s.accent = r.accent.clone();
+    s.views_order_visible = r
+        .views_visible
+        .iter()
+        .filter(|v| metis_core::settings::ALL_VIEWS.contains(&v.as_str()))
+        .cloned()
+        .collect();
+    s.complete_task = if r.complete_with_undo {
+        CompleteTask::WithUndo
+    } else {
+        CompleteTask::Instantly
+    };
+    s.backup_automatic = r.backup_automatic;
+    s.backup_max_count = r.backup_max_count.clamp(1, 365) as u32;
     Ok(())
 }
 
@@ -1284,11 +1360,44 @@ fn sanitize(name: &str) -> String {
 
 fn init_logging() {
     #[cfg(target_os = "android")]
-    android_logger::init_once(
-        android_logger::Config::default()
-            .with_max_level(log::LevelFilter::Info)
-            .with_tag("metis"),
-    );
+    {
+        android_logger::init_once(
+            android_logger::Config::default()
+                .with_max_level(log::LevelFilter::Info)
+                .with_tag("metis"),
+        );
+        // Panics print to stderr, which Android drops: log them instead.
+        static HOOK: std::sync::Once = std::sync::Once::new();
+        HOOK.call_once(|| {
+            let default = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                log::error!(
+                    "panic: {info}\n{}",
+                    std::backtrace::Backtrace::force_capture()
+                );
+                default(info);
+            }));
+        });
+    }
+}
+
+/// Called once from Kotlin (`TlsInit.init(context)`, a plain JNI method next
+/// to the UniFFI bindings): rustls-platform-verifier, which the Midnight
+/// crates use to download the ZK parameters, checks certificates through
+/// Android and needs the app context for it.
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_network_midnight_metis_TlsInit_init<'caller>(
+    mut env: jni::EnvUnowned<'caller>,
+    _class: jni::objects::JClass<'caller>,
+    context: jni::objects::JObject<'caller>,
+) {
+    let outcome = env.with_env(|env| -> jni::errors::Result<()> {
+        rustls_platform_verifier::android::init_with_env(env, context)
+    });
+    if let jni::Outcome::Err(e) = outcome.into_outcome() {
+        log::error!("TLS verifier set-up failed: {e}");
+    }
 }
 
 #[cfg(test)]

@@ -55,15 +55,18 @@ import network.midnight.metis.ui.theme.Metis
 import network.midnight.metis.ui.viewIcon
 import uniffi.metis_ffi.StatsRecord
 
-private val TILES = listOf("inbox", "today", "scheduled", "labels", "pinboard", "completed")
-private val MORE = listOf("tomorrow" to "Tomorrow", "anytime" to "Anytime", "unlabeled" to "Unlabeled", "all-items" to "All Tasks")
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun BrowseScreen(vm: MetisViewModel, nav: NavHostController) {
     val colors = Metis.colors
     val shell by vm.shell.collectAsState()
+    val settings by vm.settings.collectAsState()
     val rev by vm.revision.collectAsState()
+    val tiles = settings?.viewsVisible.orEmpty()
+    val more = ALL_VIEWS.filter { it !in tiles }
+    var archivedCount by remember { mutableStateOf(0) }
+    LaunchedEffect(rev) { archivedCount = vm.core { c -> c.projects(true).count { it.isArchived } } }
     var newProject by remember { mutableStateOf(false) }
     var stats by remember { mutableStateOf<StatsRecord?>(null) }
     LaunchedEffect(rev) { stats = vm.core { it.stats(7) } }
@@ -90,20 +93,22 @@ fun BrowseScreen(vm: MetisViewModel, nav: NavHostController) {
         LazyColumn(Modifier.padding(padding).fillMaxSize(), contentPadding = ListPadding) {
             item {
                 Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    TILES.chunked(2).forEach { row ->
+                    tiles.chunked(2).forEach { row ->
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             row.forEach { view ->
                                 val count = shell.counts[view]?.count ?: 0
                                 val title = shell.counts[view]?.title ?: view
-                                Tile(view, title, count, Modifier.weight(1f)) {
+                                Tile(view, viewTitle(view), count, Modifier.weight(1f)) {
                                     when (view) {
                                         "inbox" -> nav.goTop("inbox")
                                         "today" -> nav.goTop("today")
                                         "labels" -> nav.navigate(Routes.LABELS)
+                                        "habits" -> nav.goTop("habits")
                                         else -> nav.navigate(Routes.view(view))
                                     }
                                 }
                             }
+                            if (row.size == 1) Spacer(Modifier.weight(1f))
                         }
                     }
                 }
@@ -121,7 +126,14 @@ fun BrowseScreen(vm: MetisViewModel, nav: NavHostController) {
                 }
                 HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = colors.borderVariant)
             }
-            val projects = shell.projects.filter { !it.isInbox }.sortedByDescending { it.isFavorite }
+            // A tree: top-level projects (favourites first), each followed by its sub-projects.
+            val all = shell.projects.filter { !it.isInbox }
+            val ids = all.map { it.id }.toSet()
+            fun subtree(p: uniffi.metis_ffi.ProjectRecord, depth: Int): List<Pair<uniffi.metis_ffi.ProjectRecord, Int>> =
+                listOf(p to depth) + all.filter { it.parentId == p.id }.flatMap { subtree(it, depth + 1) }
+            val projects = all.filter { it.parentId == null || it.parentId !in ids }
+                .sortedByDescending { it.isFavorite }
+                .flatMap { subtree(it, 0) }
             if (projects.isEmpty()) {
                 item {
                     Text(
@@ -132,12 +144,12 @@ fun BrowseScreen(vm: MetisViewModel, nav: NavHostController) {
                     )
                 }
             }
-            items(projects, key = { it.id }) { p ->
+            items(projects, key = { it.first.id }) { (p, depth) ->
                 Row(
                     Modifier
                         .fillMaxWidth()
                         .clickable { nav.navigate(Routes.project(p.id)) }
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                        .padding(start = 16.dp + 20.dp * depth, end = 16.dp, top = 12.dp, bottom = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     if (p.emoji.isNotEmpty()) {
@@ -154,7 +166,20 @@ fun BrowseScreen(vm: MetisViewModel, nav: NavHostController) {
                     if (p.openCount > 0) Text("${p.openCount}", color = colors.textMuted, style = MaterialTheme.typography.labelLarge)
                 }
             }
-            item {
+            if (archivedCount > 0) {
+                item {
+                    Row(
+                        Modifier.fillMaxWidth().clickable { nav.navigate(Routes.ARCHIVED) }.padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        MetisIcon("history", null, size = 20.dp, tint = colors.textMuted)
+                        Spacer(Modifier.width(12.dp))
+                        Text("Archived projects", style = MaterialTheme.typography.bodyLarge, color = colors.textMuted, modifier = Modifier.weight(1f))
+                        Text("$archivedCount", color = colors.textMuted, style = MaterialTheme.typography.labelLarge)
+                    }
+                }
+            }
+            if (more.isNotEmpty()) item {
                 Text(
                     "More views",
                     style = MaterialTheme.typography.titleMedium,
@@ -162,11 +187,18 @@ fun BrowseScreen(vm: MetisViewModel, nav: NavHostController) {
                 )
                 HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = colors.borderVariant)
             }
-            items(MORE, key = { it.first }) { (view, title) ->
+            items(more, key = { it }) { view ->
+                val title = viewTitle(view)
                 Row(
                     Modifier
                         .fillMaxWidth()
-                        .clickable { nav.navigate(Routes.view(view)) }
+                        .clickable {
+                            when (view) {
+                                "inbox", "today", "habits" -> nav.goTop(view)
+                                "labels" -> nav.navigate(Routes.LABELS)
+                                else -> nav.navigate(Routes.view(view))
+                            }
+                        }
                         .padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {

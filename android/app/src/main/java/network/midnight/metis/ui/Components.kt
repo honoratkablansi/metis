@@ -58,7 +58,7 @@ import uniffi.metis_ffi.TaskRecord
 
 /** The round task checkbox; its ring colour says the priority. */
 @Composable
-fun TaskCheckbox(checked: Boolean, priority: Int, onToggle: () -> Unit, modifier: Modifier = Modifier, size: Dp = 22.dp) {
+fun TaskCheckbox(checked: Boolean, priority: Int, onToggle: () -> Unit, modifier: Modifier = Modifier, size: Dp = 22.dp, label: String = "") {
     val colors = Metis.colors
     val ring = colors.priority(priority)
     val fill by animateColorAsState(if (checked) ring else Color.Transparent, label = "check")
@@ -67,7 +67,9 @@ fun TaskCheckbox(checked: Boolean, priority: Int, onToggle: () -> Unit, modifier
             .size(40.dp)
             .clip(CircleShape)
             .clickable(role = Role.Checkbox, onClick = onToggle)
-            .semantics { contentDescription = if (checked) "Mark as not done" else "Complete" },
+            .semantics {
+                contentDescription = (if (checked) "Mark as not done" else "Complete") + if (label.isNotEmpty()) ": $label" else ""
+            },
         contentAlignment = Alignment.Center,
     ) {
         Box(
@@ -118,7 +120,7 @@ fun TaskRow(
             .padding(start = 4.dp + indent, end = 16.dp, top = 2.dp, bottom = 2.dp),
         verticalAlignment = Alignment.Top,
     ) {
-        TaskCheckbox(task.checked, task.priority, onToggle)
+        TaskCheckbox(task.checked, task.priority, onToggle, label = task.content)
         Column(Modifier.weight(1f).padding(top = 9.dp, bottom = 8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
@@ -300,3 +302,9 @@ fun PropertyTile(
 }
 
 val ListPadding = PaddingValues(bottom = 96.dp)
+
+/**
+ * Opens a task: Task Details as its own screen on phones, in the pane beside
+ * the list on wide screens (MetisRoot decides).
+ */
+val LocalOpenTask = androidx.compose.runtime.staticCompositionLocalOf<(Long) -> Unit> { {} }

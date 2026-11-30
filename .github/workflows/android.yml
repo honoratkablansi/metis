@@ -51,14 +51,14 @@ jobs:
           java-version: "21"
       - uses: android-actions/setup-android@v3
         with:
-          packages: "platforms;android-36 build-tools;36.0.0 ndk;28.2.13676358"
+          packages: "platforms;android-37.1 build-tools;36.0.0 ndk;28.2.13676358"
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
-      - name: Build, unit-test and lint
+      - name: Build, unit tests with golden screenshots, lint
         working-directory: android
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/28.2.13676358
-        run: ./gradlew --console=plain assembleDebug testDebugUnitTest lintDebug
+        run: ./gradlew --console=plain assembleDebug verifyRoborazziDebug lintDebug
       - uses: actions/upload-artifact@v4
         with:
           name: metis-debug-apk

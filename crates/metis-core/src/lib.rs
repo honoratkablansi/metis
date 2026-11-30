@@ -18,6 +18,7 @@ pub mod notarize_native;
 pub mod notary;
 pub mod paths;
 pub mod quick_parse;
+pub mod secrets;
 pub mod seed;
 pub mod settings;
 pub mod sidecar;

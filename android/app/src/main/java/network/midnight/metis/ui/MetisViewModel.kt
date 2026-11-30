@@ -123,20 +123,27 @@ class MetisViewModel(app: Application) : AndroidViewModel(app) {
         reloadShell()
         _revision.value++
         withContext(Dispatchers.IO) { ReminderScheduler.reschedule(getApplication()) }
+        network.midnight.metis.widget.MetisWidgets.updateAll(getApplication())
     }
 
     fun refresh() {
         viewModelScope.launch { changed() }
     }
 
+    fun viewModelScopeLaunch(block: suspend () -> Unit) {
+        viewModelScope.launch { block() }
+    }
+
     fun say(text: String) {
         viewModelScope.launch { messageChannel.send(UiMessage(text)) }
     }
 
+    /** Complete or reopen a task. "Undo after completing" adds an Undo. */
     fun toggleChecked(id: Long, checked: Boolean, title: String) {
+        val withUndo = _settings.value?.completeWithUndo == true
         mutate(
             success = if (checked) "Completed “$title”" else null,
-            undo = if (checked) { c -> c.setChecked(id, false) } else null,
+            undo = if (checked && withUndo) { c -> c.setChecked(id, false) } else null,
         ) { it.setChecked(id, checked) }
     }
 

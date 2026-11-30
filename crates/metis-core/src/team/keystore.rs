@@ -96,6 +96,12 @@ pub struct KeyringKeyStore;
 
 impl KeyStore for KeyringKeyStore {
     fn load(&self) -> Result<Option<StoredKeys>> {
+        if let Some(vault) = crate::secrets::vault() {
+            return vault
+                .get(ACCOUNT)?
+                .map(|text| StoredKeys::from_json(&text))
+                .transpose();
+        }
         let entry = keyring::Entry::new(SERVICE, ACCOUNT)
             .map_err(|e| anyhow!("no OS keyring is available: {e}"))?;
         match entry.get_password() {
@@ -106,6 +112,9 @@ impl KeyStore for KeyringKeyStore {
     }
 
     fn save(&self, keys: &StoredKeys) -> Result<()> {
+        if let Some(vault) = crate::secrets::vault() {
+            return vault.set(ACCOUNT, &keys.to_json());
+        }
         keyring::Entry::new(SERVICE, ACCOUNT)
             .and_then(|e| e.set_password(&keys.to_json()))
             .map_err(|e| anyhow!("no OS keyring is available: {e}"))

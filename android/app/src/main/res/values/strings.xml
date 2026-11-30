@@ -8,4 +8,8 @@
     <string name="shortcut_new_task_short">New task</string>
     <string name="shortcut_new_task_long">Add a new task</string>
     <string name="share_to_inbox">Add to Metis</string>
+    <string name="widget_today">Metis · Today</string>
+    <string name="widget_today_description">Today\'s and overdue tasks; tick to complete</string>
+    <string name="widget_habits">Metis · Habits</string>
+    <string name="widget_habits_description">Tick today for each habit</string>
 </resources>

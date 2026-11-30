@@ -5,11 +5,13 @@ import androidx.lifecycle.ViewModelProvider
 import network.midnight.metis.ui.MetisViewModel
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performScrollToNode
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.rule.GrantPermissionRule
@@ -64,7 +66,9 @@ class ScreenshotTour {
 
     private fun seed() {
         val core = Core.get(context)
-        if (core.habitWeek(0).habits.isNotEmpty()) return
+        // Leftovers of MidnightTest runs ("Run 12345") would push the tour's habits off screen.
+        core.habitWeek(0).habits.filter { Regex("Run \\d+").matches(it.name) }.forEach { core.deleteHabit(it.id) }
+        if (core.habitWeek(0).habits.any { it.name == "Read 20 minutes" }) return
         val today = LocalDate.now()
         val run = core.addHabit(HabitDraftRecord("Run", "🏃", "green", 3, null))
         val read = core.addHabit(HabitDraftRecord("Read 20 minutes", "📚", "blue", 5, null))
@@ -91,11 +95,13 @@ class ScreenshotTour {
     /** Click [text] until [expect] shows: a click can be lost on a slow emulator. */
     private fun go(text: String, expect: String, first: Boolean = false) {
         repeat(3) {
-            val node = if (first) rule.onAllNodesWithText(text).onFirst() else rule.onNodeWithText(text)
+            // Bottom-bar tabs come last in the tree; other matches (a "Today"
+            // date chip, the Habits tile) come before them.
+            val node = if (first) rule.onAllNodesWithText(text).onLast() else rule.onNodeWithText(text)
             runCatching { node.performClick() }
             val ok = runCatching {
                 rule.waitUntil(15_000) {
-                    runCatching { rule.onAllNodesWithText(expect).fetchSemanticsNodes().isNotEmpty() }.getOrDefault(false)
+                    runCatching { rule.onAllNodesWithText(expect, substring = true).fetchSemanticsNodes().isNotEmpty() }.getOrDefault(false)
                 }
             }.isSuccess
             if (ok) return
@@ -111,6 +117,7 @@ class ScreenshotTour {
     @Test
     fun tour() {
         seed()
+        vm().updateSettings { it.copy(homeView = "today") }
         vm().refresh()
         val styles = listOf("Mono" to "Light", "Electric" to "Dark", "Dusk" to "Dark", "Classic" to "Light")
         for ((set, appearance) in styles) {
@@ -147,5 +154,92 @@ class ScreenshotTour {
         go("Scheduled", "Wed", first = true)
         shot("mono-dark-8-scheduled")
         style("Mono", "Light")
+        extras()
+    }
+
+    private fun openTask(id: Long) {
+        rule.runOnUiThread {
+            rule.activity.startActivity(
+                android.content.Intent(rule.activity, MainActivity::class.java)
+                    .setAction(MainActivity.ACTION_OPEN_TASK).putExtra(MainActivity.EXTRA_TASK_ID, id),
+            )
+        }
+        waitFor("Properties")
+    }
+
+    /** Teams, Midnight, a tablet-sized screen and large fonts. */
+    private fun extras() {
+        val core = Core.get(context)
+        val relay = InstrumentationRegistry.getArguments().getString("relay")
+        // A board.
+        val board = core.projects(false).firstOrNull { it.name == "Launch plan" }?.id ?: run {
+            val p = core.addProject("Launch plan", "🚀", "blue", null)
+            val doing = core.addSection(p, "Doing")
+            val done = core.addSection(p, "Done")
+            listOf("Write the announcement" to doing, "Record the demo" to doing, "Pick a date" to done).forEach { (t, sec) ->
+                core.quickAdd(uniffi.metis_ffi.QuickAddRequest(t, "", p, sec, null, null, null, null, null, null, null, false, emptyList(), null))
+            }
+            core.setViewStyle(p, true)
+            p
+        }
+        vm().refresh()
+        go("Browse", "On This Device")
+        go("Launch plan", "Doing")
+        shot("mono-light-9-board")
+        // Teams: Activity and a team task, when a relay is given.
+        if (relay != null) {
+            if (core.teamIdentity() == null) core.createTeamIdentity("Ada")
+            val p = core.projects(false).firstOrNull { it.name == "Website" }?.id ?: core.addProject("Website", "🌐", "grape", null)
+            val t = core.search("Write the launch post").firstOrNull()?.id ?: core.quickAdd(
+                uniffi.metis_ffi.QuickAddRequest("Write the launch post", "", p, null, null, null, null, 2, null, null, null, false, emptyList(), null),
+            )
+            if (core.teamOfProject(p) == null) core.createTeam(p, relay)
+            runCatching { core.teamCommit(t, true) }
+            runCatching { core.teamSetStatus(t, "in_progress", null) }
+            runCatching { core.teamComment(t, "Draft is up, reviews welcome") }
+            vm().refresh()
+            go("Activity", "Write the launch post", first = true)
+            shot("mono-light-10-activity")
+            openTask(t)
+            rule.onNode(androidx.compose.ui.test.hasScrollAction() and androidx.compose.ui.test.hasAnyDescendant(androidx.compose.ui.test.hasText("Properties")))
+                .performScrollToNode(androidx.compose.ui.test.hasText("Team"))
+            shot("mono-light-11-team-task")
+            back()
+        }
+        // A notarized task (from a MidnightTest run on the devnet), if any.
+        core.search("Ship v1").firstOrNull { t -> core.notarizations(t.id).any { it.status == "confirmed" } }?.let { t ->
+            openTask(t.id)
+            rule.onNode(androidx.compose.ui.test.hasScrollAction() and androidx.compose.ui.test.hasAnyDescendant(androidx.compose.ui.test.hasText("Properties")))
+                .performScrollToNode(androidx.compose.ui.test.hasText("Notarized · block", substring = true))
+            shot("mono-light-14-notarized")
+            back()
+        }
+        // Midnight settings.
+        go("Browse", "On This Device")
+        rule.onNodeWithContentDescription("Settings").performClick()
+        waitFor("Appearance")
+        rule.onNode(androidx.compose.ui.test.hasScrollToNodeAction()).performScrollToNode(androidx.compose.ui.test.hasText("Notarize"))
+        go("Notarize", "only a commitment goes on-chain")
+        shot("mono-light-12-midnight")
+        back(); back()
+        // Tablet: the task opens in the pane beside the list.
+        shell("wm size 2560x1600")
+        shell("wm density 320")
+        Thread.sleep(3000)
+        go("Today", "Overdue", first = true)
+        go("Tap this task", "Properties")
+        shot("tablet-1-today-with-pane")
+        go("Browse", "On This Device")
+        shot("tablet-2-browse")
+        shell("wm size reset")
+        shell("wm density reset")
+        Thread.sleep(3000)
+        // Large fonts.
+        shell("settings put system font_scale 1.6")
+        Thread.sleep(3000)
+        go("Today", "Overdue", first = true)
+        shot("mono-light-13-large-font")
+        shell("settings put system font_scale 1.0")
+        Thread.sleep(2000)
     }
 }

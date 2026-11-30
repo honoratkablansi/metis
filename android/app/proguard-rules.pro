@@ -4,3 +4,6 @@
 -keep class * implements com.sun.jna.** { *; }
 -dontwarn java.awt.**
 -keep class uniffi.metis_ffi.** { *; }
+# Called from Rust through JNI.
+-keep class org.rustls.platformverifier.** { *; }
+-keep class network.midnight.metis.TlsInit { *; }

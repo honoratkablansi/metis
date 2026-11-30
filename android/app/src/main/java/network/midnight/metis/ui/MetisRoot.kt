@@ -8,6 +8,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -30,6 +32,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -56,11 +59,12 @@ import network.midnight.metis.ui.screens.TaskSource
 import network.midnight.metis.ui.screens.VerifyProofScreen
 import network.midnight.metis.ui.theme.Metis
 
-/** The four bottom-bar destinations (UX doc §2; Activity arrives with Teams). */
+/** The bottom-bar destinations (UX doc §2). */
 private enum class Top(val route: String, val label: String, val icon: String) {
     Today("today", "Today", "star"),
     Inbox("inbox", "Inbox", "inbox"),
     Habits("habits", "Habits", "target"),
+    Activity("activity", "Activity", "flame"),
     Browse("browse", "Browse", "folder"),
 }
 
@@ -73,6 +77,10 @@ object Routes {
     const val SEARCH = "search"
     const val SETTINGS = "settings"
     const val STATS = "stats"
+    const val VIEWS = "views"
+    const val ARCHIVED = "archived"
+    const val MIDNIGHT = "midnight"
+    const val STAKES = "stakes"
     fun verify(uri: Uri?) = if (uri == null) "verify" else "verify?uri=${Uri.encode(uri.toString())}"
 }
 
@@ -105,12 +113,29 @@ fun MetisRoot(vm: MetisViewModel, launch: Launch?, onLaunchHandled: () -> Unit) 
         }
     }
 
+    var inviteText by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf<String?>(null) }
+
+    // Open the home view once, when settings are known (Settings → Home view).
+    var homeShown by androidx.compose.runtime.saveable.rememberSaveable { androidx.compose.runtime.mutableStateOf(false) }
+    LaunchedEffect(settings?.homeView) {
+        val home = settings?.homeView ?: return@LaunchedEffect
+        if (homeShown || launch != null) return@LaunchedEffect
+        homeShown = true
+        when {
+            home == "today" -> Unit
+            home == "inbox" || home == "habits" -> nav.goTop(home)
+            home.startsWith("project:") -> home.removePrefix("project:").toLongOrNull()?.let { nav.navigate(Routes.project(it)) }
+            else -> nav.navigate(Routes.view(home))
+        }
+    }
+
     LaunchedEffect(launch) {
         when (launch) {
             is Launch.QuickAdd -> vm.openQuickAdd(QuickAddContext(text = launch.text))
             is Launch.OpenTask -> nav.navigate(Routes.task(launch.id))
             is Launch.VerifyProof -> nav.navigate(Routes.verify(launch.uri))
             is Launch.ImportBackup -> nav.navigate(Routes.SETTINGS)
+            is Launch.Invite -> inviteText = launch.json
             null -> return@LaunchedEffect
         }
         onLaunchHandled()
@@ -189,11 +214,20 @@ fun MetisRoot(vm: MetisViewModel, launch: Launch?, onLaunchHandled: () -> Unit) 
                 }
             },
         ) { _ ->
-            NavHost(nav, startDestination = Top.Today.route) {
+          androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxSize()) {
+            // Wide screens (>= 840dp, tablets and unfolded foldables): Task
+            // Details opens in a pane beside the list, as on the desktop.
+            val wide = maxWidth >= 840.dp
+            var paneTask by androidx.compose.runtime.saveable.rememberSaveable { androidx.compose.runtime.mutableStateOf<Long?>(null) }
+            val openTask: (Long) -> Unit = { id -> if (wide) paneTask = id else nav.navigate(Routes.task(id)) }
+            androidx.compose.runtime.CompositionLocalProvider(LocalOpenTask provides openTask) {
+            androidx.compose.foundation.layout.Row(Modifier.fillMaxSize()) {
+            NavHost(nav, startDestination = Top.Today.route, modifier = Modifier.weight(1f)) {
                 composable(Top.Today.route) { TaskListScreen(vm, nav, TaskSource.View("today"), clock, topLevel = true) }
                 composable(Top.Inbox.route) { TaskListScreen(vm, nav, TaskSource.View("inbox"), clock, topLevel = true) }
                 composable(Top.Habits.route) { HabitsScreen(vm) }
                 composable(Top.Browse.route) { BrowseScreen(vm, nav) }
+                composable(Top.Activity.route) { network.midnight.metis.ui.screens.ActivityScreen(vm, nav) }
                 composable("view/{view}", listOf(navArgument("view") { type = NavType.StringType })) {
                     TaskListScreen(vm, nav, TaskSource.View(it.arguments?.getString("view") ?: "today"), clock)
                 }
@@ -210,6 +244,10 @@ fun MetisRoot(vm: MetisViewModel, launch: Launch?, onLaunchHandled: () -> Unit) 
                 composable(Routes.SEARCH) { SearchScreen(vm, nav, clock) }
                 composable(Routes.SETTINGS) { SettingsScreen(vm, nav) }
                 composable(Routes.STATS) { StatsScreen(vm, nav) }
+                composable(Routes.VIEWS) { network.midnight.metis.ui.screens.ViewsScreen(vm, nav) }
+                composable(Routes.ARCHIVED) { network.midnight.metis.ui.screens.ArchivedScreen(vm, nav) }
+                composable(Routes.MIDNIGHT) { network.midnight.metis.ui.screens.MidnightScreen(vm, nav) }
+                composable(Routes.STAKES) { network.midnight.metis.ui.screens.StakesScreen(vm, nav) }
                 composable(
                     "verify?uri={uri}",
                     listOf(navArgument("uri") { type = NavType.StringType; nullable = true; defaultValue = null }),
@@ -217,7 +255,27 @@ fun MetisRoot(vm: MetisViewModel, launch: Launch?, onLaunchHandled: () -> Unit) 
                     VerifyProofScreen(vm, nav, it.arguments?.getString("uri")?.let(Uri::parse))
                 }
             }
+            if (wide) {
+                androidx.compose.material3.VerticalDivider(color = colors.borderVariant)
+                Box(Modifier.width(420.dp).fillMaxHeight()) {
+                    val id = paneTask
+                    if (id != null) {
+                        androidx.compose.runtime.key(id) {
+                            TaskDetailScreen(vm, nav, id, clock, onClose = { paneTask = null })
+                        }
+                    } else {
+                        EmptyState("circle-check", "No task selected", "Pick a task to see its details here.", Modifier.align(Alignment.Center))
+                    }
+                }
+            }
+            }
+            }
+          }
         }
+    }
+
+    inviteText?.let { text ->
+        network.midnight.metis.ui.screens.JoinTeamDialog(vm, text, onDismiss = { inviteText = null })
     }
 
     quickAdd?.let { ctx ->

@@ -22,6 +22,8 @@ required-features = ["bindgen"]
 [features]
 default = []
 bindgen = ["uniffi/cli"]
+# Notarize, habit seals and stakes with the in-process prover.
+native = ["metis-core/native"]
 
 [dependencies]
 anyhow = "1.0.104"
@@ -33,6 +35,13 @@ uniffi = "0.33.0"
 
 [target.'cfg(target_os = "android")'.dependencies]
 android_logger = "0.15"
+# The Midnight crates download over TLS with the platform verifier, which needs
+# the app context on Android (`Java_network_midnight_metis_TlsInit_init`).
+jni = { version = "0.22", default-features = false }
+rustls-platform-verifier = "0.7"
 
 [dev-dependencies]
 tempfile = "3"
+tiny_http = "0.12"
+rusqlite = { version = "0.37", features = ["bundled"] }
+anyhow = "1.0.104"

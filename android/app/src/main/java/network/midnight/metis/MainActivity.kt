@@ -23,6 +23,13 @@ sealed interface Launch {
     data class OpenTask(val id: Long) : Launch
     data class VerifyProof(val uri: Uri) : Launch
     data class ImportBackup(val uri: Uri) : Launch
+    data class Invite(val json: String) : Launch
+}
+
+/** A team invite (JSON with the team, its secret and the carrier). */
+fun looksLikeInvite(text: String): Boolean {
+    val t = text.trim()
+    return t.startsWith("{") && "\"secret\"" in t && "\"team\"" in t && "\"carrier\"" in t
 }
 
 class MainActivity : ComponentActivity() {
@@ -74,13 +81,24 @@ class MainActivity : ComponentActivity() {
                     intent.getStringExtra(Intent.EXTRA_SUBJECT),
                     intent.getStringExtra(Intent.EXTRA_TEXT),
                 ).joinToString(" ").trim()
-                if (text.isEmpty()) null else Launch.QuickAdd(text)
+                when {
+                    text.isEmpty() -> null
+                    looksLikeInvite(intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty()) -> Launch.Invite(intent.getStringExtra(Intent.EXTRA_TEXT)!!)
+                    else -> Launch.QuickAdd(text)
+                }
             }
             ACTION_NEW_TASK -> Launch.QuickAdd("")
             ACTION_OPEN_TASK -> intent.getLongExtra(EXTRA_TASK_ID, -1).takeIf { it >= 0 }?.let { Launch.OpenTask(it) }
             Intent.ACTION_VIEW -> intent.data?.let { uri ->
-                val name = uri.lastPathSegment.orEmpty()
-                if (name.endsWith(".metis-proof.json") || name.contains("proof")) Launch.VerifyProof(uri) else Launch.ImportBackup(uri)
+                // A small JSON file: an invite, a proof, or a backup.
+                val head = runCatching {
+                    contentResolver.openInputStream(uri)?.use { it.readNBytes(256 * 1024).decodeToString() }
+                }.getOrNull().orEmpty()
+                when {
+                    looksLikeInvite(head) -> Launch.Invite(head)
+                    "\"commitment\"" in head || uri.lastPathSegment.orEmpty().contains("proof") -> Launch.VerifyProof(uri)
+                    else -> Launch.ImportBackup(uri)
+                }
             }
             else -> null
         }

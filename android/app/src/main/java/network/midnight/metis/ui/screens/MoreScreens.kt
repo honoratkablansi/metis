@@ -96,6 +96,7 @@ fun SimpleTopBar(title: String, nav: NavHostController, actions: @Composable () 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SearchScreen(vm: MetisViewModel, nav: NavHostController, clock: String) {
+    val openTask = network.midnight.metis.ui.LocalOpenTask.current
     val colors = Metis.colors
     val rev by vm.revision.collectAsState()
     val shell by vm.shell.collectAsState()
@@ -142,7 +143,7 @@ fun SearchScreen(vm: MetisViewModel, nav: NavHostController, clock: String) {
                 ResultRow("tag", "@" + l.name, "Label") { nav.navigate(Routes.label(l.id)) }
             }
             items(hits, key = { "t${it.id}" }) { t ->
-                TaskRow(t, clock, onToggle = { vm.toggleChecked(t.id, !t.checked, t.content) }, onOpen = { nav.navigate(Routes.task(t.id)) })
+                TaskRow(t, clock, onToggle = { vm.toggleChecked(t.id, !t.checked, t.content) }, onOpen = { openTask(t.id) })
             }
         }
     }
