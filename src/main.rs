@@ -63,10 +63,13 @@ use crate::theme::Theme;
 use crate::workspace::Workspace;
 
 /// Lucide icons (ours and the ones gpui-component asks for), the isometric
-/// icon sets, and fonts.
+/// icon sets, the logo marks the app shows, and fonts.
 #[derive(RustEmbed)]
 #[folder = "assets"]
 #[include = "icons/*.svg"]
+#[include = "brand/metis-symbol-small.svg"]
+#[include = "brand/metis-symbol-small-reversed.svg"]
+#[include = "brand/metis-app-icon.svg"]
 #[include = "icons/iso/*/*.svg"]
 #[include = "fonts/*.otf"]
 struct Assets;

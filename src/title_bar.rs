@@ -52,18 +52,22 @@ impl Workspace {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(7.))
-                    .pl(px(6.))
+                    .gap(px(5.))
+                    .pl(px(4.))
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t.text)
                     .child(
-                        gpui::svg()
-                            .path("icons/metis-mark.svg")
-                            .w(px(14.5))
-                            .h(px(16.))
-                            .flex_shrink_0()
-                            .text_color(t.text),
+                        // The small symbol (heavier wire, for sizes up to
+                        // 32 px), reversed on dark themes as the logo
+                        // guidelines ask. The SVG has 1/10 padding built in.
+                        gpui::img(if t.is_dark {
+                            "brand/metis-symbol-small-reversed.svg"
+                        } else {
+                            "brand/metis-symbol-small.svg"
+                        })
+                        .size(px(18.))
+                        .flex_shrink_0(),
                     )
                     .child("Metis"),
             )

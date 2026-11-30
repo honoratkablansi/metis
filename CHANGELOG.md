@@ -7,6 +7,9 @@ here fails the release. See "Releases" in the README.
 
 ## Unreleased
 
+- **New logo.** A cube that is half solid, half wireframe, for private and
+  public state. It replaces the old mark in the title bar, the About dialog,
+  the app icons (Linux, Windows) and the README.
 - **Habits.** A weekly habit tracker: **Habits** in the sidebar shows the
   week as a grid, one click ticks a day, and each habit shows its progress
   (`2/3`) and how many weeks in a row it met its target. Habits can belong

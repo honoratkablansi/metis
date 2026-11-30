@@ -1,7 +1,7 @@
 <h1>
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/metis-logo-white-transparent.svg">
-    <img src="assets/brand/metis-logo-black.svg" alt="metis" height="96">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/metis-horizontal-reversed.svg">
+    <img src="assets/brand/metis-horizontal.svg" alt="metis" height="96">
   </picture>
 </h1>
 
