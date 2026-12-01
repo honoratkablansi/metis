@@ -150,7 +150,7 @@ nix-shell android/shell.nix --run 'cd android && ./gradlew testDebugUnitTest ver
 nix-shell android/shell.nix --run 'cd android && ./gradlew connectedDebugAndroidTest'                # on a device or emulator
 ```
 
-`android/TODO.md` lists what was built and checked.
+[ANDROID-TODO.md](https://github.com/honoratkablansi/midnight-dapp-dev-planning/blob/main/projects/solutions/metis/doc/ANDROID-TODO.md) lists what was built and checked.
 
 ## Notarize (optional)
 
@@ -391,7 +391,7 @@ whose code matches this Metis. Public on Midnight: the amounts, the weeks,
 the wallets, the referee's id and each week's outcome, never the habit.
 Stakes are refused on mainnet, and for now need a developer build (the
 contract's prover keys come from `midnight/stake/`). The contract and its
-review are in [midnight/stake/FINDINGS.md](midnight/stake/FINDINGS.md).
+review are in [HABIT-STAKE-FINDINGS.md](https://github.com/honoratkablansi/midnight-dapp-dev-planning/blob/main/projects/solutions/metis/doc/HABIT-STAKE-FINDINGS.md).
 
 The design, including what's planned next, is in
 [docs/HABITS.md](https://github.com/honoratkablansi/midnight-dapp-dev-planning/blob/main/projects/solutions/metis/doc/HABITS.md).
@@ -449,12 +449,16 @@ screenshots stay here, in `docs/screenshots/`.
 
 | Document | What it covers |
 |---|---|
+| [TODO.md](https://github.com/honoratkablansi/midnight-dapp-dev-planning/blob/main/projects/solutions/metis/TODO.md) | Remaining work and release roadmap |
 | [DESIGN.md](https://github.com/honoratkablansi/midnight-dapp-dev-planning/blob/main/projects/solutions/metis/doc/DESIGN.md) | Overall design and scope |
 | [NOTARIZE.md](https://github.com/honoratkablansi/midnight-dapp-dev-planning/blob/main/projects/solutions/metis/doc/NOTARIZE.md) | Notarize on Midnight |
 | [MAINNET.md](https://github.com/honoratkablansi/midnight-dapp-dev-planning/blob/main/projects/solutions/metis/doc/MAINNET.md) | What mainnet support needs |
 | [TEAMS.md](https://github.com/honoratkablansi/midnight-dapp-dev-planning/blob/main/projects/solutions/metis/doc/TEAMS.md) | Teams |
 | [HABITS.md](https://github.com/honoratkablansi/midnight-dapp-dev-planning/blob/main/projects/solutions/metis/doc/HABITS.md) | Habits, seals and stakes |
+| [HABIT-STAKE-FINDINGS.md](https://github.com/honoratkablansi/midnight-dapp-dev-planning/blob/main/projects/solutions/metis/doc/HABIT-STAKE-FINDINGS.md) | Habit staking contract findings and devnet run |
+| [HABIT-STREAK-SPIKE.md](https://github.com/honoratkablansi/midnight-dapp-dev-planning/blob/main/projects/solutions/metis/doc/HABIT-STREAK-SPIKE.md) | Zero-knowledge habit streak proofs spike |
 | [ANDROID.md](https://github.com/honoratkablansi/midnight-dapp-dev-planning/blob/main/projects/solutions/metis/doc/ANDROID.md) | Android app plan and repository layout |
+| [ANDROID-TODO.md](https://github.com/honoratkablansi/midnight-dapp-dev-planning/blob/main/projects/solutions/metis/doc/ANDROID-TODO.md) | Android app build and verification checklist |
 | [ANDROID-UX.md](https://github.com/honoratkablansi/midnight-dapp-dev-planning/blob/main/projects/solutions/metis/doc/ANDROID-UX.md) | Android visual and UX concept, with mockups |
 | [LOGO.md](https://github.com/honoratkablansi/midnight-dapp-dev-planning/blob/main/projects/solutions/metis/doc/LOGO.md) | Logo and brand marks |
 
