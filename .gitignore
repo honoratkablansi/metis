@@ -1,3 +1,9 @@
+# .gitignore
+*.keystore
+*.jks
+*.p12
+*.pfx
+keystore.properties
 /target
 *.db
 *.db-wal
