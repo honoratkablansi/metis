@@ -7,10 +7,8 @@
 
 Your light private project management system
 
-> [!IMPORTANT]
 > **Midnight Network status: `undeployed` (local devnet) & test networks only — NOT mainnet.**
->
-> Metis's optional Midnight features (Notarize, Habit seals, Teams on Midnight, and Habit stakes) run on **Midnight `undeployed`** (local devnet) and test networks (**Preview** for shared notarization/seals; **Preprod** experimental). **Midnight mainnet is not supported yet** — do not use real funds. See [MAINNET.md](https://github.com/honoratkablansi/midnight-dapp-dev-planning/blob/main/projects/solutions/metis/doc/MAINNET.md) for what mainnet support requires. All local features (tasks, projects, habits, and folder/relay Teams) work offline without Midnight.
+
 
 Metis is a local-first desktop task manager written in Rust with
 [GPUI](https://gpui.rs) and
