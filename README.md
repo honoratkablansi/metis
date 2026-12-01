@@ -7,6 +7,11 @@
 
 Your light private project management system
 
+> [!IMPORTANT]
+> **Midnight Network status: `undeployed` (local devnet) & test networks only — NOT mainnet.**
+>
+> Metis's optional Midnight features (Notarize, Habit seals, Teams on Midnight, and Habit stakes) run on **Midnight `undeployed`** (local devnet) and test networks (**Preview** for shared notarization/seals; **Preprod** experimental). **Midnight mainnet is not supported yet** — do not use real funds. See [MAINNET.md](https://github.com/honoratkablansi/midnight-dapp-dev-planning/blob/main/projects/solutions/metis/doc/MAINNET.md) for what mainnet support requires. All local features (tasks, projects, habits, and folder/relay Teams) work offline without Midnight.
+
 Metis is a local-first desktop task manager written in Rust with
 [GPUI](https://gpui.rs) and
 [gpui-component](https://github.com/longbridge/gpui-component). Everything is
@@ -152,7 +157,10 @@ nix-shell android/shell.nix --run 'cd android && ./gradlew connectedDebugAndroid
 
 [ANDROID-TODO.md](https://github.com/honoratkablansi/midnight-dapp-dev-planning/blob/main/projects/solutions/metis/doc/ANDROID-TODO.md) lists what was built and checked.
 
-## Notarize (optional)
+## Notarize (optional — Midnight `undeployed` & testnets only)
+
+> [!WARNING]
+> **Test networks only (`undeployed` local devnet / Preview testnet).** Midnight mainnet is not supported yet; use only local devnet or test tokens (`tNIGHT` / `DUST`).
 
 Notarize proves that a task or project existed in a given form by a given
 time, without publishing it. Metis takes a snapshot of the task, mixes in a
