@@ -51,12 +51,12 @@ light and dark. The three Midnight sets take their colours from the
 `#0A0A0A`, White `#FFFFFF` and Blue `#0000FE`. Their isometric icons are
 drawn in the same style as the Metis logo.
 
-| Set | Colours | Icons |
-|---|---|---|
-| **Midnight Mono** (default) | Black, greys and white only, including priorities, labels and overdue dates | Isometric, solid |
-| **Midnight Electric** | Black and white with Midnight blue | Isometric, line |
-| **Midnight Dusk** | Blue-tinted night and day | Isometric, two-tone |
-| **Classic** | Zed-style palettes and a choice of accent colour | Lucide |
+| Set | Colours |
+|---|---|
+| **Midnight Mono** (default) | Black, greys and white only, including priorities, labels and overdue dates |
+| **Midnight Electric** | Black and white with Midnight blue |
+| **Midnight Dusk** | Blue-tinted night and day |
+| **Classic** | Zed-style palettes and a choice of accent colour |
 
 ![Icon & Color Set picker in Preferences → Appearance](docs/screenshots/appearance.png)
 
