@@ -30,7 +30,7 @@ About, which asks GitHub for the latest release when you press it.
 - List and board views, drag and drop, multi-select and bulk edits
 - Quick Add with natural language: `Pay rent friday 9am p2 #Home @bills`
 - Quick Find (`Ctrl+K`), keyboard shortcuts (`F1`), and light and dark themes
-- Four icon and colour sets, three of them with isometric icons (see below)
+- Four icon and colour sets, three of them with isometric icons
 - Productivity summary, and automatic JSON backups with restore
 - Teams: share a project, see who's doing what, comment and follow
   everything in Activity, end-to-end encrypted (see [Teams](#teams))
@@ -42,23 +42,6 @@ About, which asks GitHub for the latest release when you press it.
 | ![Board view](docs/screenshots/board.png) | ![Task details](docs/screenshots/details.png) |
 | **Quick Add** | **Scheduled** |
 | ![Quick Add](docs/screenshots/quick-add.png) | ![Scheduled view](docs/screenshots/scheduled.png) |
-
-### Icon & Color Sets
-
-Pick a set in **Preferences → Appearance** (`Ctrl+,`). Each set comes in
-light and dark. The three Midnight sets take their colours from the
-[Midnight brand](https://midnight.network/brand-hub): Midnight Black
-`#0A0A0A`, White `#FFFFFF` and Blue `#0000FE`. Their isometric icons are
-drawn in the same style as the Metis logo.
-
-| Set | Colours |
-|---|---|
-| **Midnight Mono** (default) | Black, greys and white only, including priorities, labels and overdue dates |
-| **Midnight Electric** | Black and white with Midnight blue |
-| **Midnight Dusk** | Blue-tinted night and day |
-| **Classic** | Zed-style palettes and a choice of accent colour |
-
-![Icon & Color Set picker in Preferences → Appearance](docs/screenshots/appearance.png)
 
 ## Download
 
@@ -88,10 +71,60 @@ own.
 Each release's description lists what it adds. The same notes are in
 [CHANGELOG.md](CHANGELOG.md).
 
+### NixOS
+
+Metis ships both `flake.nix` and `default.nix` (sharing `nix/package.nix`), so
+you can install it directly from GitHub with or without flakes. Both install
+the `metis` binary, its `.desktop` entry and application icons.
+
+**With flakes:**
+
+```sh
+nix run github:honoratkablansi/metis              # run without installing
+nix profile install github:honoratkablansi/metis  # install (or append /v0.2.0 for a tag)
+```
+
+Declaratively in a NixOS or Home Manager flake:
+
+```nix
+# flake.nix
+inputs.metis.url = "github:honoratkablansi/metis"; # or github:honoratkablansi/metis/v0.2.0
+
+# In environment.systemPackages or home.packages:
+inputs.metis.packages.${pkgs.stdenv.hostPlatform.system}.default
+```
+
+An overlay (`inputs.metis.overlays.default`, providing `pkgs.metis`) is also
+exported.
+
+**Without flakes:**
+
+```sh
+# Install from main, or replace main with a release tag (e.g. v0.2.0)
+nix-env -if https://github.com/honoratkablansi/metis/archive/main.tar.gz
+```
+
+Declaratively in `/etc/nixos/configuration.nix`:
+
+```nix
+environment.systemPackages = [
+  (import (pkgs.fetchFromGitHub {
+    owner = "honoratkablansi";
+    repo = "metis";
+    rev = "v0.2.0";
+    hash = ""; # nixos-rebuild prints the expected hash on the first run
+  }) { })
+];
+```
+
+Calling `(import ... { })` with no arguments uses the `nixpkgs` revision pinned
+in `flake.lock`, so Metis gets Rust 1.95+ even on older NixOS channels and
+produces the same store derivation as the flake.
+
 ## Build from source
 
 ```sh
-nix-shell --run 'cargo run --release'   # run
+nix-shell --run 'cargo run --release'   # run (or: nix develop -c cargo run --release)
 nix-shell --run 'cargo test'            # test
 ```
 
@@ -130,14 +163,6 @@ names and backups, so a backup moves between the two.
 - The four Icon & Color Sets in light and dark; tablets and unfolded
   foldables show Task Details beside the list.
 
-![The four sets: Midnight Mono, Midnight Electric, Midnight Dusk, Classic](docs/screenshots/android/styles.png)
-
-![A board, Quick Add, Activity and a team task](docs/screenshots/android/teams.png)
-
-![A notarized task, Notarize settings, a sealed week, large fonts](docs/screenshots/android/midnight.png)
-
-![Metis on a tablet](docs/screenshots/android/tablet.png)
-
 ```sh
 nix-shell android/shell.nix --run 'cd android && ./gradlew assembleDebug'
 ```
@@ -160,63 +185,22 @@ nix-shell android/shell.nix --run 'cd android && ./gradlew connectedDebugAndroid
 > [!WARNING]
 > **Test networks only (`undeployed` local devnet / Preview testnet).** Midnight mainnet is not supported yet; use only local devnet or test tokens (`tNIGHT` / `DUST`).
 
-Notarize proves that a task or project existed in a given form by a given
-time, without publishing it. Metis takes a snapshot of the task, mixes in a
-secret random salt and records only the resulting 32-byte fingerprint on
-[Midnight](https://midnight.network), a public blockchain. Later you can
-export a small proof file; anyone can check it with `metis verify-proof`.
+Notarize proves that a task or project existed in a given form by a given time
+without publishing its content. Metis hashes a snapshot of the task with a
+random local salt and records only the 32-byte fingerprint on
+[Midnight](https://midnight.network). You can export a proof file later and
+anyone can verify it with `metis verify-proof`.
 
-It's off by default. Turn it on in **Preferences → Accounts → Midnight**.
-Then use **Notarize…** in a task's menu (or a project's menu). Notarized
-tasks carry a violet **Notarized** chip in list and board views, and the
-task's details show a **Notarized** tile with the date and block, and **Export
-proof…**.
+It is off by default. Enable it in **Preferences → Accounts → Midnight**, then
+choose **Notarize…** from a task or project menu. Proofs and transactions run
+in-app (no Node.js, proof server or Docker required).
 
-Metis builds, proves and sends the transaction itself, in the app. It needs
-no Node.js, no proof server and no Docker.
-
-**Requirements**
-
-- An OS keyring for the wallet seed: GNOME Keyring or KWallet (Secret
-  Service) on Linux, Keychain on macOS, Credential Manager on Windows. Without
-  one, Notarize refuses to start.
-- An internet connection the first time you notarize. Metis downloads the
-  zero-knowledge parameters it proves with (about 33 MB) from
-  `srs.midnight.network`, checks them against pinned hashes, and keeps them
-  in `~/.cache/midnight/zk-params` (or `$XDG_CACHE_HOME/midnight/zk-params`,
-  or `$MIDNIGHT_PP`). Later notarizations use that folder. If the download
-  fails, Metis says so and sends nothing; you can also copy the files into
-  that folder by hand.
-- Test tokens with DUST. Notarize uses the Preview test network by default,
-  with a shared notary contract built in, so there's nothing to set up:
-  1. On the Midnight page, **Get test funds** copies your address and opens
-     the faucet in your browser. The faucet asks you to solve a captcha, so
-     this step can't be automated.
-  2. Once the tNIGHT shows on the Midnight page (a minute or so), press
-     **Register for DUST**. DUST pays the fees and is generated by registered
-     NIGHT. The first registration pays its own fee from the DUST the NIGHT
-     has made so far; right after funding it may say to try again in a
-     minute or two.
-  3. Wait a few minutes for DUST to build up, then notarize. The first sync
-     on Preview takes about a minute (Metis replays the network's DUST
-     history once and keeps the result); later ones take seconds.
-
-**Privacy.** Only the fingerprint goes on-chain. The snapshot and its salt
-stay in your database and its backups; without them the fingerprint says
-nothing about the task. The time and the paying wallet address are public,
-and all notarizations from one wallet can be linked to each other (not to
-their content). A notarization proves that this exact content existed by
-then, not who wrote it or that it's true. Keep your backups: losing them
-loses the ability to make proofs. The wallet's recovery phrase is in
-Preferences → Accounts → Midnight; it restores the wallet in Metis.
-Metis keeps the wallet's chain state (its DUST and NIGHT outputs, no seed)
-in the data dir, under `midnight/<network>/`, so it doesn't replay the chain
-on every start; that file links your DUST to your address, so keep it as
-private as the database.
-
-While Notarize is on, Metis talks to the Midnight node and indexer of the
-chosen network (and once to `srs.midnight.network` for the parameters). Turn
-it off and it stops.
+- **Setup:** requires an OS keyring (GNOME Keyring/KWallet, Keychain or Windows
+  Credential Manager), downloads ~33 MB of ZK parameters on first use, and uses
+  Preview test tokens (**Get test funds** → **Register for DUST**).
+- **Privacy:** only the fingerprint, block time and paying address go on-chain;
+  the snapshot and salt stay in your local database and backups. Turn Notarize
+  off and Metis makes no Midnight network calls.
 
 ## Teams
 
@@ -427,68 +411,6 @@ asked. `metis --help` lists every command.
 
 Data lives in `$XDG_DATA_HOME/metis/` (override with `METIS_DATA_DIR`).
 
-## Developing Notarize
+## License
 
-Notarize is designed in [docs/NOTARIZE.md](https://github.com/honoratkablansi/midnight-dapp-dev-planning/blob/main/projects/solutions/metis/doc/NOTARIZE.md). Mainnet isn't supported yet;
-[docs/MAINNET.md](https://github.com/honoratkablansi/midnight-dapp-dev-planning/blob/main/projects/solutions/metis/doc/MAINNET.md) lists what it needs. The in-app
-backend is `src/notarize_native.rs` over `src/native/` (cargo feature
-`native`, on by default). Its Midnight side lives in `midnight/`: the notary
-contract (`midnight/contract`), a local devnet with test wallets and
-end-to-end tests (`midnight/devnet`), and the Node sidecar
-(`midnight/sidecar`). Metis deploys notary contracts itself
-(`metis notarize --deploy`), so developing needs no Node.js either. The
-sidecar is kept as a reference on Midnight's TypeScript SDK and a fallback:
-`METIS_NOTARIZE_BACKEND=sidecar` makes the app notarize through it (it then
-needs Node.js 22 and a proof server in Docker; see NOTARIZE.md §4).
-NOTARIZE.md §9 ("What N2 does" … "What B4 does") explains how to run the
-tests. In development Metis finds the sidecar
-at `midnight/sidecar/dist/main.js` (`npm ci && npm run build` there);
-`METIS_SIDECAR` and `METIS_NODE` override it and the `node` binary.
-
-## Documentation
-
-All of Metis's documentation (design docs, plans and mockups) lives in the
-planning repository, in
-[projects/solutions/metis/doc](https://github.com/honoratkablansi/midnight-dapp-dev-planning/tree/main/projects/solutions/metis/doc),
-not in this repository. Put new documents there too. Only the README's
-screenshots stay here, in `docs/screenshots/`.
-
-| Document | What it covers |
-|---|---|
-| [TODO.md](https://github.com/honoratkablansi/midnight-dapp-dev-planning/blob/main/projects/solutions/metis/TODO.md) | Remaining work and release roadmap |
-| [DESIGN.md](https://github.com/honoratkablansi/midnight-dapp-dev-planning/blob/main/projects/solutions/metis/doc/DESIGN.md) | Overall design and scope |
-| [NOTARIZE.md](https://github.com/honoratkablansi/midnight-dapp-dev-planning/blob/main/projects/solutions/metis/doc/NOTARIZE.md) | Notarize on Midnight |
-| [MAINNET.md](https://github.com/honoratkablansi/midnight-dapp-dev-planning/blob/main/projects/solutions/metis/doc/MAINNET.md) | What mainnet support needs |
-| [TEAMS.md](https://github.com/honoratkablansi/midnight-dapp-dev-planning/blob/main/projects/solutions/metis/doc/TEAMS.md) | Teams |
-| [HABITS.md](https://github.com/honoratkablansi/midnight-dapp-dev-planning/blob/main/projects/solutions/metis/doc/HABITS.md) | Habits, seals and stakes |
-| [HABIT-STAKE-FINDINGS.md](https://github.com/honoratkablansi/midnight-dapp-dev-planning/blob/main/projects/solutions/metis/doc/HABIT-STAKE-FINDINGS.md) | Habit staking contract findings and devnet run |
-| [HABIT-STREAK-SPIKE.md](https://github.com/honoratkablansi/midnight-dapp-dev-planning/blob/main/projects/solutions/metis/doc/HABIT-STREAK-SPIKE.md) | Zero-knowledge habit streak proofs spike |
-| [ANDROID.md](https://github.com/honoratkablansi/midnight-dapp-dev-planning/blob/main/projects/solutions/metis/doc/ANDROID.md) | Android app plan and repository layout |
-| [ANDROID-TODO.md](https://github.com/honoratkablansi/midnight-dapp-dev-planning/blob/main/projects/solutions/metis/doc/ANDROID-TODO.md) | Android app build and verification checklist |
-| [ANDROID-UX.md](https://github.com/honoratkablansi/midnight-dapp-dev-planning/blob/main/projects/solutions/metis/doc/ANDROID-UX.md) | Android visual and UX concept, with mockups |
-| [LOGO.md](https://github.com/honoratkablansi/midnight-dapp-dev-planning/blob/main/projects/solutions/metis/doc/LOGO.md) | Logo and brand marks |
-
-## Releases
-
-Pushing a `v*` tag builds Linux and Windows assets and publishes a GitHub
-release (`.github/workflows/release.yml`). The release description is the
-tag's section of [CHANGELOG.md](CHANGELOG.md), followed by GitHub's
-generated changelog link. To cut a release:
-
-1. Rename `## Unreleased` in CHANGELOG.md to the new tag (for example
-   `## v0.1.6`). List the features users will notice, and start a new empty
-   `## Unreleased` above it.
-2. Commit, then tag and push: `git tag -s v0.1.6 && git push origin main v0.1.6`.
-
-A tag with no matching CHANGELOG section fails the workflow before anything
-is published. Manual runs (`workflow_dispatch`) only build.
-
-## Third-party assets and code
-
-- Icons: [Lucide](https://lucide.dev) (ISC), see `assets/icons/LICENSE`.
-  The isometric icons in `assets/icons/iso/` are made for Metis by
-  `tools/iso_icons.py`.
-- UI font: IBM Plex Sans (SIL OFL 1.1), see `assets/fonts/LICENSE-IBM-Plex.txt`
-- UI widgets: gpui-component 0.5.1 (Apache-2.0)
-- `vendor/xattr` is `xattr 0.2.3` (MIT/Apache-2.0) with a one-line patch so
-  `gpui 0.2.2` builds against current `libc`
+Licensed under the [Apache License, Version 2.0](LICENSE).

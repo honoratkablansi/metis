@@ -1,0 +1,78 @@
+name: Nix
+
+# Builds the Nix package, verifies that default.nix (non-flake) and flake.nix
+# produce the exact same derivation, and pushes build outputs to Cachix when
+# configured.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "CHANGELOG.md"
+      - "build.rs"
+      - "src/**"
+      - "crates/**"
+      - "vendor/**"
+      - "assets/**"
+      - "packaging/**"
+      - "midnight/contract/managed/**"
+      - "midnight/team/managed/**"
+      - "midnight/stake/managed/**"
+      - "flake.nix"
+      - "flake.lock"
+      - "default.nix"
+      - "nix/**"
+      - ".github/workflows/nix.yml"
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build Nix package (x86_64-linux)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: cachix/install-nix-action@v30
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      # Optional Cachix binary cache:
+      # 1. Create a public cache at https://app.cachix.org
+      # 2. Set repository variable CACHIX_CACHE_NAME (your cache name)
+      # 3. Set repository secret CACHIX_AUTH_TOKEN (write token from Cachix)
+      # 4. Uncomment nixConfig in flake.nix with your cache URL and public key
+      - name: Configure Cachix
+        if: ${{ vars.CACHIX_CACHE_NAME != '' }}
+        uses: cachix/cachix-action@v15
+        with:
+          name: ${{ vars.CACHIX_CACHE_NAME }}
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+
+      - name: Notice if Cachix is not configured
+        if: ${{ vars.CACHIX_CACHE_NAME == '' }}
+        run: |
+          echo "::notice::Cachix is not configured (CACHIX_CACHE_NAME repository variable is unset). Building without a binary cache."
+
+      - name: Verify flake.nix and default.nix produce the same derivation
+        run: |
+          flake_drv=$(nix eval --raw .#packages.x86_64-linux.metis.drvPath)
+          classic_drv=$(nix-instantiate default.nix)
+          echo "flake:   $flake_drv"
+          echo "classic: $classic_drv"
+          test "$flake_drv" = "$classic_drv"
+
+      - name: Build Metis
+        run: |
+          out=$(nix build -L .#metis --no-link --print-out-paths)
+          echo "Built: $out"
+          "$out/bin/metis" --version
+          test -f "$out/share/applications/metis.desktop"
+          test -f "$out/share/icons/hicolor/256x256/apps/metis.png"
+          test -f "$out/share/icons/hicolor/scalable/apps/metis.svg"
+
+      - name: Check devShell evaluates
+        run: nix eval --raw .#devShells.x86_64-linux.default.drvPath >/dev/null
