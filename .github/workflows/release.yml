@@ -204,6 +204,20 @@ jobs:
         with:
           name: release-notes
 
+      - name: Generate SHA256SUMS
+        run: |
+          (cd dist && LC_ALL=C sha256sum -- *) > SHA256SUMS
+          mv SHA256SUMS dist/SHA256SUMS
+          cat dist/SHA256SUMS
+          {
+            echo ""
+            echo "### SHA-256 checksums"
+            echo ""
+            echo '```'
+            cat dist/SHA256SUMS
+            echo '```'
+          } >> release-notes.md
+
       # The CHANGELOG section comes first; GitHub appends the generated
       # "Full Changelog" link.
       - name: Create GitHub release
