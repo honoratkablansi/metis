@@ -78,7 +78,7 @@ fun BrowseScreen(vm: MetisViewModel, nav: NavHostController) {
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = colors.background),
                 title = {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(painterResource(R.drawable.ic_metis_symbol), null, Modifier.size(28.dp), tint = colors.text)
+                        Icon(painterResource(R.drawable.ic_metis_symbol), null, Modifier.size(34.dp), tint = colors.text)
                         Spacer(Modifier.width(10.dp))
                         Text("Metis", style = MaterialTheme.typography.headlineSmall)
                     }
