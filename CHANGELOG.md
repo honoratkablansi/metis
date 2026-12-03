@@ -7,6 +7,18 @@ here fails the release. See "Releases" in the README.
 
 ## Unreleased
 
+## v0.2.1
+
+- **Larger Android logo.** Scaled up the Android adaptive launcher icon
+  (foreground and Android 13+ monochrome layers) to fit Android's 66dp safe
+  zone, and enlarged the Metis symbol in the Browse top bar so the logo reads
+  clearly on phones.
+- **NixOS packaging.** Added `flake.nix`, `default.nix` and `nix/package.nix`
+  so NixOS and Nix users can build or install Metis directly, with a Nix build
+  check in CI.
+- **Release checksums.** Releases now attach a `SHA256SUMS` file and include
+  the SHA-256 checksums for every asset in the release notes.
+
 ## v0.2.0
 
 - **Android app.** `android/` holds a Kotlin and Jetpack Compose app over the
