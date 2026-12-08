@@ -81,14 +81,14 @@ the `metis` binary, its `.desktop` entry and application icons.
 
 ```sh
 nix run github:honoratkablansi/metis              # run without installing
-nix profile install github:honoratkablansi/metis  # install (or append /v0.2.0 for a tag)
+nix profile install github:honoratkablansi/metis  # install (or append /v0.0.21 for a tag)
 ```
 
 Declaratively in a NixOS or Home Manager flake:
 
 ```nix
 # flake.nix
-inputs.metis.url = "github:honoratkablansi/metis"; # or github:honoratkablansi/metis/v0.2.0
+inputs.metis.url = "github:honoratkablansi/metis"; # or github:honoratkablansi/metis/v0.0.21
 
 # In environment.systemPackages or home.packages:
 inputs.metis.packages.${pkgs.stdenv.hostPlatform.system}.default
@@ -100,7 +100,7 @@ exported.
 **Without flakes:**
 
 ```sh
-# Install from main, or replace main with a release tag (e.g. v0.2.0)
+# Install from main, or replace main with a release tag (e.g. v0.0.21)
 nix-env -if https://github.com/honoratkablansi/metis/archive/main.tar.gz
 ```
 
@@ -111,7 +111,7 @@ environment.systemPackages = [
   (import (pkgs.fetchFromGitHub {
     owner = "honoratkablansi";
     repo = "metis";
-    rev = "v0.2.0";
+    rev = "v0.0.21";
     hash = ""; # nixos-rebuild prints the expected hash on the first run
   }) { })
 ];

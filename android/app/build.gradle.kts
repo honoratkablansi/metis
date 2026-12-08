@@ -16,8 +16,8 @@ val repoRoot: File = rootDir.parentFile
 // Cargo's lock and rebuild each other's artefacts.
 val cargoTargetDir: File = System.getenv("METIS_ANDROID_TARGET_DIR")?.let(::File) ?: File(repoRoot, "target-android")
 
-/** The version: `-Pmetis.version=1.2.3` (the release workflow passes the tag). */
-val metisVersion: String = (findProperty("metis.version") as String?)?.removePrefix("v") ?: "0.1.0"
+/** The Android app version (override with `-Pmetis.version=1.2.3`). */
+val metisVersion: String = (findProperty("metis.version") as String?)?.removePrefix("v") ?: "0.0.1"
 
 /** 1.2.3 → 1002003; anything else (dev builds like 0.0.0-dev+sha) → 1. */
 val metisVersionCode: Int = Regex("^(\\d+)\\.(\\d+)\\.(\\d+)").find(metisVersion)
@@ -96,6 +96,7 @@ abstract class CargoNdkTask @Inject constructor(private val exec: ExecOperations
     @get:Input abstract val abis: ListProperty<String>
     @get:Input abstract val release: Property<Boolean>
     @get:Input abstract val features: ListProperty<String>
+    @get:Input abstract val appVersion: Property<String>
     @get:Internal abstract val workspace: DirectoryProperty
     @get:Internal abstract val targetDir: DirectoryProperty
     @get:InputFiles @get:PathSensitive(PathSensitivity.RELATIVE)
@@ -117,6 +118,7 @@ abstract class CargoNdkTask @Inject constructor(private val exec: ExecOperations
             executable = "cargo"
             args(args)
             environment("CARGO_TARGET_DIR", targetDir.get().asFile.absolutePath)
+            environment("METIS_VERSION", appVersion.get())
             // Debug builds without debuginfo (with it the library is ~300 MB),
             // and optimised: the key derivation and proofs are far too slow
             // unoptimised on a phone.
@@ -241,6 +243,7 @@ androidComponents {
             abis.set(rustAbis)
             release.set(variant.buildType == "release")
             features.set(rustFeatures)
+            appVersion.set(metisVersion)
             workspace.set(repoRoot)
             targetDir.set(cargoTargetDir)
             sources.from(rustSources)

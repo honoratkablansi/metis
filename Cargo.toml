@@ -7,7 +7,7 @@ resolver = "3"
 
 [package]
 name = "metis"
-version = "0.1.0"
+version = "0.0.21"
 edition = "2024"
 rust-version = "1.95"
 

@@ -1,6 +1,6 @@
 [package]
 name = "metis-core"
-version = "0.1.0"
+version = "0.0.21"
 edition = "2024"
 rust-version = "1.95"
 description = "Metis's data, Quick Add parsing, habits, Teams and Midnight logic, shared by the desktop and Android apps"

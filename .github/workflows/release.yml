@@ -128,11 +128,18 @@ jobs:
           METIS_KEY_ALIAS: ${{ secrets.METIS_KEY_ALIAS }}
         run: |
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+            # Android tracks its own version in android/app/build.gradle.kts.
+            ANDROID_VERSION=$(sed -n 's/^val metisVersion:.*?: "\([^"]*\)".*/\1/p' android/app/build.gradle.kts)
+            if [ -z "$ANDROID_VERSION" ]; then
+              echo "::error file=android/app/build.gradle.kts::Could not read Android version."
+              exit 1
+            fi
+            echo "VERSION=$ANDROID_VERSION" >> "$GITHUB_ENV"
+            echo "NAME=metis-v$ANDROID_VERSION" >> "$GITHUB_ENV"
           else
             echo "VERSION=0.0.0-dev+${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+            echo "NAME=metis-${GITHUB_REF_NAME//\//-}" >> "$GITHUB_ENV"
           fi
-          echo "NAME=metis-${GITHUB_REF_NAME//\//-}" >> "$GITHUB_ENV"
           if [ -n "$KEYSTORE_B64" ]; then
             echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/metis.keystore"
             keytool -list -keystore "$RUNNER_TEMP/metis.keystore" \

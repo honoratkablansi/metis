@@ -7,6 +7,14 @@ here fails the release. See "Releases" in the README.
 
 ## Unreleased
 
+## v0.0.21
+
+- **Versioning reset.** Set the Metis desktop and Rust workspace version to
+  `0.0.21`, and version the Android app independently starting at `0.0.1`
+  (`android/app/build.gradle.kts`). Note: existing `v0.2.1` desktop installs
+  will need to update manually, and existing `0.2.1` Android installs will need
+  to uninstall before installing `0.0.1`.
+
 ## v0.2.1
 
 - **Larger Android logo.** Scaled up the Android adaptive launcher icon

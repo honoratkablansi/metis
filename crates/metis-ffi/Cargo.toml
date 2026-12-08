@@ -1,6 +1,6 @@
 [package]
 name = "metis-ffi"
-version = "0.1.0"
+version = "0.0.21"
 edition = "2024"
 rust-version = "1.95"
 description = "UniFFI bindings over metis-core for the Android app"

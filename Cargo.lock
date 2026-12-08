@@ -4884,7 +4884,7 @@ dependencies = [
 
 [[package]]
 name = "metis"
-version = "0.1.0"
+version = "0.0.21"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4909,7 +4909,7 @@ dependencies = [
 
 [[package]]
 name = "metis-core"
-version = "0.1.0"
+version = "0.0.21"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4951,7 +4951,7 @@ dependencies = [
 
 [[package]]
 name = "metis-ffi"
-version = "0.1.0"
+version = "0.0.21"
 dependencies = [
  "android_logger",
  "anyhow",
