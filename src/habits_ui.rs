@@ -215,6 +215,7 @@ impl Workspace {
                         .child(d.format("%a").to_string())
                 }))
                 .child(div().w(px(64.)).flex().justify_end().child("week"))
+                .child(div().w(px(62.)).flex().justify_end().child("6 wk"))
                 .child(div().w(px(64.)).flex().justify_end().child("streak"))
                 .child(div().w(px(32.)))
                 .into_any_element(),
@@ -243,7 +244,146 @@ impl Workspace {
                 })
                 .into_any_element(),
         );
+        // Flowline-inspired 8-week dot-matrix consistency heatmap.
+        out.push(self.render_habits_dot_heatmap(start, today, cx));
         out
+    }
+
+    /// Compact multi-week dot-matrix heatmap showing 8 weeks of habit cadence
+    /// (`Flowline` + `HABITS.md` §10).
+    fn render_habits_dot_heatmap(
+        &self,
+        shown_week: NaiveDate,
+        today: NaiveDate,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = theme(cx).clone();
+        let active: Vec<Habit> = self.store.active_habits().cloned().collect();
+        let total_habits = active.len().max(1);
+        let weeks: Vec<NaiveDate> = (0..8)
+            .rev()
+            .map(|w| shown_week - Days::new(w * 7))
+            .collect();
+        let mut total_ticks = 0usize;
+        for w in &weeks {
+            for day in week_days(*w) {
+                for h in &active {
+                    if self.store.habit_checked(h.id, day) {
+                        total_ticks += 1;
+                    }
+                }
+            }
+        }
+        div()
+            .mt(px(16.))
+            .flex()
+            .rounded(px(10.))
+            .bg(t.elevated)
+            .border_1()
+            .border_color(t.border_variant)
+            .overflow_hidden()
+            .child(div().w(px(3.)).flex_shrink_0().bg(t.accent))
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .p(px(12.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(icon("history", px(13.), t.accent))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .child("8-week consistency heatmap"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(t.text_muted)
+                                    .child(format!("{total_ticks} check-ins across 8 weeks")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .justify_between()
+                            .gap(px(10.))
+                            .children(weeks.into_iter().enumerate().map(|(wix, ws)| {
+                                let days = week_days(ws);
+                                let is_shown = ws == shown_week;
+                                div()
+                                    .id(("habit-hm-week", wix))
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .children(days.iter().enumerate().map(|(dix, &day)| {
+                                                let count = active
+                                                    .iter()
+                                                    .filter(|h| self.store.habit_checked(h.id, day))
+                                                    .count();
+                                                let future = day > today;
+                                                let is_today = day == today;
+                                                let ratio = count as f32 / total_habits as f32;
+                                                let dot_bg = if future {
+                                                    t.border_variant.opacity(0.35)
+                                                } else if count == 0 {
+                                                    t.border_variant
+                                                } else if is_today {
+                                                    t.accent
+                                                } else {
+                                                    t.accent.opacity(0.35 + 0.65 * ratio)
+                                                };
+                                                let tip = format!(
+                                                    "{} · {count}/{total_habits} habits",
+                                                    day.format("%a %b %-d")
+                                                );
+                                                div()
+                                                    .id(("hm-dot", wix * 7 + dix))
+                                                    .size(px(8.))
+                                                    .rounded_full()
+                                                    .bg(dot_bg)
+                                                    .when(is_today, |d| {
+                                                        d.border_1().border_color(t.text)
+                                                    })
+                                                    .tooltip(move |w, cx| {
+                                                        crate::sidebar::tooltip(&tip, w, cx)
+                                                    })
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(if is_shown {
+                                                t.accent
+                                            } else {
+                                                t.text_muted
+                                            })
+                                            .when(is_shown, |d| d.font_weight(FontWeight::BOLD))
+                                            .child(ws.format("%b %-d").to_string()),
+                                    )
+                            })),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn render_habits_week_bar(
@@ -492,6 +632,28 @@ impl Workspace {
                         let tip = format!("{count} days this week");
                         d.tooltip(move |w, cx| crate::sidebar::tooltip(&tip, w, cx))
                     }),
+            )
+            // Compact 6-week dot-matrix trail per habit (`Flowline`).
+            .child(
+                div()
+                    .w(px(62.))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(3.))
+                    .children((0..6u64).rev().map(|w| {
+                        let ws = days[0] - Days::new(w * 7);
+                        let c = self.store.habit_week_count(id, ws);
+                        let hit = c >= target;
+                        let bg = if hit {
+                            color
+                        } else if c > 0 {
+                            color.opacity(0.42)
+                        } else {
+                            t.border_variant
+                        };
+                        div().size(px(6.)).rounded_full().bg(bg)
+                    })),
             )
             .child(
                 div()

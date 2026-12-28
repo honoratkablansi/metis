@@ -37,6 +37,12 @@ impl Workspace {
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
+        let inline_feedback = self
+            .toast
+            .as_ref()
+            .filter(|toast| !toast.floating)
+            .map(|toast| (toast.message.clone(), toast.undo.is_some()));
+        let inspector_active = self.inspector_open || settings.always_show_details_sidebar;
 
         div()
             .flex()
@@ -55,6 +61,7 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .gap(px(2.))
+                    .min_w_0()
                     .child(
                         item("sb-sidebar")
                             .child(icon(
@@ -88,6 +95,43 @@ impl Workspace {
                                     this.navigate(View::Filter("today".into()), window, cx)
                                 })),
                         )
+                    })
+                    .when_some(inline_feedback, |d, (msg, has_undo)| {
+                        d.child(div().mx(px(4.)).w(px(1.)).h(px(12.)).bg(t.border))
+                            .child(
+                                div()
+                                    .id("sb-feedback")
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .h(px(20.))
+                                    .px(px(6.))
+                                    .rounded(px(4.))
+                                    .bg(t.element_hover)
+                                    .text_color(t.text)
+                                    .child(icon("circle-check", px(11.), t.accent))
+                                    .child(div().truncate().max_w(px(320.)).child(msg))
+                                    .when(has_undo, |f| {
+                                        f.child(div().text_color(t.text_muted).child("·")).child(
+                                            div()
+                                                .id("sb-undo")
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(3.))
+                                                .px(px(5.))
+                                                .rounded(px(3.))
+                                                .cursor_pointer()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(t.accent)
+                                                .hover(|s| s.bg(t.element_active))
+                                                .child(icon("undo-2", px(11.), t.accent))
+                                                .child("Undo")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.perform_undo(cx)
+                                                })),
+                                        )
+                                    }),
+                            )
                     }),
             )
             .child(
@@ -162,6 +206,22 @@ impl Workspace {
                             .size(px(22.))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_modal(Modal::Preferences(PrefPage::Main), window, cx)
+                            })),
+                    )
+                    .child(
+                        item("sb-inspector")
+                            .child(icon(
+                                "panel-right",
+                                px(14.),
+                                if inspector_active {
+                                    t.accent
+                                } else {
+                                    t.text_muted
+                                },
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.inspector_open = !this.inspector_open;
+                                cx.notify();
                             })),
                     ),
             )

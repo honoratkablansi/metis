@@ -296,9 +296,30 @@ pub struct QuickDraft {
     pub reminder: Option<ReminderPreset>,
 }
 
+/// Active lower tab in the sliding task detail inspector (`src/detail.rs`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DetailTab {
+    #[default]
+    Subtasks,
+    Thread,
+    Attachments,
+    Proof,
+}
+
+/// Reversible mutation shown inline in the Zed-style status bar with `Undo`.
+#[derive(Clone, Debug)]
+pub enum UndoAction {
+    Uncheck(Vec<Id>),
+    RestoreDue(Vec<(Id, Option<NaiveDate>, Option<NaiveTime>)>),
+    RestoreMove(Vec<(Id, Id, Option<Id>)>),
+}
+
 pub struct Toast {
     pub message: SharedString,
-    pub undo_uncheck: Vec<Id>,
+    pub undo: Option<UndoAction>,
+    /// Errors and reminders float above the canvas; routine confirmations with
+    /// optional Undo stay calm and inline inside the 26px status bar.
+    pub floating: bool,
     /// Identifies this toast so an older dismiss timer can't close a newer one.
     pub id: u64,
 }
@@ -310,7 +331,7 @@ pub struct DraggedTasks {
     pub title: SharedString,
 }
 
-/// Floating label that follows the cursor while dragging.
+/// Floating elevated card preview that follows the cursor while dragging.
 pub struct DragPreview(pub DraggedTasks);
 
 impl Render for DragPreview {
@@ -318,32 +339,61 @@ impl Render for DragPreview {
         let t = theme(cx);
         let extra = self.0.ids.len().saturating_sub(1);
         div()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .px(px(10.))
-            .py(px(6.))
-            .rounded(px(8.))
-            .bg(t.elevated)
-            .border_1()
-            .border_color(t.accent)
-            .shadow_lg()
-            .text_sm()
-            .text_color(t.text)
-            .font_family(UI_FONT)
-            .child(icon("grip-vertical", px(14.), t.text_muted))
-            .child(self.0.title.clone())
+            .relative()
+            .pt(px(2.))
+            .pl(px(3.))
+            // Subtle stacked shadow layer when dragging multiple cards.
             .when(extra > 0, |d| {
                 d.child(
                     div()
-                        .px(px(6.))
-                        .rounded_full()
-                        .bg(t.accent)
-                        .text_xs()
-                        .text_color(t.on_accent)
-                        .child(format!("+{extra}")),
+                        .absolute()
+                        .top(px(6.))
+                        .left(px(7.))
+                        .right(px(-3.))
+                        .bottom(px(-3.))
+                        .rounded(px(9.))
+                        .bg(t.panel)
+                        .border_1()
+                        .border_color(t.border),
                 )
             })
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .max_w(px(300.))
+                    .pl(px(8.))
+                    .pr(px(12.))
+                    .py(px(8.))
+                    .rounded(px(9.))
+                    .bg(t.elevated)
+                    .border_1()
+                    .border_color(t.accent.opacity(0.85))
+                    .shadow_2xl()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.text)
+                    .font_family(UI_FONT)
+                    .child(div().w(px(3.)).h(px(18.)).rounded_full().bg(t.accent))
+                    .child(icon("grip-vertical", px(14.), t.text_muted))
+                    .child(div().truncate().child(self.0.title.clone()))
+                    .when(extra > 0, |d| {
+                        d.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded_full()
+                                .bg(t.accent)
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(t.on_accent)
+                                .child(format!("+{extra}")),
+                        )
+                    }),
+            )
     }
 }
 
@@ -359,8 +409,16 @@ pub struct Workspace {
     pub board_thumb_drag: Option<(Pixels, Pixels)>,
     /// Tasks expanded inline (in-list editor).
     pub expanded: HashSet<Id>,
-    /// Task shown in the details sidebar.
+    /// Task shown in the details sidebar (`None` renders Project & Trust Overview).
     pub detail_item: Option<Id>,
+    /// Active lower tab inside the task detail inspector.
+    pub detail_tab: DetailTab,
+    /// Two-state right inspector explicitly toggled open (shows Project Overview when no task selected).
+    pub inspector_open: bool,
+    /// First day of the 4-day focus grid in Scheduled view (`None` = today).
+    pub scheduled_focus_start: Option<NaiveDate>,
+    /// Whether the side-by-side Backlog rail in Scheduled view is expanded.
+    pub scheduled_backlog_open: bool,
     pub show_completed: bool,
     pub menu: Option<Menu>,
     pub modal: Option<Modal>,
@@ -531,6 +589,10 @@ impl Workspace {
             board_thumb_drag: None,
             expanded: HashSet::new(),
             detail_item: None,
+            detail_tab: DetailTab::Subtasks,
+            inspector_open: false,
+            scheduled_focus_start: None,
+            scheduled_backlog_open: true,
             show_completed: false,
             menu: None,
             modal: None,
@@ -562,6 +624,35 @@ impl Workspace {
             _subscriptions: subscriptions,
         };
         this.view = this.home_view(&settings);
+        if let Ok(state) = std::env::var("METIS_START_STATE") {
+            match state.as_str() {
+                "overview" => this.inspector_open = true,
+                "productivity" => this.modal = Some(Modal::Productivity),
+                "feedback" => {
+                    this.set_toast(
+                        "Scheduled 2 tasks for Tomorrow",
+                        Some(UndoAction::Uncheck(vec![])),
+                        false,
+                    );
+                }
+                rest if rest.starts_with("detail:") => {
+                    let parts: Vec<&str> = rest.split(':').collect();
+                    if let Some(id) = parts.get(1).and_then(|s| s.parse::<Id>().ok()) {
+                        this.detail_item = Some(id);
+                        this.begin_edit(id, window, cx);
+                    }
+                    if let Some(tab) = parts.get(2) {
+                        this.detail_tab = match *tab {
+                            "thread" => DetailTab::Thread,
+                            "attachments" => DetailTab::Attachments,
+                            "proof" => DetailTab::Proof,
+                            _ => DetailTab::Subtasks,
+                        };
+                    }
+                }
+                _ => {}
+            }
+        }
         this.run_automatic_backup(cx);
         this.refresh_backup_list(cx);
         this.start_reminder_loop(cx);
@@ -779,11 +870,15 @@ impl Workspace {
             }
         }
         let with_undo = cx.global::<Settings>().complete_task == CompleteTask::WithUndo;
-        self.set_toast(
-            format!("Completed {} tasks", ids.len()),
-            if with_undo { ids } else { vec![] },
+        self.set_inline_feedback(
+            format!(
+                "Completed {} task{}",
+                ids.len(),
+                if ids.len() == 1 { "" } else { "s" }
+            ),
+            with_undo.then_some(UndoAction::Uncheck(ids)),
+            cx,
         );
-        self.schedule_toast_dismiss(cx);
         cx.notify();
     }
 
@@ -826,14 +921,31 @@ impl Workspace {
         before: Option<Id>,
         cx: &mut Context<Self>,
     ) {
+        let mut prev: Vec<(Id, Id, Option<Id>)> = Vec::new();
         for id in &dragged.ids {
             if Some(*id) == before {
                 continue;
+            }
+            if let Some(item) = self.store.item(*id) {
+                prev.push((*id, item.project_id, item.section_id));
             }
             if let Err(err) = self.store.move_item(*id, project, section, before) {
                 self.show_error(err, cx);
                 break;
             }
+        }
+        if !prev.is_empty() {
+            let dest = section
+                .and_then(|s| self.store.section(s))
+                .map(|s| s.name.clone())
+                .or_else(|| self.store.project(project).map(|p| p.name.clone()))
+                .unwrap_or_else(|| "project".into());
+            let n = prev.len();
+            self.set_inline_feedback(
+                format!("Moved {n} task{} to {dest}", if n == 1 { "" } else { "s" }),
+                Some(UndoAction::RestoreMove(prev)),
+                cx,
+            );
         }
         self.selection.clear();
         cx.notify();
@@ -843,6 +955,16 @@ impl Workspace {
     pub fn drop_on_view(&mut self, dragged: &DraggedTasks, view: &str, cx: &mut Context<Self>) {
         let today = crate::store::today();
         let inbox = self.store.inbox_id();
+        let prev_due: Vec<(Id, Option<NaiveDate>, Option<NaiveTime>)> = dragged
+            .ids
+            .iter()
+            .filter_map(|id| self.store.item(*id).map(|i| (*id, i.due, i.due_time)))
+            .collect();
+        let prev_move: Vec<(Id, Id, Option<Id>)> = dragged
+            .ids
+            .iter()
+            .filter_map(|id| self.store.item(*id).map(|i| (*id, i.project_id, i.section_id)))
+            .collect();
         for id in &dragged.ids {
             match view {
                 "inbox" => {
@@ -865,6 +987,36 @@ impl Workspace {
                 _ => {}
             }
         }
+        let n = dragged.ids.len();
+        let plural = if n == 1 { "" } else { "s" };
+        match view {
+            "inbox" => self.set_inline_feedback(
+                format!("Moved {n} task{plural} to Inbox"),
+                Some(UndoAction::RestoreMove(prev_move)),
+                cx,
+            ),
+            "today" => self.set_inline_feedback(
+                format!("Scheduled {n} task{plural} for Today"),
+                Some(UndoAction::RestoreDue(prev_due)),
+                cx,
+            ),
+            "tomorrow" => self.set_inline_feedback(
+                format!("Scheduled {n} task{plural} for Tomorrow"),
+                Some(UndoAction::RestoreDue(prev_due)),
+                cx,
+            ),
+            "anytime" => self.set_inline_feedback(
+                format!("Moved {n} task{plural} to Anytime"),
+                Some(UndoAction::RestoreDue(prev_due)),
+                cx,
+            ),
+            "completed" => self.set_inline_feedback(
+                format!("Completed {n} task{plural}"),
+                Some(UndoAction::Uncheck(dragged.ids.clone())),
+                cx,
+            ),
+            _ => {}
+        }
         self.selection.clear();
         cx.notify();
     }
@@ -875,9 +1027,21 @@ impl Workspace {
         date: NaiveDate,
         cx: &mut Context<Self>,
     ) {
+        let prev_due: Vec<(Id, Option<NaiveDate>, Option<NaiveTime>)> = dragged
+            .ids
+            .iter()
+            .filter_map(|id| self.store.item(*id).map(|i| (*id, i.due, i.due_time)))
+            .collect();
         for id in &dragged.ids {
             self.edit_item(*id, cx, |i| i.due = Some(date));
         }
+        let n = dragged.ids.len();
+        let label = crate::content::friendly_date(date);
+        self.set_inline_feedback(
+            format!("Scheduled {n} task{} for {label}", if n == 1 { "" } else { "s" }),
+            Some(UndoAction::RestoreDue(prev_due)),
+            cx,
+        );
         self.selection.clear();
         cx.notify();
     }
@@ -998,11 +1162,11 @@ impl Workspace {
         if now_checked {
             self.expanded.remove(&id);
             let with_undo = cx.global::<Settings>().complete_task == CompleteTask::WithUndo;
-            self.set_toast(
+            self.set_inline_feedback(
                 format!("Completed “{content}”"),
-                if with_undo { vec![id] } else { vec![] },
+                with_undo.then_some(UndoAction::Uncheck(vec![id])),
+                cx,
             );
-            self.schedule_toast_dismiss(cx);
         }
         cx.notify();
     }
@@ -1042,23 +1206,63 @@ impl Workspace {
         .detach();
     }
 
-    fn set_toast(&mut self, message: impl Into<SharedString>, undo_uncheck: Vec<Id>) {
+    fn set_toast(&mut self, message: impl Into<SharedString>, undo: Option<UndoAction>, floating: bool) {
         self.toast_counter += 1;
         self.toast = Some(Toast {
             message: message.into(),
-            undo_uncheck,
+            undo,
+            floating,
             id: self.toast_counter,
         });
     }
 
+    /// Calm inline feedback in the 26px status bar (with optional Undo).
+    pub fn set_inline_feedback(
+        &mut self,
+        message: impl Into<SharedString>,
+        undo: Option<UndoAction>,
+        cx: &mut Context<Self>,
+    ) {
+        let secs = if undo.is_some() { 7 } else { 4 };
+        self.set_toast(message, undo, false);
+        self.schedule_toast_dismiss_after(Duration::from_secs(secs), cx);
+    }
+
+    pub fn perform_undo(&mut self, cx: &mut Context<Self>) {
+        let Some(action) = self.toast.take().and_then(|t| t.undo) else {
+            return;
+        };
+        match action {
+            UndoAction::Uncheck(ids) => {
+                for id in ids {
+                    let _ = self.store.set_checked(id, false);
+                }
+            }
+            UndoAction::RestoreDue(entries) => {
+                for (id, due, due_time) in entries {
+                    self.edit_item(id, cx, |i| {
+                        i.due = due;
+                        i.due_time = due_time;
+                    });
+                }
+            }
+            UndoAction::RestoreMove(entries) => {
+                for (id, project, section) in entries {
+                    let _ = self.store.move_item(id, project, section, None);
+                }
+            }
+        }
+        cx.notify();
+    }
+
     pub fn show_error(&mut self, err: anyhow::Error, cx: &mut Context<Self>) {
         log::error!("{err:#}");
-        self.set_toast(format!("Error: {err:#}"), vec![]);
+        self.set_toast(format!("Error: {err:#}"), None, true);
         self.schedule_toast_dismiss_after(Duration::from_secs(8), cx);
     }
 
     pub fn show_message(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.set_toast(message, vec![]);
+        self.set_toast(message, None, false);
         self.schedule_toast_dismiss(cx);
         cx.notify();
     }
@@ -1119,7 +1323,7 @@ impl Workspace {
             {
                 log::warn!("desktop notification failed: {err}");
             }
-            self.set_toast(format!("⏰ {} — {body}", item.content), vec![]);
+            self.set_toast(format!("⏰ {} — {body}", item.content), None, true);
             self.schedule_toast_dismiss_after(Duration::from_secs(15), cx);
             cx.notify();
             if let Err(err) = self.store.mark_fired(&reminder) {
@@ -1345,7 +1549,8 @@ impl Workspace {
                         file_name(&path),
                         file_name(&safety)
                     ),
-                    vec![],
+                    None,
+                    true,
                 );
                 self.schedule_toast_dismiss_after(Duration::from_secs(10), cx);
                 cx.notify();
@@ -1384,7 +1589,8 @@ impl Workspace {
                     .unwrap_or_default();
                 self.set_toast(
                     format!("Imported: {report} — previous data saved as {name}"),
-                    vec![],
+                    None,
+                    true,
                 );
                 self.schedule_toast_dismiss_after(Duration::from_secs(10), cx);
                 cx.notify();
@@ -1672,8 +1878,13 @@ impl Workspace {
 
     fn render_toast(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let toast = self.toast.as_ref()?;
+        let show_status_bar = cx.global::<Settings>().show_status_bar;
+        // Routine confirmations live calmly inside the status bar when visible.
+        if !toast.floating && show_status_bar {
+            return None;
+        }
         let t = theme(cx).clone();
-        let undo = toast.undo_uncheck.clone();
+        let has_undo = toast.undo.is_some();
         Some(
             div()
                 .absolute()
@@ -1700,7 +1911,7 @@ impl Workspace {
                         .text_sm()
                         .text_color(t.text)
                         .child(div().flex_1().min_w_0().child(toast.message.clone()))
-                        .when(!undo.is_empty(), |d| {
+                        .when(has_undo, |d| {
                             d.child(
                                 div()
                                     .id("toast-undo")
@@ -1712,13 +1923,7 @@ impl Workspace {
                                     .font_weight(FontWeight::BOLD)
                                     .hover(|s| s.bg(t.element_hover))
                                     .child("Undo")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        for id in &undo {
-                                            let _ = this.store.set_checked(*id, false);
-                                        }
-                                        this.toast = None;
-                                        cx.notify();
-                                    })),
+                                    .on_click(cx.listener(|this, _, _, cx| this.perform_undo(cx))),
                             )
                         }),
                 )
@@ -1863,18 +2068,15 @@ impl Render for Workspace {
         let decorations = window.window_decorations();
         let client_side = matches!(decorations, Decorations::Client { .. });
 
-        if settings.always_show_details_sidebar && self.detail_item.is_none() {
-            // Keep the panel populated with the first open task of the view.
-            if let Some(id) = self.first_visible_item(cx) {
-                self.detail_item = Some(id);
-                self.begin_edit(id, window, cx);
-            }
-        }
+        // Two-state inspector: when pinned/open with no task selected, render
+        // the Project & Trust Overview instead of forcing a task selection.
         // Drop selections that no longer exist (deleted / moved out of view).
         self.selection.retain(|id| self.store.item(*id).is_some());
         self.visible_order.clear();
 
         let compact = Self::is_compact(window);
+        let pinned_inspector =
+            settings.always_show_details_sidebar || (self.inspector_open && !compact);
         let main = div()
             .flex()
             .flex_1()
@@ -1899,14 +2101,12 @@ impl Render for Workspace {
                 )
             })
             .child(self.render_content(window, cx))
-            // "Always Show Details Sidebar": a fixed right column.
-            .when(
-                self.detail_panel_visible(cx) && settings.always_show_details_sidebar,
-                |d| d.child(self.render_detail_panel(window, cx)),
-            );
+            // Pinned right inspector (Project & Trust Overview or Task Details).
+            .when(self.detail_panel_visible(cx) && pinned_inspector, |d| {
+                d.child(self.render_detail_panel(window, cx))
+            });
         // Otherwise the panel slides over the dimmed content.
-        let details_overlay =
-            (self.detail_panel_visible(cx) && !settings.always_show_details_sidebar).then(|| {
+        let details_overlay = (self.detail_panel_visible(cx) && !pinned_inspector).then(|| {
                 let panel = self.render_detail_panel(window, cx);
                 div()
                     .absolute()
@@ -2174,17 +2374,6 @@ impl Render for Workspace {
 }
 
 impl Workspace {
-    fn first_visible_item(&self, _cx: &App) -> Option<Id> {
-        match &self.view {
-            View::Project(id) => self
-                .store
-                .root_items(*id, None, false)
-                .first()
-                .map(|i| i.id),
-            _ => self.store.open_items().next().map(|i| i.id),
-        }
-    }
-
     /// Empty header area: drag to move, double-click to maximise or restore.
     pub fn drag_region(id: &'static str) -> gpui::Stateful<gpui::Div> {
         div()

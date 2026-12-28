@@ -287,8 +287,8 @@ fun MetisRoot(vm: MetisViewModel, launch: Launch?, onLaunchHandled: () -> Unit) 
 }
 
 private fun showFab(route: String): Boolean =
-    route == "today" || route == "inbox" || route == "browse" ||
-        route.startsWith("view/") || route.startsWith("project/") || route.startsWith("label/")
+    route == "inbox" || route == "browse" ||
+        (route.startsWith("view/") && route != "view/today") || route.startsWith("label/")
 
 private fun quickAddContextFor(args: android.os.Bundle?, route: String, vm: MetisViewModel): QuickAddContext = when {
     route == "today" -> QuickAddContext(view = "today")

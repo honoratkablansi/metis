@@ -175,6 +175,18 @@ impl Workspace {
                 )),
             ))
             .child(
+                ui::icon_button("toggle-inspector", "panel-right", cx)
+                    .when(
+                        self.inspector_open || settings.always_show_details_sidebar,
+                        |d| d.bg(t.element_selected),
+                    )
+                    .tooltip(|w, cx| crate::sidebar::tooltip("Project & Trust Inspector", w, cx))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.inspector_open = !this.inspector_open;
+                        cx.notify();
+                    })),
+            )
+            .child(
                 ui::icon_button("more", "ellipsis-vertical", cx).on_click(cx.listener(
                     |this, _, window, cx| {
                         let pos = click_point(window);
@@ -264,27 +276,63 @@ impl Workspace {
                 .unwrap_or_default(),
             _ => String::new(),
         };
+        // Flowline two-weight view header + cadence / seal micro-bar.
+        let (subtitle_role, cadence_bar) = self.view_header_context(board, cx);
         let title_row = div()
             .flex()
-            .items_center()
-            .gap(px(10.))
-            .pt(px(4.))
-            .pb(px(6.))
-            .child(if emoji.is_empty() {
+            .flex_col()
+            .gap(px(3.))
+            .pt(px(2.))
+            .pb(px(8.))
+            .when_some(cadence_bar, |d, pill_text| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_xs()
+                        .text_color(t.text_muted)
+                        .child(div().size(px(5.)).rounded_full().bg(t.accent))
+                        .child(pill_text),
+                )
+            })
+            .child(
                 div()
-                    .size(px(24.))
-                    .rounded(px(6.))
-                    .bg(color.opacity(0.16))
                     .flex()
                     .items_center()
-                    .justify_center()
-                    .child(icon(icon_name, px(15.), color))
-                    .into_any_element()
-            } else {
-                div().text_lg().child(emoji).into_any_element()
-            })
-            .child(div().text_xl().font_weight(FontWeight::BOLD).child(title));
+                    .gap(px(10.))
+                    .child(if emoji.is_empty() {
+                        div()
+                            .size(px(24.))
+                            .rounded(px(6.))
+                            .bg(color.opacity(0.16))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon(icon_name, px(15.), color))
+                            .into_any_element()
+                    } else {
+                        div().text_lg().child(emoji).into_any_element()
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap(px(7.))
+                            .child(div().text_xl().font_weight(FontWeight::BOLD).child(title))
+                            .when_some(subtitle_role, |d, role| {
+                                d.child(
+                                    div()
+                                        .text_base()
+                                        .font_weight(FontWeight::NORMAL)
+                                        .text_color(t.text_muted)
+                                        .child(format!("/ {role}")),
+                                )
+                            }),
+                    ),
+            );
 
+        let is_scheduled = matches!(&self.view, View::Filter(v) if v == "scheduled");
         let body: AnyElement = if board {
             let project = self
                 .board_project()
@@ -306,6 +354,16 @@ impl Workspace {
                     )
                 })
                 .child(self.render_board(project, window, cx))
+                .into_any_element()
+        } else if is_scheduled {
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .px(px(if compact { 12. } else { 24. }))
+                .child(title_row)
+                .child(self.render_scheduled_workspace(compact, cx))
                 .into_any_element()
         } else {
             let rows: Vec<AnyElement> = match self.view.clone() {
@@ -614,12 +672,628 @@ impl Workspace {
         }
     }
 
+    /// Two-weight view header role suffix + cadence/seal micro-bar (`Flowline`).
+    fn view_header_context(&self, board: bool, cx: &Context<Self>) -> (Option<&'static str>, Option<String>) {
+        match &self.view {
+            View::Filter(v) if v == "habits" => {
+                let start = self.habits_shown_week(cx);
+                let today = today();
+                let label = crate::habits_ui::week_label(start, today);
+                let end = start + Days::new(6);
+                let cadence = if let Some((_, n)) = self.store.habit_seal(start) {
+                    if n.status == crate::store::NotarizationStatus::Confirmed {
+                        format!("Week of {label} · Sealed on Midnight")
+                    } else {
+                        format!("Week of {label} · Seal pending")
+                    }
+                } else if end >= today {
+                    let left = (end - today).num_days();
+                    format!(
+                        "Week of {label} · {} day{} left to seal",
+                        left,
+                        if left == 1 { "" } else { "s" }
+                    )
+                } else {
+                    format!("Week of {label} · Ready to seal")
+                };
+                (Some("weekly tracker"), Some(cadence))
+            }
+            View::Filter(v) if v == "scheduled" => {
+                let focus = self.scheduled_focus_start.unwrap_or_else(today);
+                let end = focus + Days::new(3);
+                (
+                    Some("focus planner"),
+                    Some(format!(
+                        "{} – {} · 4-day focus window",
+                        focus.format("%b %-d"),
+                        end.format("%b %-d")
+                    )),
+                )
+            }
+            View::Filter(v) if v == "today" => {
+                let today = today();
+                (Some("agenda"), Some(today.format("%A, %B %-d").to_string()))
+            }
+            View::Project(id) => {
+                if let Some(ov) = self.team_project_overview(*id) {
+                    let role = if board { "team board" } else { "team tasks" };
+                    let meta = if ov.on_chain {
+                        format!(
+                            "Policy v{} · {} members · {} anchored",
+                            ov.epoch, ov.members, ov.anchored_count
+                        )
+                    } else {
+                        format!("Team workspace · {} members", ov.members)
+                    };
+                    (Some(role), Some(meta))
+                } else {
+                    let open = self.store.open_count(*id);
+                    let sealed = self
+                        .store
+                        .notarizations_of_project(*id)
+                        .iter()
+                        .any(|n| n.status == crate::store::NotarizationStatus::Confirmed);
+                    let meta = if sealed {
+                        format!("{open} open · Sealed on Midnight")
+                    } else {
+                        format!("{open} open")
+                    };
+                    (Some(if board { "board" } else { "project" }), Some(meta))
+                }
+            }
+            View::Activity => (Some("team feed"), Some("Encrypted event log".into())),
+            _ => (None, None),
+        }
+    }
+
+    /// Zahra-inspired side-by-side Scheduled workspace:
+    /// two-week drop strip up top, collapsible Backlog rail on the left
+    /// (`Overdue`, `Unscheduled / Anytime`, `This Week`), and a 4-day focus
+    /// column grid on the right.
+    fn render_scheduled_workspace(&mut self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
+        let t = theme(cx).clone();
+        let today = today();
+        let focus_start = self.scheduled_focus_start.unwrap_or(today);
+        let focus_days: [NaiveDate; 4] = [
+            focus_start,
+            focus_start + Days::new(1),
+            focus_start + Days::new(2),
+            focus_start + Days::new(3),
+        ];
+        let focus_end = focus_days[3];
+
+        let mut overdue: Vec<Item> = self
+            .store
+            .items
+            .iter()
+            .filter(|i| !i.checked && i.due.is_some_and(|d| d < today))
+            .cloned()
+            .collect();
+        overdue.sort_by_key(|i| (i.due, i.due_time));
+
+        let unscheduled: Vec<Item> = self
+            .store
+            .items
+            .iter()
+            .filter(|i| !i.checked && i.parent_id.is_none() && i.due.is_none())
+            .cloned()
+            .collect();
+
+        let week_end = today + Days::new(7);
+        let mut this_week: Vec<Item> = self
+            .store
+            .items
+            .iter()
+            .filter(|i| {
+                !i.checked
+                    && i.due
+                        .is_some_and(|d| d >= today && d <= week_end && (d < focus_start || d > focus_end))
+            })
+            .cloned()
+            .collect();
+        this_week.sort_by_key(|i| (i.due, i.due_time));
+
+        let toolbar = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .pb(px(6.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .id("sched-toggle-backlog")
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .px(px(8.))
+                            .py(px(4.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .bg(if self.scheduled_backlog_open {
+                                t.element_selected
+                            } else {
+                                t.element_hover
+                            })
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if self.scheduled_backlog_open {
+                                t.accent
+                            } else {
+                                t.text_muted
+                            })
+                            .child(icon(
+                                "list",
+                                px(12.),
+                                if self.scheduled_backlog_open {
+                                    t.accent
+                                } else {
+                                    t.text_muted
+                                },
+                            ))
+                            .child(if self.scheduled_backlog_open {
+                                "Hide Backlog"
+                            } else {
+                                "Show Backlog"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.scheduled_backlog_open = !this.scheduled_backlog_open;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(
+                        ui::icon_button("sched-prev-4", "chevron-left", cx)
+                            .size(px(26.))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let base = this.scheduled_focus_start.unwrap_or_else(crate::store::today);
+                                this.scheduled_focus_start = Some(base - Days::new(4));
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("sched-jump-today")
+                            .px(px(9.))
+                            .py(px(3.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .bg(t.element_hover)
+                            .hover(|s| s.bg(t.element_active))
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("Today")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.scheduled_focus_start = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        ui::icon_button("sched-next-4", "chevron-right", cx)
+                            .size(px(26.))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let base = this.scheduled_focus_start.unwrap_or_else(crate::store::today);
+                                this.scheduled_focus_start = Some(base + Days::new(4));
+                                cx.notify();
+                            })),
+                    ),
+            );
+
+        let backlog_rail = (self.scheduled_backlog_open && !compact).then(|| {
+            let inbox = self.store.inbox_id();
+            let overdue_cards: Vec<AnyElement> = overdue
+                .iter()
+                .map(|item| self.render_scheduled_card(item, true, cx))
+                .collect();
+            let unsched_cards: Vec<AnyElement> = unscheduled
+                .iter()
+                .take(12)
+                .map(|item| self.render_scheduled_card(item, true, cx))
+                .collect();
+            let week_cards: Vec<AnyElement> = this_week
+                .iter()
+                .take(10)
+                .map(|item| self.render_scheduled_card(item, true, cx))
+                .collect();
+            let group_head = |gid: &'static str, label: &'static str, count: usize, danger: bool, cx: &mut Context<Self>| {
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .pt(px(8.))
+                    .pb(px(4.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(if danger && count > 0 { t.danger } else { t.text })
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(t.text_muted)
+                                    .child(count.to_string()),
+                            ),
+                    )
+                    .child(
+                        ui::icon_button(gid, "plus", cx)
+                            .size(px(22.))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_modal(
+                                    Modal::QuickAdd {
+                                        project: inbox,
+                                        section: None,
+                                        parent: None,
+                                    },
+                                    window,
+                                    cx,
+                                )
+                            })),
+                    )
+            };
+            div()
+                .id("scheduled-backlog")
+                .w(px(268.))
+                .flex_shrink_0()
+                .h_full()
+                .flex()
+                .flex_col()
+                .rounded(px(10.))
+                .bg(t.panel.opacity(0.65))
+                .border_1()
+                .border_color(t.border_variant)
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .border_b_1()
+                        .border_color(t.border_variant)
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(t.text)
+                                .child("Backlog"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(t.text_muted)
+                                .child("Drag to schedule"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("scheduled-backlog-scroll")
+                        .flex_1()
+                        .overflow_y_scroll()
+                        .px(px(8.))
+                        .pb(px(16.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.))
+                        .when(!overdue_cards.is_empty(), |d| {
+                            d.child(group_head("backlog-add-overdue", "Overdue", overdue.len(), true, cx))
+                                .children(overdue_cards)
+                        })
+                        .child(group_head(
+                            "backlog-add-anytime",
+                            "Unscheduled / Anytime",
+                            unscheduled.len(),
+                            false,
+                            cx,
+                        ))
+                        .when(unsched_cards.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .py(px(6.))
+                                    .text_xs()
+                                    .text_color(t.text_muted)
+                                    .child("No unscheduled tasks"),
+                            )
+                        })
+                        .children(unsched_cards)
+                        .when(!week_cards.is_empty(), |d| {
+                            d.child(group_head(
+                                "backlog-add-week",
+                                "This Week",
+                                this_week.len(),
+                                false,
+                                cx,
+                            ))
+                            .children(week_cards)
+                        }),
+                )
+                .into_any_element()
+        });
+
+        let day_columns: Vec<AnyElement> = focus_days
+            .into_iter()
+            .map(|d| {
+                let is_today = d == today;
+                let mut day_items: Vec<Item> = self
+                    .store
+                    .items
+                    .iter()
+                    .filter(|i| !i.checked && i.due == Some(d))
+                    .cloned()
+                    .collect();
+                day_items.sort_by_key(|i| (i.due_time.is_none(), i.due_time));
+                let count = day_items.len();
+                let cards: Vec<AnyElement> = day_items
+                    .iter()
+                    .map(|item| self.render_scheduled_card(item, false, cx))
+                    .collect();
+                let accent = t.accent;
+                let inbox = self.store.inbox_id();
+                div()
+                    .id(SharedString::from(format!("focus-col-{d}")))
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .rounded(px(10.))
+                    .bg(t.panel.opacity(0.45))
+                    .border_1()
+                    .border_color(if is_today {
+                        t.accent.opacity(0.65)
+                    } else {
+                        t.border_variant
+                    })
+                    .overflow_hidden()
+                    .child(div().w_full().h(px(2.)).bg(if is_today {
+                        t.accent
+                    } else {
+                        t.border_variant
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px(px(10.))
+                            .py(px(8.))
+                            .border_b_1()
+                            .border_color(t.border_variant)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_baseline()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(if is_today { t.accent } else { t.text })
+                                            .child(d.format("%a").to_string()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(if is_today { t.accent } else { t.text_muted })
+                                            .child(d.format("%b %-d").to_string()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .when(count > 0, |c| {
+                                        c.child(
+                                            div()
+                                                .px(px(5.))
+                                                .rounded(px(8.))
+                                                .bg(t.element_hover)
+                                                .text_xs()
+                                                .text_color(t.text_muted)
+                                                .child(count.to_string()),
+                                        )
+                                    })
+                                    .child(
+                                        ui::icon_button(
+                                            SharedString::from(format!("focus-add-{d}")),
+                                            "plus",
+                                            cx,
+                                        )
+                                        .size(px(22.))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.open_modal(
+                                                Modal::QuickAdd {
+                                                    project: inbox,
+                                                    section: None,
+                                                    parent: None,
+                                                },
+                                                window,
+                                                cx,
+                                            );
+                                            this.quick_draft.due = Some(Some(d));
+                                            cx.notify();
+                                        })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("focus-scroll-{d}")))
+                            .flex_1()
+                            .overflow_y_scroll()
+                            .p(px(8.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .when(cards.is_empty(), |e| {
+                                e.child(
+                                    div()
+                                        .py(px(16.))
+                                        .flex()
+                                        .justify_center()
+                                        .text_xs()
+                                        .text_color(t.text_placeholder)
+                                        .child("Drop tasks here"),
+                                )
+                            })
+                            .children(cards),
+                    )
+                    .drag_over::<DraggedTasks>(move |s, _, _, _| {
+                        s.bg(accent.opacity(0.08)).border_color(accent)
+                    })
+                    .on_drop(cx.listener(move |this, dragged: &DraggedTasks, _, cx| {
+                        this.drop_on_date(dragged, d, cx)
+                    }))
+                    .into_any_element()
+            })
+            .collect();
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .gap(px(6.))
+            .pb(px(14.))
+            .child(self.render_week_strip(cx))
+            .child(toolbar)
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .gap(px(10.))
+                    .children(backlog_rail)
+                    .child(div().flex_1().min_w_0().h_full().flex().gap(px(8.)).children(day_columns)),
+            )
+            .into_any_element()
+    }
+
+    /// Compact neutral task card used in both the Scheduled Backlog rail and
+    /// the 4-day focus columns (`Zahra` monochrome surface discipline).
+    fn render_scheduled_card(&mut self, item: &Item, show_date: bool, cx: &mut Context<Self>) -> AnyElement {
+        let t = theme(cx).clone();
+        let id = item.id;
+        self.visible_order.push(id);
+        let selected = self.detail_item == Some(id) || self.selection.contains(&id);
+        let clock = cx.global::<Settings>().clock_format;
+        let payload = self.drag_payload(id);
+        let project_name = self
+            .store
+            .project(item.project_id)
+            .filter(|p| !p.is_inbox)
+            .map(|p| p.name.clone());
+        let time_label = item.due_time.map(|tm| format_time(tm, clock));
+        let date_label = show_date
+            .then(|| item.due.map(friendly_date))
+            .flatten();
+        let overdue = item.due.is_some_and(|d| d < today()) && !item.checked;
+        let checkbox = self.checkbox(item, cx);
+
+        div()
+            .id(SharedString::from(format!("sched-card-{id}")))
+            .flex()
+            .items_start()
+            .gap(px(8.))
+            .px(px(9.))
+            .py(px(8.))
+            .rounded(px(8.))
+            .bg(if selected {
+                t.element_selected
+            } else {
+                t.elevated
+            })
+            .border_1()
+            .border_color(if selected {
+                t.accent.opacity(0.65)
+            } else {
+                t.border_variant
+            })
+            .cursor_pointer()
+            .hover(|s| s.border_color(t.border))
+            .child(div().pt(px(1.)).child(checkbox))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .line_height(px(16.))
+                            .child(item.content.clone()),
+                    )
+                    .when(
+                        time_label.is_some() || date_label.is_some() || project_name.is_some(),
+                        |d| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .text_xs()
+                                    .text_color(if overdue { t.danger } else { t.text_muted })
+                                    .when_some(time_label, |m, tm| {
+                                        m.child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(3.))
+                                                .child(icon("clock", px(10.), t.accent))
+                                                .child(tm),
+                                        )
+                                    })
+                                    .when_some(date_label, |m, dt| m.child(dt))
+                                    .when_some(project_name, |m, pn| {
+                                        m.child(div().text_color(t.text_muted).truncate().child(pn))
+                                    }),
+                            )
+                        },
+                    ),
+            )
+            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
+                if ev.modifiers().secondary() || ev.modifiers().shift {
+                    this.click_item(id, ev.modifiers(), window, cx);
+                } else {
+                    this.selection.clear();
+                    this.open_details(id, window, cx);
+                }
+            }))
+            .on_drag(payload, |dragged: &DraggedTasks, _, _, cx| {
+                cx.new(|_| DragPreview(dragged.clone()))
+            })
+            .into_any_element()
+    }
+
     /// Two-week strip at the top of Scheduled (honours "Start of the Week").
-    /// Each day is a drop target: drop tasks on it to reschedule them.
+    /// Click any day to move the 4-day focus window; drop tasks on it to reschedule.
     fn render_week_strip(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx).clone();
         let start_week = cx.global::<Settings>().start_week;
         let today = today();
+        let focus_start = self.scheduled_focus_start.unwrap_or(today);
+        let focus_end = focus_start + Days::new(3);
         let offset = match start_week {
             StartOfWeek::Monday => today.weekday().num_days_from_monday(),
             StartOfWeek::Sunday => today.weekday().num_days_from_sunday(),
@@ -627,11 +1301,12 @@ impl Workspace {
         let start = today - Days::new(offset as u64);
         div()
             .flex()
-            .gap(px(6.))
-            .py(px(10.))
+            .gap(px(5.))
+            .py(px(4.))
             .children((0..14).map(|n| {
                 let d = start + Days::new(n);
                 let is_today = d == today;
+                let in_focus = d >= focus_start && d <= focus_end;
                 let past = d < today;
                 let count = self.store.open_items().filter(|i| i.due == Some(d)).count();
                 let accent = t.accent;
@@ -642,10 +1317,21 @@ impl Workspace {
                     .flex_col()
                     .items_center()
                     .gap(px(2.))
-                    .py(px(6.))
+                    .py(px(5.))
                     .rounded(px(8.))
-                    .when(is_today, |d| d.bg(t.element_selected))
-                    .when(past, |d| d.opacity(0.5))
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(if is_today {
+                        t.accent
+                    } else if in_focus {
+                        t.border
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .when(is_today, |e| e.bg(t.element_selected))
+                    .when(!is_today && in_focus, |e| e.bg(t.elevated))
+                    .when(!in_focus, |e| e.hover(|s| s.bg(t.element_hover)))
+                    .when(past && !in_focus, |e| e.opacity(0.5))
                     .child(
                         div()
                             .text_xs()
@@ -655,7 +1341,7 @@ impl Workspace {
                     .child(
                         div()
                             .text_sm()
-                            .font_weight(if is_today {
+                            .font_weight(if is_today || in_focus {
                                 FontWeight::BOLD
                             } else {
                                 FontWeight::NORMAL
@@ -667,8 +1353,12 @@ impl Workspace {
                         div()
                             .size(px(4.))
                             .rounded_full()
-                            .when(count > 0, |d| d.bg(t.accent)),
+                            .when(count > 0, |e| e.bg(t.accent)),
                     )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.scheduled_focus_start = Some(d);
+                        cx.notify();
+                    }))
                     .drag_over::<DraggedTasks>(move |s, _, _, _| s.bg(accent.opacity(0.25)))
                     .on_drop(cx.listener(move |this, dragged: &DraggedTasks, _, cx| {
                         this.drop_on_date(dragged, d, cx)
@@ -1549,16 +2239,17 @@ impl Workspace {
         items
     }
 
-    /// Right-hand details panel ("Open Tasks in Sidebar View").
+    /// Right-hand details / project-overview inspector ("Open Tasks in Sidebar View").
     pub fn detail_panel_visible(&self, cx: &gpui::App) -> bool {
         let s = cx.global::<Settings>();
-        self.detail_item.is_some()
-            && (s.open_task_sidebar
-                || s.always_show_details_sidebar
-                || self.is_board()
-                // Team tasks show their thread in the panel; Activity opens tasks there.
-                || self.view == View::Activity
-                || self.detail_item.is_some_and(|i| self.team_task_of(i).is_some()))
+        self.inspector_open
+            || s.always_show_details_sidebar
+            || (self.detail_item.is_some()
+                && (s.open_task_sidebar
+                    || self.is_board()
+                    // Team tasks show their thread in the panel; Activity opens tasks there.
+                    || self.view == View::Activity
+                    || self.detail_item.is_some_and(|i| self.team_task_of(i).is_some())))
     }
 
     /// Show `id` in the details panel (board cards always use the panel).

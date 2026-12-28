@@ -50,9 +50,16 @@ impl Workspace {
         };
 
         let projects = self.ordered_projects(cx);
-        let mut project_rows: Vec<AnyElement> = Vec::new();
+        let mut local_rows: Vec<AnyElement> = Vec::new();
+        let mut team_rows: Vec<AnyElement> = Vec::new();
         for p in &projects {
-            project_rows.push(self.render_project_row(p.id, 0, cx));
+            let is_team = self.store.team_of_project(p.id).ok().flatten().is_some();
+            let target = if is_team {
+                &mut team_rows
+            } else {
+                &mut local_rows
+            };
+            target.push(self.render_project_row(p.id, 0, cx));
             if !p.collapsed {
                 for sub in self
                     .store
@@ -61,14 +68,18 @@ impl Workspace {
                     .map(|s| s.id)
                     .collect::<Vec<_>>()
                 {
-                    project_rows.push(self.render_project_row(sub, 1, cx));
+                    target.push(self.render_project_row(sub, 1, cx));
                 }
             }
         }
 
+        // Zahra-inspired section header with hover-revealed `+` and `⋮⋮` handles.
         let source_header = div()
+            .id("sidebar-local-header")
+            .group("local-header")
             .flex()
             .items_center()
+            .gap(px(2.))
             .mx(px(12.))
             .mt(px(16.))
             .pb(px(4.))
@@ -83,12 +94,169 @@ impl Workspace {
                     .child("On This Computer"),
             )
             .child(
-                ui::icon_button("add-project", "plus", cx)
-                    .tooltip(|w, cx| tooltip("New Project  P", w, cx))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_modal(Modal::NewProject { color: "blue" }, window, cx)
-                    })),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .opacity(0.0)
+                    .group_hover("local-header", |s| s.opacity(1.0))
+                    .child(
+                        div()
+                            .id("local-reorder-hint")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(24.))
+                            .rounded(px(5.))
+                            .cursor_grab()
+                            .hover(|s| s.bg(t.element_hover))
+                            .tooltip(|w, cx| tooltip("Drag tasks onto projects to organise", w, cx))
+                            .child(icon("grip-vertical", px(13.), t.text_muted)),
+                    )
+                    .child(
+                        ui::icon_button("add-project", "plus", cx)
+                            .size(px(24.))
+                            .tooltip(|w, cx| tooltip("New Project  P", w, cx))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_modal(Modal::NewProject { color: "blue" }, window, cx)
+                            })),
+                    ),
             );
+
+        let teams_section: Option<AnyElement> = (!team_rows.is_empty()).then(|| {
+            let team_header = div()
+                .id("sidebar-teams-header")
+                .group("teams-header")
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .mx(px(12.))
+                .mt(px(14.))
+                .pb(px(4.))
+                .border_b_1()
+                .border_color(t.border_variant)
+                .child(
+                    div()
+                        .flex_1()
+                        .text_sm()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(t.text)
+                        .child("Teams"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.))
+                        .opacity(0.0)
+                        .group_hover("teams-header", |s| s.opacity(1.0))
+                        .child(
+                            div()
+                                .id("teams-reorder-hint")
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(24.))
+                                .rounded(px(5.))
+                                .cursor_grab()
+                                .hover(|s| s.bg(t.element_hover))
+                                .tooltip(|w, cx| tooltip("Encrypted team workspaces", w, cx))
+                                .child(icon("grip-vertical", px(13.), t.text_muted)),
+                        )
+                        .child(
+                            ui::icon_button("sidebar-teams-prefs", "plus", cx)
+                                .size(px(24.))
+                                .tooltip(|w, cx| tooltip("Teams Settings", w, cx))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_modal(
+                                        Modal::Preferences(crate::workspace::PrefPage::Teams),
+                                        window,
+                                        cx,
+                                    )
+                                })),
+                        ),
+                );
+            div()
+                .flex()
+                .flex_col()
+                .child(team_header)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.))
+                        .px(px(8.))
+                        .pt(px(6.))
+                        .children(team_rows),
+                )
+                .into_any_element()
+        });
+
+        // Flowline-inspired compact active member presence row for Teams.
+        let team_members = self.team_sidebar_members();
+        let presence_footer: Option<AnyElement> = (!team_members.is_empty()).then(|| {
+            let shown = team_members.iter().take(6);
+            let extra = team_members.len().saturating_sub(6);
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .px(px(12.))
+                .py(px(8.))
+                .border_t_1()
+                .border_color(t.border_variant)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(div().size(px(6.)).rounded_full().bg(t.accent))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(t.text_muted)
+                                .child("Active team"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .children(shown.enumerate().map(|(ix, (initials, full_name, is_me))| {
+                            let tip = if *is_me {
+                                format!("{full_name} (You)")
+                            } else {
+                                full_name.clone()
+                            };
+                            div()
+                                .id(("sidebar-member", ix))
+                                .size(px(22.))
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .bg(if *is_me { t.accent } else { t.elevated })
+                                .text_color(if *is_me { t.on_accent } else { t.text })
+                                .border_1()
+                                .border_color(if *is_me { t.accent } else { t.border })
+                                .tooltip(move |w, cx| tooltip(&tip, w, cx))
+                                .child(initials.clone())
+                        }))
+                        .when(extra > 0, |d| {
+                            d.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(t.text_muted)
+                                    .child(format!("+{extra}")),
+                            )
+                        }),
+                )
+                .into_any_element()
+        });
 
         let activity: Option<AnyElement> = self.has_teams().then(|| {
             let selected = self.view == View::Activity;
@@ -143,9 +311,11 @@ impl Workspace {
                             .gap(px(1.))
                             .px(px(8.))
                             .pt(px(6.))
-                            .children(project_rows),
-                    ),
+                            .children(local_rows),
+                    )
+                    .children(teams_section),
             )
+            .children(presence_footer)
     }
 
     fn render_filter_card(&self, view: &str, cx: &mut Context<Self>) -> AnyElement {

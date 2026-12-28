@@ -1,17 +1,31 @@
 //! "Summary & Productivity":
-//! daily and weekly goals, streak, a completion chart and a per-project
-//! breakdown. Uses gpui-component's `BarChart` and `Progress`.
+//! Flowline-inspired dot-matrix telemetry — daily and weekly goals, streak,
+//! dot-column completions chart (7 / 14 / 30 days), dot velocity sparkline,
+//! and dot-matrix per-project breakdown.
 
 use chrono::{Datelike, Days};
-use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div, prelude::*, px};
-use gpui_component::chart::BarChart;
-use gpui_component::progress::Progress;
+use gpui::{AnyElement, Context, FontWeight, Hsla, SharedString, Window, div, prelude::*, px};
 
 use crate::settings::{Settings, StartOfWeek};
 use crate::store::today;
 use crate::theme::item_color;
 use crate::ui::{self, icon, stepper, theme};
 use crate::workspace::Workspace;
+
+/// Crisp circular dot-matrix progress meter (Flowline grammar).
+fn dot_meter(ratio: f32, dots: usize, fill: Hsla, empty: Hsla) -> gpui::Div {
+    let filled = (ratio.clamp(0.0, 1.0) * dots as f32).round() as usize;
+    div()
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .children((0..dots).map(move |ix| {
+            div()
+                .size(px(6.))
+                .rounded_full()
+                .bg(if ix < filled { fill } else { empty })
+        }))
+}
 
 impl Workspace {
     pub fn render_productivity(
@@ -36,6 +50,11 @@ impl Workspace {
         let per_day = self.store.completed_per_day(range, today);
         let total_range: usize = per_day.iter().map(|(_, n)| n).sum();
         let best = per_day.iter().map(|(_, n)| *n).max().unwrap_or(0);
+        let avg = if per_day.is_empty() {
+            0.0
+        } else {
+            total_range as f32 / per_day.len() as f32
+        };
         let open = self.store.open_items().count();
         let overdue = self.store.overdue_count();
         // Habits this week (docs/HABITS.md §5.5); their ticks never count above.
@@ -47,34 +66,47 @@ impl Workspace {
             .max_by_key(|(n, _)| *n)
             .filter(|(n, _)| *n > 0);
 
+        // Flowline KPI card: neutral surface framed by a crisp 3px left accent edge + dot meter.
         let tile = |icon_name: &'static str,
                     title: &'static str,
                     value: String,
                     sub: String,
+                    edge: Hsla,
                     progress: Option<f32>| {
             div()
                 .flex_1()
+                .min_w_0()
                 .flex()
-                .flex_col()
-                .gap(px(6.))
-                .p(px(12.))
                 .rounded(px(10.))
                 .bg(t.elevated)
                 .border_1()
                 .border_color(t.border_variant)
+                .overflow_hidden()
+                .child(div().w(px(3.)).flex_shrink_0().bg(edge))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
-                        .items_center()
+                        .flex_col()
                         .gap(px(6.))
-                        .text_xs()
-                        .text_color(t.text_muted)
-                        .child(icon(icon_name, px(13.), t.accent))
-                        .child(title),
+                        .p(px(12.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .text_xs()
+                                .text_color(t.text_muted)
+                                .child(icon(icon_name, px(13.), edge))
+                                .child(title),
+                        )
+                        .child(div().text_xl().font_weight(FontWeight::BOLD).child(value))
+                        .when_some(progress, |d, p| {
+                            d.child(dot_meter(p, 10, edge, t.border_variant))
+                        })
+                        .child(div().text_xs().text_color(t.text_muted).truncate().child(sub)),
                 )
-                .child(div().text_xl().font_weight(FontWeight::BOLD).child(value))
-                .when_some(progress, |d, p| d.child(Progress::new().value(p)))
-                .child(div().text_xs().text_color(t.text_muted).child(sub))
         };
 
         let range_button = |days: u64, label: &'static str, cx: &mut Context<Self>| {
@@ -98,25 +130,129 @@ impl Workspace {
                 }))
         };
 
-        // Chart data: label per day, highlight today.
-        let accent = t.accent;
-        let muted_bar = t.accent.opacity(0.45);
-        let data: Vec<(String, f64, bool)> = per_day
-            .iter()
-            .map(|(d, n)| {
+        // Dot-column chart: vertical stacks of crisp circular dots (7 / 14 / 30 days).
+        let max_dots: usize = 8;
+        let peak = best.max(1);
+        let dot_size = if range > 14 { px(5.) } else { px(7.) };
+        let dot_gap = if range > 14 { px(3.) } else { px(4.) };
+        let dot_columns = div()
+            .flex()
+            .items_end()
+            .justify_between()
+            .gap(if range > 14 { px(2.) } else { px(6.) })
+            .h(px(136.))
+            .pt(px(8.))
+            .children(per_day.iter().enumerate().map(|(ix, (d, n))| {
+                let is_today = *d == today;
+                let filled = if *n == 0 {
+                    0
+                } else {
+                    ((*n as f32 / peak as f32) * max_dots as f32)
+                        .ceil()
+                        .clamp(1.0, max_dots as f32) as usize
+                };
                 let label = if range <= 7 {
                     d.format("%a").to_string()
-                } else {
+                } else if range <= 14 || ix % 3 == 0 || is_today {
                     d.format("%-d").to_string()
+                } else {
+                    String::new()
                 };
-                (label, *n as f64, *d == today)
-            })
-            .collect();
-        let chart = BarChart::new(data)
-            .x(|(label, _, _)| label.clone())
-            .y(|(_, n, _)| *n)
-            .fill(move |(_, _, is_today)| if *is_today { accent } else { muted_bar })
-            .tick_margin(if range > 14 { 3 } else { 1 });
+                let tip = format!(
+                    "{} · {} task{}",
+                    d.format("%a %b %-d"),
+                    n,
+                    if *n == 1 { "" } else { "s" }
+                );
+                div()
+                    .id(("dot-col", ix))
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(6.))
+                    .py(px(4.))
+                    .rounded(px(6.))
+                    .hover(|s| s.bg(t.element_hover.opacity(0.6)))
+                    .tooltip(move |w, cx| crate::sidebar::tooltip(&tip, w, cx))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col_reverse()
+                            .items_center()
+                            .gap(dot_gap)
+                            .children((0..max_dots).map(|row| {
+                                let lit = row < filled;
+                                let color = if !lit {
+                                    t.border_variant.opacity(0.55)
+                                } else if is_today {
+                                    t.accent
+                                } else {
+                                    let step = 0.45 + 0.55 * (row as f32 / max_dots as f32);
+                                    t.text.opacity(step)
+                                };
+                                div().size(dot_size).rounded_full().bg(color)
+                            })),
+                    )
+                    .child(
+                        div()
+                            .h(px(14.))
+                            .text_xs()
+                            .font_weight(if is_today {
+                                FontWeight::BOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if is_today { t.accent } else { t.text_muted })
+                            .child(label),
+                    )
+            }));
+
+        // Dot velocity sparkline: one active dot per day placed at relative velocity height.
+        let spark_rows: usize = 5;
+        let spark_dot = if range > 14 { px(5.) } else { px(6.) };
+        let velocity_sparkline = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(if range > 14 { px(2.) } else { px(5.) })
+            .py(px(6.))
+            .children(per_day.iter().enumerate().map(|(ix, (d, n))| {
+                let is_today = *d == today;
+                let level = if *n == 0 {
+                    0
+                } else {
+                    ((*n as f32 / peak as f32) * (spark_rows - 1) as f32).round() as usize
+                };
+                let tip = format!("{}: {} completed", d.format("%b %-d"), n);
+                div()
+                    .id(("spark-col", ix))
+                    .flex_1()
+                    .flex()
+                    .flex_col_reverse()
+                    .items_center()
+                    .gap(px(4.))
+                    .tooltip(move |w, cx| crate::sidebar::tooltip(&tip, w, cx))
+                    .children((0..spark_rows).map(|r| {
+                        let is_point = r == level;
+                        let below = r < level;
+                        let bg = if is_point {
+                            if is_today {
+                                t.accent
+                            } else if *n > 0 {
+                                t.text
+                            } else {
+                                t.text_muted.opacity(0.45)
+                            }
+                        } else if below {
+                            t.text_muted.opacity(0.22)
+                        } else {
+                            t.border_variant.opacity(0.35)
+                        };
+                        div().size(spark_dot).rounded_full().bg(bg)
+                    }))
+            }));
 
         // Per-project completions this week.
         let mut by_project: Vec<(String, String, usize)> = self
@@ -199,7 +335,8 @@ impl Workspace {
         div()
             .flex()
             .flex_col()
-            .gap(px(16.))
+            .gap(px(14.))
+            // Flowline KPI row
             .child(
                 div()
                     .flex()
@@ -209,24 +346,27 @@ impl Workspace {
                         "Today",
                         format!("{done_today} / {daily_goal}"),
                         if done_today >= daily_goal {
-                            "Daily goal reached 🎉".into()
+                            "Daily goal reached".into()
                         } else {
                             format!("{} to go", daily_goal - done_today)
                         },
-                        Some((done_today as f32 / daily_goal as f32 * 100.).min(100.)),
+                        t.accent,
+                        Some((done_today as f32 / daily_goal as f32).min(1.0)),
                     ))
                     .child(tile(
                         "calendar-days",
                         "This week",
                         format!("{done_week} / {weekly_goal}"),
                         format!("since {}", week_start.format("%a %b %-d")),
-                        Some((done_week as f32 / weekly_goal as f32 * 100.).min(100.)),
+                        t.text,
+                        Some((done_week as f32 / weekly_goal as f32).min(1.0)),
                     ))
                     .child(tile(
                         "flame",
                         "Streak",
                         format!("{streak} day{}", if streak == 1 { "" } else { "s" }),
-                        "days in a row meeting the daily goal".into(),
+                        "meeting daily goal".into(),
+                        t.text_muted,
                         None,
                     ))
                     .child(tile(
@@ -238,6 +378,7 @@ impl Workspace {
                         } else {
                             "nothing overdue".into()
                         },
+                        if overdue > 0 { t.danger } else { t.text_muted },
                         None,
                     ))
                     .when(habits_total > 0, |d| {
@@ -246,47 +387,113 @@ impl Workspace {
                             "Habits",
                             format!("{habits_met} / {habits_total}"),
                             match &longest {
-                                Some((n, _)) => format!("on track · top streak {n} wk"),
+                                Some((n, _)) => format!("top streak {n} wk"),
                                 None => "on track this week".into(),
                             },
-                            Some(habits_met as f32 / habits_total as f32 * 100.),
+                            t.accent,
+                            Some(habits_met as f32 / habits_total as f32),
                         ))
                     }),
             )
+            // Dot-column completions + Dot sparkline velocity
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .p(px(12.))
-                    .rounded(px(10.))
-                    .bg(t.elevated)
-                    .border_1()
-                    .border_color(t.border_variant)
+                    .gap(px(12.))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
-                            .items_center()
-                            .gap(px(8.))
+                            .rounded(px(10.))
+                            .bg(t.elevated)
+                            .border_1()
+                            .border_color(t.border_variant)
+                            .overflow_hidden()
+                            .child(div().w(px(3.)).flex_shrink_0().bg(t.accent))
                             .child(
                                 div()
                                     .flex_1()
-                                    .text_sm()
-                                    .font_weight(FontWeight::BOLD)
-                                    .child("Completed tasks"),
-                            )
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.))
+                                    .p(px(12.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .child("Completed tasks"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(t.text_muted)
+                                                    .child(format!(
+                                                        "{total_range} total · best {best}"
+                                                    )),
+                                            )
+                                            .child(range_button(7, "7d", cx))
+                                            .child(range_button(14, "14d", cx))
+                                            .child(range_button(30, "30d", cx)),
+                                    )
+                                    .child(dot_columns),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w(px(240.))
+                            .flex_shrink_0()
+                            .flex()
+                            .rounded(px(10.))
+                            .bg(t.elevated)
+                            .border_1()
+                            .border_color(t.border_variant)
+                            .overflow_hidden()
+                            .child(div().w(px(3.)).flex_shrink_0().bg(t.text_muted))
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(t.text_muted)
-                                    .child(format!("{total_range} total · best {best}")),
-                            )
-                            .child(range_button(7, "7 days", cx))
-                            .child(range_button(14, "14 days", cx))
-                            .child(range_button(30, "30 days", cx)),
-                    )
-                    .child(div().h(px(180.)).child(chart)),
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .justify_between()
+                                    .gap(px(8.))
+                                    .p(px(12.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.))
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .child("Velocity"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(t.text_muted)
+                                                    .child(format!("{avg:.1} tasks / day avg")),
+                                            ),
+                                    )
+                                    .child(velocity_sparkline)
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(t.text_muted)
+                                            .child(format!("Last {range} days cadence")),
+                                    ),
+                            ),
+                    ),
             )
+            // Dot-matrix project breakdown + goals
             .child(
                 div()
                     .flex()
@@ -322,24 +529,24 @@ impl Workspace {
                                         .child(div().size(px(8.)).rounded_full().bg(c))
                                         .child(
                                             div()
-                                                .w(px(110.))
+                                                .w(px(120.))
                                                 .truncate()
                                                 .text_sm()
                                                 .child(name.clone()),
                                         )
                                         .child(
-                                            div()
-                                                .flex_1()
-                                                .h(px(6.))
-                                                .rounded_full()
-                                                .bg(t.element_hover)
-                                                .child(div().h_full().rounded_full().bg(c).w(
-                                                    gpui::relative(*n as f32 / max_project as f32),
-                                                )),
+                                            div().flex_1().child(dot_meter(
+                                                *n as f32 / max_project as f32,
+                                                16,
+                                                c,
+                                                t.border_variant,
+                                            )),
                                         )
                                         .child(
                                             div()
                                                 .w(px(24.))
+                                                .flex()
+                                                .justify_end()
                                                 .text_xs()
                                                 .text_color(t.text_muted)
                                                 .child(n.to_string()),

@@ -230,108 +230,129 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .p(px(4.))
+            .bg(t.panel.opacity(0.65))
+            .border_1()
+            .border_color(t.border_variant)
             .rounded(px(10.))
-            .child(
-                // Header: accent bar · name · count · ⋮
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .h(px(30.))
-                    .child(div().w(px(3.)).h(px(16.)).rounded(px(2.)).bg(bar))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .font_weight(FontWeight::BOLD)
-                            .child(name.to_string()),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(t.text_muted)
-                            .child(count.to_string()),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        ui::icon_button(
-                            SharedString::from(format!("column-menu-{section:?}")),
-                            "ellipsis-vertical",
-                            cx,
-                        )
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                let pos = click_point(window);
-                                let mut menu = vec![
-                                    MenuItem::entry("Add Task", move |this, window, cx| {
-                                        this.open_modal(
-                                            Modal::QuickAdd {
-                                                project,
-                                                section,
-                                                parent: None,
-                                            },
-                                            window,
-                                            cx,
-                                        )
-                                    })
-                                    .icon("plus", None),
-                                    MenuItem::entry("Add Section", move |this, window, cx| {
-                                        this.open_modal(Modal::NewSection { project }, window, cx)
-                                    })
-                                    .icon("list", None),
-                                ];
-                                menu.push(MenuItem::Separator);
-                                menu.push(
-                                    MenuItem::entry("List View", |this, _, cx| {
-                                        this.toggle_board(cx)
-                                    })
-                                    .icon("list", None),
-                                );
-                                this.open_menu(pos, menu, cx);
-                            },
-                        )),
-                    ),
-            )
+            .overflow_hidden()
+            // Taskk-inspired hairline coloured top column accent.
+            .child(div().w_full().h(px(2.)).bg(bar.opacity(0.85)))
             .child(
                 div()
-                    .id(SharedString::from(format!("column-scroll-{section:?}")))
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .overflow_y_scroll()
-                    .children(cards),
-            )
-            .child(
-                div()
-                    .id(SharedString::from(format!("column-add-{section:?}")))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .h(px(32.))
-                    .px(px(6.))
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .text_sm()
-                    .text_color(t.text_muted)
-                    .hover(|s| s.bg(t.element_hover))
-                    .child(icon("plus", px(14.), t.accent))
-                    .child("Add tasks")
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_modal(
-                            Modal::QuickAdd {
-                                project,
-                                section,
-                                parent: None,
-                            },
-                            window,
-                            cx,
-                        )
-                    })),
+                    .flex_1()
+                    .min_h_0()
+                    .px(px(8.))
+                    .pb(px(8.))
+                    .child(
+                        // Header: dot · name · live count pill · ⋮
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .h(px(28.))
+                            .child(div().size(px(7.)).rounded_full().bg(bar))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .font_weight(FontWeight::BOLD)
+                                    .child(name.to_string()),
+                            )
+                            .child(
+                                div()
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded(px(10.))
+                                    .bg(t.element_hover)
+                                    .text_xs()
+                                    .text_color(t.text_muted)
+                                    .child(count.to_string()),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                ui::icon_button(
+                                    SharedString::from(format!("column-menu-{section:?}")),
+                                    "ellipsis-vertical",
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        let pos = click_point(window);
+                                        let mut menu = vec![
+                                            MenuItem::entry("Add Task", move |this, window, cx| {
+                                                this.open_modal(
+                                                    Modal::QuickAdd {
+                                                        project,
+                                                        section,
+                                                        parent: None,
+                                                    },
+                                                    window,
+                                                    cx,
+                                                )
+                                            })
+                                            .icon("plus", None),
+                                            MenuItem::entry("Add Section", move |this, window, cx| {
+                                                this.open_modal(Modal::NewSection { project }, window, cx)
+                                            })
+                                            .icon("list", None),
+                                        ];
+                                        menu.push(MenuItem::Separator);
+                                        menu.push(
+                                            MenuItem::entry("List View", |this, _, cx| {
+                                                this.toggle_board(cx)
+                                            })
+                                            .icon("list", None),
+                                        );
+                                        this.open_menu(pos, menu, cx);
+                                    },
+                                )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("column-scroll-{section:?}")))
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .overflow_y_scroll()
+                            .children(cards),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("column-add-{section:?}")))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .h(px(32.))
+                            .px(px(6.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .text_sm()
+                            .text_color(t.text_muted)
+                            .hover(|s| s.bg(t.element_hover).text_color(t.text))
+                            .child(icon("plus", px(14.), t.accent))
+                            .child("Add new")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_modal(
+                                    Modal::QuickAdd {
+                                        project,
+                                        section,
+                                        parent: None,
+                                    },
+                                    window,
+                                    cx,
+                                )
+                            })),
+                    ),
             )
             // Dropping anywhere on the column appends to it.
-            .drag_over::<DraggedTasks>(move |s, _, _, _| s.bg(accent.opacity(0.08)))
+            .drag_over::<DraggedTasks>(move |s, _, _, _| {
+                s.bg(accent.opacity(0.08)).border_color(accent.opacity(0.7))
+            })
             .on_drop(cx.listener(move |this, dragged: &DraggedTasks, _, cx| {
                 this.drop_move(dragged, project, section, None, cx)
             }))
@@ -432,15 +453,20 @@ impl Workspace {
         let first_label = labels.first().cloned();
         let more = labels.get(1).map(|(_, color)| (labels.len() - 1, *color));
         let notarized = self.notarized_mark(id).map(|m| m.look(t.text_muted));
+        let (team_comments, team_attachments, team_anchored) = self.team_task_counts(id);
+        let total_attachments = self.store.attachments_of(id).len() + team_attachments;
+        let has_footer_counts = team_comments > 0 || total_attachments > 0 || team_anchored > 0;
+        let sub_ratio = if sub_total > 0 {
+            (sub_done as f32 / sub_total as f32).clamp(0., 1.)
+        } else {
+            0.
+        };
 
         div()
             .id(SharedString::from(format!("card-{id}")))
             .flex()
-            .items_start()
-            .gap(px(10.))
+            .flex_col()
             .flex_shrink_0()
-            .px(px(12.))
-            .py(px(10.))
             .rounded(px(8.))
             .bg(if selected {
                 t.element_selected
@@ -455,90 +481,172 @@ impl Workspace {
             } else {
                 t.border_variant
             })
+            .overflow_hidden()
             .shadow_sm()
             .cursor_pointer()
             .hover(|s| s.border_color(t.border))
-            .child(div().pt(px(2.)).child(checkbox))
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .flex_1()
-                    .min_w_0()
+                    .items_start()
+                    .gap(px(10.))
+                    .px(px(12.))
+                    .py(px(10.))
+                    .child(div().pt(px(2.)).child(checkbox))
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(2.))
-                            .w_full()
+                            .gap(px(6.))
+                            .flex_1()
                             .min_w_0()
-                            .overflow_hidden()
                             .child(
                                 div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
                                     .w_full()
-                                    .text_sm()
-                                    .line_height(px(19.))
-                                    .when(item.checked, |d| {
-                                        d.text_color(t.text_muted).line_through()
-                                    })
-                                    .child(item.content.clone()),
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .text_sm()
+                                            .line_height(px(19.))
+                                            .when(item.checked, |d| {
+                                                d.text_color(t.text_muted).line_through()
+                                            })
+                                            .child(item.content.clone()),
+                                    )
+                                    .when(!item.description.is_empty(), |d| {
+                                        d.child(
+                                            div()
+                                                .w_full()
+                                                .text_xs()
+                                                .line_height(px(16.))
+                                                .text_color(t.text_muted)
+                                                .line_clamp(1)
+                                                .text_ellipsis()
+                                                .child(item.description.replace('\n', " ")),
+                                        )
+                                    }),
                             )
-                            .when(!item.description.is_empty(), |d| {
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .overflow_hidden()
+                                    // First, so a crowded card never hides it.
+                                    .when_some(notarized, |d, (text, color)| {
+                                        d.child(pill(text, color, color.opacity(0.14)).child(icon(
+                                            "stamp",
+                                            px(11.),
+                                            color,
+                                        )))
+                                    })
+                                    .children(self.team_chip(id, cx))
+                                    .children(date)
+                                    .when_some(first_label, |d, (name, color)| {
+                                        d.child(pill(name, color, color.opacity(0.14)))
+                                    })
+                                    .when_some(more, |d, (n, color)| {
+                                        d.child(pill(format!("+{n}"), color, color.opacity(0.14)))
+                                    })
+                                    .when(sub_total > 0, |d| {
+                                        d.child(
+                                            pill(
+                                                format!("{sub_done}/{sub_total}"),
+                                                t.text_muted,
+                                                t.element_hover,
+                                            )
+                                            .child(icon(
+                                                "circle-check",
+                                                px(11.),
+                                                t.text_muted,
+                                            )),
+                                        )
+                                    })
+                                    .when(item.pinned, |d| {
+                                        d.child(icon("pin", px(12.), filter_color("pinboard")))
+                                    }),
+                            )
+                            .when(has_footer_counts, |d| {
                                 d.child(
                                     div()
-                                        .w_full()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(10.))
+                                        .pt(px(2.))
                                         .text_xs()
-                                        .line_height(px(16.))
                                         .text_color(t.text_muted)
-                                        .line_clamp(1)
-                                        .text_ellipsis()
-                                        .child(item.description.replace('\n', " ")),
+                                        .when(team_comments > 0, |f| {
+                                            f.child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(3.))
+                                                    .child(icon(
+                                                        "message-square",
+                                                        px(11.),
+                                                        t.text_muted,
+                                                    ))
+                                                    .child(team_comments.to_string()),
+                                            )
+                                        })
+                                        .when(total_attachments > 0, |f| {
+                                            f.child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(3.))
+                                                    .child(icon(
+                                                        "paperclip",
+                                                        px(11.),
+                                                        t.text_muted,
+                                                    ))
+                                                    .child(total_attachments.to_string()),
+                                            )
+                                        })
+                                        .when(team_anchored > 0, |f| {
+                                            f.child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(3.))
+                                                    .text_color(crate::theme::notarized_color())
+                                                    .child(icon(
+                                                        "shield-check",
+                                                        px(11.),
+                                                        crate::theme::notarized_color(),
+                                                    ))
+                                                    .child("Anchored"),
+                                            )
+                                        }),
                                 )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_shrink_0()
-                            .items_center()
-                            .gap(px(6.))
-                            .overflow_hidden()
-                            // First, so a crowded card never hides it.
-                            .when_some(notarized, |d, (text, color)| {
-                                d.child(pill(text, color, color.opacity(0.14)).child(icon(
-                                    "stamp",
-                                    px(11.),
-                                    color,
-                                )))
-                            })
-                            .children(self.team_chip(id, cx))
-                            .children(date)
-                            .when_some(first_label, |d, (name, color)| {
-                                d.child(pill(name, color, color.opacity(0.14)))
-                            })
-                            .when_some(more, |d, (n, color)| {
-                                d.child(pill(format!("+{n}"), color, color.opacity(0.14)))
-                            })
-                            .when(sub_total > 0, |d| {
-                                d.child(
-                                    pill(
-                                        format!("{sub_done}/{sub_total}"),
-                                        t.text_muted,
-                                        t.element_hover,
-                                    )
-                                    .child(icon(
-                                        "circle-check",
-                                        px(11.),
-                                        t.text_muted,
-                                    )),
-                                )
-                            })
-                            .when(item.pinned, |d| {
-                                d.child(icon("pin", px(12.), filter_color("pinboard")))
                             }),
                     ),
             )
+            // Flowline live-synced hairline subtask progress bar.
+            .when(sub_total > 0, |d| {
+                d.child(
+                    div()
+                        .w_full()
+                        .h(px(2.5))
+                        .bg(t.border_variant)
+                        .child(
+                            div()
+                                .h_full()
+                                .w(gpui::relative(sub_ratio))
+                                .bg(if sub_done == sub_total {
+                                    t.accent
+                                } else {
+                                    t.text_muted.opacity(0.65)
+                                }),
+                        ),
+                )
+            })
             .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
                 // On the board a plain click opens the details panel.
                 if ev.modifiers().secondary() || ev.modifiers().shift {

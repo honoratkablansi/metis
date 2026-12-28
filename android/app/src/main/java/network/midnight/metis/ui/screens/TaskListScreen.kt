@@ -68,12 +68,18 @@ import network.midnight.metis.ui.ListPadding
 import network.midnight.metis.ui.MetisIcon
 import network.midnight.metis.ui.MetisViewModel
 import network.midnight.metis.ui.QuickAddContext
+import network.midnight.metis.ui.QuickCaptureDock
 import network.midnight.metis.ui.Routes
+import network.midnight.metis.ui.ScheduledSplitTimeline
+import network.midnight.metis.ui.SegmentedModeToggle
+import network.midnight.metis.ui.TodayAgendaContent
 import network.midnight.metis.ui.goTop
 import network.midnight.metis.ui.SwipeTaskRow
 import network.midnight.metis.ui.TaskCheckbox
 import network.midnight.metis.ui.theme.Metis
 import network.midnight.metis.ui.viewIcon
+import java.time.LocalDate
+import java.time.LocalTime
 import uniffi.metis_ffi.DayCount
 import uniffi.metis_ffi.ProjectRecord
 import uniffi.metis_ffi.TaskGroup
@@ -106,6 +112,9 @@ fun TaskListScreen(vm: MetisViewModel, nav: NavHostController, source: TaskSourc
     var groups by remember { mutableStateOf<List<TaskGroup>?>(null) }
     var project by remember { mutableStateOf<ProjectRecord?>(null) }
     var strip by remember { mutableStateOf<List<DayCount>>(emptyList()) }
+    var scheduledTasks by remember { mutableStateOf<List<TaskRecord>>(emptyList()) }
+    var selectedTodayDate by remember { mutableStateOf(Dates.today()) }
+    var scheduledMode by rememberSaveable { mutableStateOf(0) } // 0 = Timeline, 1 = List
     var menu by remember { mutableStateOf(false) }
     var editProject by remember { mutableStateOf(false) }
     var addSection by remember { mutableStateOf(false) }
@@ -135,9 +144,13 @@ fun TaskListScreen(vm: MetisViewModel, nav: NavHostController, source: TaskSourc
         }
         groups = result.first
         project = result.second
-        if (source is TaskSource.View && source.view == "scheduled") {
-            val start = Dates.today()
+        if (source is TaskSource.View && (source.view == "scheduled" || source.view == "today")) {
+            val start = Dates.today().minusDays(1)
             strip = vm.core { it.dueCounts(Dates.iso(start), 14) }
+            if (source.view == "today") {
+                val sched = vm.core { it.view("scheduled") }
+                scheduledTasks = sched.flatMap { it.tasks }
+            }
         }
     }
 
@@ -180,8 +193,16 @@ fun TaskListScreen(vm: MetisViewModel, nav: NavHostController, source: TaskSourc
                     }
                 },
                 actions = {
-                    if (topLevel) {
+                    if (topLevel && !(source is TaskSource.View && source.view == "today")) {
                         IconButton(onClick = { nav.navigate(Routes.SEARCH) }) { MetisIcon("search", "Search") }
+                    }
+                    if (source is TaskSource.View && source.view == "scheduled") {
+                        SegmentedModeToggle(
+                            options = listOf("Timeline", "List"),
+                            selectedIndex = scheduledMode,
+                            onSelect = { scheduledMode = it },
+                            modifier = Modifier.padding(end = 8.dp),
+                        )
                     }
                     if (source is TaskSource.Project && project != null) {
                         IconButton(onClick = { vm.mutate { it.setViewStyle(source.id, !isBoard) } }) {
@@ -244,55 +265,116 @@ fun TaskListScreen(vm: MetisViewModel, nav: NavHostController, source: TaskSourc
         },
     ) { padding ->
         val g = groups
-        Column(Modifier.padding(padding).fillMaxSize()) {
-            if (project != null && project!!.description.isNotBlank()) {
-                Text(
-                    project!!.description,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = colors.textMuted,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-                )
-            }
-            if (source is TaskSource.Project) {
-                val subs = shell.projects.filter { it.parentId == source.id }
-                subs.forEach { sp ->
-                    androidx.compose.foundation.layout.Row(
-                        Modifier.fillMaxWidth().clickable { nav.navigate(Routes.project(sp.id)) }.padding(horizontal = 16.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        if (sp.emoji.isNotEmpty()) Text(sp.emoji) else network.midnight.metis.ui.ColorDot(sp.color)
-                        Spacer(Modifier.width(12.dp))
-                        Text(sp.name, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
-                        if (sp.openCount > 0) Text("${sp.openCount}", color = colors.textMuted, style = MaterialTheme.typography.labelLarge)
+        val isTodayView = source is TaskSource.View && source.view == "today"
+        val isScheduledView = source is TaskSource.View && source.view == "scheduled"
+        val showBottomDock = isTodayView || source is TaskSource.Project
+        Box(Modifier.padding(padding).fillMaxSize()) {
+            Column(Modifier.fillMaxSize()) {
+                if (project != null && project!!.description.isNotBlank()) {
+                    Text(
+                        project!!.description,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.textMuted,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                    )
+                }
+                if (source is TaskSource.Project) {
+                    val subs = shell.projects.filter { it.parentId == source.id }
+                    subs.forEach { sp ->
+                        androidx.compose.foundation.layout.Row(
+                            Modifier.fillMaxWidth().clickable { nav.navigate(Routes.project(sp.id)) }.padding(horizontal = 16.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (sp.emoji.isNotEmpty()) Text(sp.emoji) else network.midnight.metis.ui.ColorDot(sp.color)
+                            Spacer(Modifier.width(12.dp))
+                            Text(sp.name, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
+                            if (sp.openCount > 0) Text("${sp.openCount}", color = colors.textMuted, style = MaterialTheme.typography.labelLarge)
+                        }
                     }
                 }
-            }
-            if (source is TaskSource.View && source.view == "scheduled" && strip.isNotEmpty()) {
-                WeekStrip(strip)
-            }
-            when {
-                g == null -> Unit
-                g.all { it.tasks.isEmpty() } && (source !is TaskSource.Project || g.size <= 1) -> {
-                    val (t, b) = when (source) {
-                        is TaskSource.View -> emptyText(source.view)
-                        is TaskSource.Project -> "No tasks yet" to "Add one with the + button."
-                        is TaskSource.Label -> "No open tasks with this label" to "Add the label to a task, or type @name in Quick Add."
-                    }
-                    EmptyState(if (source is TaskSource.View) viewIcon(source.view) else "list-checks", t, b)
+                if (isScheduledView && scheduledMode == 1 && strip.isNotEmpty()) {
+                    WeekStrip(strip)
                 }
-                // An empty "No section" column only takes room when there are sections.
-                isBoard && source is TaskSource.Project -> Board(vm, nav, source.id, g.filter { it.sectionId != null || it.tasks.isNotEmpty() || g.size == 1 }, clock)
-                source is TaskSource.Project || (source is TaskSource.View && source.view == "inbox") -> {
-                    val pid = (source as? TaskSource.Project)?.id ?: shell.inboxId
-                    ReorderableTaskList(vm, nav, pid, g, clock, collapsed.value, onCollapse = { id ->
+                val openTask = network.midnight.metis.ui.LocalOpenTask.current
+                when {
+                    g == null -> Unit
+                    isTodayView -> {
+                        val todayDate = Dates.today()
+                        val todayAll = g.flatMap { it.tasks }
+                        val overdue = todayAll.filter { it.overdue && !it.checked }
+                        val todayItems = todayAll.filter { !it.overdue }
+                        val dayItems = if (selectedTodayDate == todayDate) {
+                            todayItems
+                        } else {
+                            val targetIso = Dates.iso(selectedTodayDate)
+                            (todayAll + scheduledTasks).distinctBy { it.id }.filter { it.due == targetIso }
+                        }
+                        val countsMap = strip.mapNotNull { dc -> Dates.date(dc.date)?.let { it to dc.count } }.toMap()
+                        TodayAgendaContent(
+                            today = todayDate,
+                            selectedDate = selectedTodayDate,
+                            onSelectDate = { selectedTodayDate = it },
+                            dayCounts = countsMap,
+                            overdueTasks = overdue,
+                            dayTasks = dayItems,
+                            nowTime = LocalTime.now(),
+                            clock = clock,
+                            onToggle = { t -> vm.toggleChecked(t.id, !t.checked, t.content) },
+                            onOpen = { t -> openTask(t.id) },
+                        )
+                    }
+                    isScheduledView && scheduledMode == 0 -> {
+                        val flatTasks = g.flatMap { it.tasks }
+                        ScheduledSplitTimeline(
+                            today = Dates.today(),
+                            tasks = flatTasks,
+                            dayCounts = strip,
+                            onToggle = { t -> vm.toggleChecked(t.id, !t.checked, t.content) },
+                            onOpen = { t -> openTask(t.id) },
+                        )
+                    }
+                    g.all { it.tasks.isEmpty() } && (source !is TaskSource.Project || g.size <= 1) -> {
+                        val (t, b) = when (source) {
+                            is TaskSource.View -> emptyText(source.view)
+                            is TaskSource.Project -> "No tasks yet" to "Add one below."
+                            is TaskSource.Label -> "No open tasks with this label" to "Add the label to a task, or type @name in Quick Add."
+                        }
+                        EmptyState(if (source is TaskSource.View) viewIcon(source.view) else "list-checks", t, b)
+                    }
+                    // An empty "No section" column only takes room when there are sections.
+                    isBoard && source is TaskSource.Project -> Board(vm, nav, source.id, g.filter { it.sectionId != null || it.tasks.isNotEmpty() || g.size == 1 }, clock)
+                    source is TaskSource.Project || (source is TaskSource.View && source.view == "inbox") -> {
+                        val pid = (source as? TaskSource.Project)?.id ?: shell.inboxId
+                        ReorderableTaskList(vm, nav, pid, g, clock, collapsed.value, onCollapse = { id ->
+                            collapsed.value = if (id in collapsed.value) collapsed.value - id else collapsed.value + id
+                        }) { group -> SectionMenu(vm, pid, group) }
+                    }
+                    else -> TaskList(vm, nav, source, g, clock, collapsed.value, onCollapse = { id ->
                         collapsed.value = if (id in collapsed.value) collapsed.value - id else collapsed.value + id
-                    }) { group -> SectionMenu(vm, pid, group) }
+                    })
                 }
-                else -> TaskList(vm, nav, source, g, clock, collapsed.value, onCollapse = { id ->
-                    collapsed.value = if (id in collapsed.value) collapsed.value - id else collapsed.value + id
-                })
+            }
+            if (showBottomDock) {
+                QuickCaptureDock(
+                    placeholder = if (source is TaskSource.Project && project != null) {
+                        "Quick add to ${project!!.name}…"
+                    } else {
+                        "Quick add task…"
+                    },
+                    onQuickAdd = {
+                        vm.openQuickAdd(
+                            when (source) {
+                                is TaskSource.Project -> QuickAddContext(projectId = source.id)
+                                is TaskSource.View -> QuickAddContext(view = source.view)
+                                is TaskSource.Label -> QuickAddContext(labelId = source.id)
+                            },
+                        )
+                    },
+                    onSearch = { nav.navigate(Routes.SEARCH) },
+                    modifier = Modifier.align(Alignment.BottomCenter),
+                )
             }
         }
     }
@@ -477,20 +559,26 @@ private fun Board(vm: MetisViewModel, nav: NavHostController, projectId: Long, g
             Modifier
                 .fillMaxSize()
                 .clip(RoundedCornerShape(14.dp))
-                .background(if (hovering) colors.selected else androidx.compose.ui.graphics.Color.Transparent)
+                .background(if (hovering) colors.selected else colors.panel.copy(alpha = 0.55f))
+                .border(1.dp, colors.borderVariant, RoundedCornerShape(14.dp))
                 .dragAndDropTarget(
                     shouldStartDragAndDrop = { e -> e.mimeTypes().contains(android.content.ClipDescription.MIMETYPE_TEXT_PLAIN) },
                     target = dropTarget,
                 ),
         ) {
-            Row(Modifier.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.width(3.dp).height(18.dp).background(colors.text))
+            Box(Modifier.fillMaxWidth().height(2.dp).background(colors.accent.copy(alpha = 0.85f)))
+            Row(Modifier.padding(horizontal = 10.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.size(7.dp).clip(androidx.compose.foundation.shape.CircleShape).background(colors.accent))
                 Spacer(Modifier.width(8.dp))
                 Text(group.title.ifEmpty { "No section" }, style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold))
                 Spacer(Modifier.width(8.dp))
                 Text("${group.tasks.count { !it.checked }}", style = MaterialTheme.typography.labelMedium, color = colors.textMuted)
             }
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), contentPadding = ListPadding) {
+            LazyColumn(
+                modifier = Modifier.padding(horizontal = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                contentPadding = ListPadding,
+            ) {
                 items(group.tasks, key = { it.id }) { task ->
                     BoardCard(vm, nav, task, clock, groups, page)
                 }
@@ -581,6 +669,18 @@ private fun BoardCard(vm: MetisViewModel, nav: NavHostController, task: TaskReco
                         modifier = Modifier.clip(RoundedCornerShape(8.dp)).background(colors.tile).padding(horizontal = 8.dp, vertical = 3.dp),
                     )
                 }
+            }
+        }
+        if (task.subtaskCount > 0) {
+            val ratio = (task.subtaskDone.toFloat() / task.subtaskCount.toFloat()).coerceIn(0f, 1f)
+            Spacer(Modifier.height(8.dp))
+            Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp).height(2.5.dp).clip(RoundedCornerShape(2.dp)).background(colors.borderVariant)) {
+                Box(
+                    Modifier
+                        .fillMaxWidth(ratio)
+                        .height(2.5.dp)
+                        .background(if (task.subtaskDone == task.subtaskCount) colors.accent else colors.textMuted),
+                )
             }
         }
     }

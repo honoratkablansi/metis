@@ -2606,6 +2606,175 @@ impl Workspace {
         )
     }
 
+    /// Compact team stats for a task card / inspector tabs:
+    /// `(comment_count, encrypted_attachment_count, anchored_event_count)`.
+    pub fn team_task_counts(&self, item: Id) -> (usize, usize, usize) {
+        let Some((team, uuid)) = self.team_task_of(item) else {
+            return (0, 0, 0);
+        };
+        let Some(view) = self.teams.views.get(&team) else {
+            return (0, 0, 0);
+        };
+        let Some(task) = view.tasks.get(&uuid) else {
+            return (0, 0, 0);
+        };
+        let anchored = self.team_anchored(team);
+        let mut comments = 0usize;
+        let mut attachments = 0usize;
+        let mut anchored_n = 0usize;
+        for id in &task.thread {
+            if view.replaced.contains_key(id) {
+                continue;
+            }
+            if anchored.contains_key(id) {
+                anchored_n += 1;
+            }
+            match view.bodies.get(id) {
+                Some(Body::Comment { .. }) => comments += 1,
+                Some(Body::Attachment { .. }) => attachments += 1,
+                _ => {}
+            }
+        }
+        (comments, attachments, anchored_n)
+    }
+
+    /// Encrypted team attachments for the Attachments tab in `src/detail.rs`.
+    pub fn team_attachments_of(&self, item: Id) -> Vec<(Id, String, String, String, u64)> {
+        let Some((team, uuid)) = self.team_task_of(item) else {
+            return Vec::new();
+        };
+        let Some(view) = self.teams.views.get(&team) else {
+            return Vec::new();
+        };
+        let Some(task) = view.tasks.get(&uuid) else {
+            return Vec::new();
+        };
+        task.thread
+            .iter()
+            .filter(|id| !view.replaced.contains_key(*id))
+            .filter_map(|id| match view.bodies.get(id) {
+                Some(Body::Attachment {
+                    blob,
+                    sha256,
+                    name,
+                    size,
+                    ..
+                }) => Some((team, blob.clone(), sha256.clone(), name.clone(), *size)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Compact summary of a team project for the Two-State Right Inspector and
+    /// two-weight header micro-bar.
+    pub fn team_project_overview(&self, project: Id) -> Option<TeamProjectOverview> {
+        let row = self.store.team_of_project(project).ok().flatten()?;
+        let view = self.teams.views.get(&row.id);
+        let leads = view
+            .map(|v| v.people.values().filter(|p| p.role == Role::Lead).count())
+            .unwrap_or(1);
+        let members = view.map(|v| v.people.len()).unwrap_or(1);
+        let join_requests = self
+            .teams
+            .join_requests
+            .get(&row.id)
+            .map(Vec::len)
+            .unwrap_or(0);
+        let chain = self.teams.chain.get(&row.id);
+        let pending_proposals = chain
+            .map(|c| {
+                c.approvals
+                    .keys()
+                    .filter(|h| !c.adopted.contains(*h))
+                    .count()
+            })
+            .unwrap_or(0);
+        let epoch = chain.map(|c| c.epoch + 1).unwrap_or(1);
+        let anchored_count = self.team_anchored(row.id).len();
+        let unanchored_count = view
+            .map(|v| {
+                v.feed
+                    .iter()
+                    .filter(|f| f.kind != "anchor.receipts")
+                    .count()
+                    .saturating_sub(anchored_count)
+            })
+            .unwrap_or(0);
+        let on_chain = !row.contract_address.is_empty();
+        let anonymous = self.team_is_anonymous(row.id);
+        let mut blocked_items: Vec<(Id, String, Option<String>)> = Vec::new();
+        if let Some(v) = view {
+            for (uuid, t) in &v.tasks {
+                if !t.removed
+                    && t.status == Some(TaskStatus::Blocked)
+                    && let Ok(Some(item_id)) = self.store.item_by_team_uuid(uuid)
+                {
+                    blocked_items.push((item_id, t.def.title.clone(), t.status_reason.clone()));
+                }
+            }
+        }
+        Some(TeamProjectOverview {
+            team_id: row.id,
+            team_name: row.name,
+            leads,
+            members,
+            join_requests,
+            pending_proposals,
+            epoch,
+            on_chain,
+            anonymous,
+            anchored_count,
+            unanchored_count,
+            blocked_items,
+            sync_error: self.teams.errors.get(&row.id).cloned(),
+        })
+    }
+
+    /// Active member initials for the sidebar presence strip (`Flowline`).
+    pub fn team_sidebar_members(&self) -> Vec<(String, String, bool)> {
+        let me = self.teams.identity.as_ref().map(|i| i.id);
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        // Prioritize members from the currently viewed team project if any.
+        let mut team_ids: Vec<Id> = Vec::new();
+        if let View::Project(pid) = self.view
+            && let Ok(Some(row)) = self.store.team_of_project(pid)
+        {
+            team_ids.push(row.id);
+        }
+        if let Ok(all) = self.store.teams() {
+            for t in all {
+                if !team_ids.contains(&t.id) {
+                    team_ids.push(t.id);
+                }
+            }
+        }
+        for tid in team_ids {
+            if let Some(view) = self.teams.views.get(&tid) {
+                for id in view.people.keys() {
+                    if !seen.insert(*id) {
+                        continue;
+                    }
+                    let name = view.name_of(id);
+                    let initials = initials_of(&name);
+                    out.push((initials, name, Some(*id) == me));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn team_save_attachment_from_detail(
+        &mut self,
+        team: Id,
+        blob: String,
+        sha: String,
+        name: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.team_save_attachment(team, blob, sha, name, cx);
+    }
+
     /// A small pill on list rows and board cards: who's doing a team task,
     /// and its status (blocked in red).
     pub fn team_chip(&self, item: Id, cx: &gpui::App) -> Option<AnyElement> {
@@ -2852,6 +3021,40 @@ impl Workspace {
                 .into_any_element(),
         )
     }
+}
+
+pub struct TeamProjectOverview {
+    pub team_id: Id,
+    pub team_name: String,
+    pub leads: usize,
+    pub members: usize,
+    pub join_requests: usize,
+    pub pending_proposals: usize,
+    pub epoch: u64,
+    pub on_chain: bool,
+    pub anonymous: bool,
+    pub anchored_count: usize,
+    pub unanchored_count: usize,
+    pub blocked_items: Vec<(Id, String, Option<String>)>,
+    pub sync_error: Option<String>,
+}
+
+fn initials_of(name: &str) -> String {
+    let parts: Vec<&str> = name.split_whitespace().collect();
+    match parts.as_slice() {
+        [] => "?".into(),
+        [one] => one.chars().take(2).collect::<String>().to_uppercase(),
+        [a, b, ..] => format!(
+            "{}{}",
+            a.chars().next().unwrap_or('?'),
+            b.chars().next().unwrap_or('?')
+        )
+        .to_uppercase(),
+    }
+}
+
+pub fn human_bytes(n: u64) -> String {
+    human_size(n)
 }
 
 fn human_size(n: u64) -> String {

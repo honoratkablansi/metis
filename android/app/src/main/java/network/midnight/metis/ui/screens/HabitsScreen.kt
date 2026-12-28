@@ -60,9 +60,12 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.unit.dp
 import network.midnight.metis.ui.Dates
 import network.midnight.metis.ui.EmptyState
+import network.midnight.metis.ui.HabitDotMatrixCard
+import network.midnight.metis.ui.HabitsSplitTimeline
 import network.midnight.metis.ui.ListPadding
 import network.midnight.metis.ui.MetisIcon
 import network.midnight.metis.ui.MetisViewModel
+import network.midnight.metis.ui.SegmentedModeToggle
 import network.midnight.metis.ui.theme.Metis
 import uniffi.metis_ffi.HabitDraftRecord
 import uniffi.metis_ffi.HabitRow
@@ -74,16 +77,29 @@ fun HabitsScreen(vm: MetisViewModel) {
     val colors = Metis.colors
     val rev by vm.revision.collectAsState()
     var offset by rememberSaveable { mutableIntStateOf(0) }
+    var viewMode by rememberSaveable { mutableIntStateOf(0) } // 0 = Cards (dot-matrix), 1 = 5-day Timeline
     var week by remember { mutableStateOf<HabitWeek?>(null) }
+    var historyByHabit by remember { mutableStateOf<Map<Long, List<List<Boolean>>>>(emptyMap()) }
     var editing by remember { mutableStateOf<Pair<Long?, HabitDraftRecord>?>(null) }
 
     var sealing by remember { mutableStateOf(false) }
     var seal by remember { mutableStateOf<uniffi.metis_ffi.NotarizationRecord?>(null) }
     val job by network.midnight.metis.midnight.NotarizeService.job.collectAsState()
     LaunchedEffect(rev, offset, job) {
-        week = vm.core { it.habitWeek(offset) }
+        val currentWeek = vm.core { it.habitWeek(offset) }
+        week = currentWeek
+        val pastWeeks = vm.core { c ->
+            (-3..0).map { delta -> if (delta == 0) currentWeek else c.habitWeek(offset + delta) }
+        }
+        val byHabit = mutableMapOf<Long, List<List<Boolean>>>()
+        currentWeek.habits.forEach { h ->
+            byHabit[h.id] = pastWeeks.map { pw ->
+                pw.habits.firstOrNull { it.id == h.id }?.checks ?: List(7) { false }
+            }
+        }
+        historyByHabit = byHabit
         sealing = uniffi.metis_ffi.midnightAvailable() && vm.core { it.midnightSettings().enabled }
-        seal = week?.let { w -> vm.core { it.habitWeekSeal(w.start) } }
+        seal = vm.core { it.habitWeekSeal(currentWeek.start) }
     }
 
     Scaffold(
@@ -100,6 +116,11 @@ fun HabitsScreen(vm: MetisViewModel) {
                 },
                 actions = {
                     val ctx = androidx.compose.ui.platform.LocalContext.current
+                    SegmentedModeToggle(
+                        options = listOf("Cards", "Timeline"),
+                        selectedIndex = viewMode,
+                        onSelect = { viewMode = it },
+                    )
                     week?.let { w ->
                         if (sealing) {
                             TextButton(onClick = {
@@ -107,10 +128,8 @@ fun HabitsScreen(vm: MetisViewModel) {
                             }) { Text(if (seal == null) "Seal" else "Sealed") }
                         }
                     }
-                    TextButton(onClick = { editing = null to HabitDraftRecord("", "", "green", 7, null) }) {
-                        Icon(Icons.Filled.Add, null, Modifier.size(18.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Add")
+                    IconButton(onClick = { editing = null to HabitDraftRecord("", "", "green", 7, null) }) {
+                        Icon(Icons.Filled.Add, "Add habit")
                     }
                 },
             )
@@ -135,18 +154,31 @@ fun HabitsScreen(vm: MetisViewModel) {
                 EmptyState("target", "No habits yet", "Add a habit and a weekly target, then tick the days you do it.")
                 return@Column
             }
-            val groups = w.habits.groupBy { it.projectName }
-            LazyColumn(contentPadding = ListPadding) {
-                groups.forEach { (project, habits) ->
-                    item(key = "h-$project") {
-                        Row(Modifier.padding(start = 16.dp, top = 16.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Box(Modifier.size(6.dp).clip(CircleShape).background(colors.text))
-                            Spacer(Modifier.width(8.dp))
-                            Text(project ?: "No Project", style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold))
+            if (viewMode == 1) {
+                HabitsSplitTimeline(
+                    week = w,
+                    onToggleDay = { hid, day -> vm.mutate { it.toggleHabitDay(hid, day) } },
+                )
+            } else {
+                val groups = w.habits.groupBy { it.projectName }
+                LazyColumn(contentPadding = ListPadding) {
+                    groups.forEach { (project, habits) ->
+                        item(key = "h-$project") {
+                            Row(Modifier.padding(start = 16.dp, top = 16.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Box(Modifier.size(6.dp).clip(CircleShape).background(colors.text))
+                                Spacer(Modifier.width(8.dp))
+                                Text(project ?: "No Project", style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold))
+                            }
                         }
-                    }
-                    items(habits, key = { it.id }) { h ->
-                        HabitCard(vm, w, h, onEdit = { editing = h.id to HabitDraftRecord(h.name, h.emoji, h.color, h.weeklyTarget, h.projectId) })
+                        items(habits, key = { it.id }) { h ->
+                            HabitCard(
+                                vm = vm,
+                                week = w,
+                                h = h,
+                                historyWeeks = historyByHabit[h.id].orEmpty(),
+                                onEdit = { editing = h.id to HabitDraftRecord(h.name, h.emoji, h.color, h.weeklyTarget, h.projectId) },
+                            )
+                        }
                     }
                 }
             }
@@ -159,7 +191,13 @@ fun HabitsScreen(vm: MetisViewModel) {
 }
 
 @Composable
-private fun HabitCard(vm: MetisViewModel, week: HabitWeek, h: HabitRow, onEdit: () -> Unit) {
+private fun HabitCard(
+    vm: MetisViewModel,
+    week: HabitWeek,
+    h: HabitRow,
+    historyWeeks: List<List<Boolean>>,
+    onEdit: () -> Unit,
+) {
     val colors = Metis.colors
     var menu by remember { mutableStateOf(false) }
     var inTeam by remember { mutableStateOf(false) }
@@ -170,34 +208,12 @@ private fun HabitCard(vm: MetisViewModel, week: HabitWeek, h: HabitRow, onEdit: 
         canStake = uniffi.metis_ffi.midnightAvailable() && vm.core { it.midnightSettings().enabled && it.stakeContract() != null }
     }
     if (staking) StakeDialog(vm, h.id, h.name, week.start, onDismiss = { staking = false })
-    Column(
-        Modifier
-            .padding(horizontal = 16.dp, vertical = 4.dp)
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(colors.elevated)
-            .border(1.dp, colors.borderVariant, RoundedCornerShape(14.dp))
-            .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 12.dp),
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            if (h.emoji.isNotEmpty()) {
-                Text(h.emoji, style = MaterialTheme.typography.titleLarge)
-                Spacer(Modifier.width(10.dp))
-            }
-            Column(Modifier.weight(1f)) {
-                Text(h.name, style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium))
-                Text(if (h.weeklyTarget >= 7) "Every day" else "${h.weeklyTarget}× a week", style = MaterialTheme.typography.labelMedium, color = colors.textMuted)
-            }
-            Text(
-                "${h.count}/${h.weeklyTarget}" + if (h.met) " ✓" else "",
-                style = MaterialTheme.typography.titleSmall,
-                color = if (h.met) colors.text else colors.textMuted,
-            )
-            if (h.streak > 0) {
-                Spacer(Modifier.width(10.dp))
-                MetisIcon("flame", null, size = 14.dp, tint = colors.textMuted)
-                Text(" ${h.streak} wk", style = MaterialTheme.typography.labelLarge, color = colors.textMuted)
-            }
+    HabitDotMatrixCard(
+        week = week,
+        h = h,
+        historyWeeks = historyWeeks,
+        onToggleDay = { day -> vm.mutate { it.toggleHabitDay(h.id, day) } },
+        trailingMenu = {
             Box {
                 IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreVert, "Habit menu", tint = colors.textMuted) }
                 DropdownMenu(menu, onDismissRequest = { menu = false }) {
@@ -222,42 +238,8 @@ private fun HabitCard(vm: MetisViewModel, week: HabitWeek, h: HabitRow, onEdit: 
                     })
                 }
             }
-        }
-        Row(Modifier.fillMaxWidth().padding(top = 8.dp, end = 8.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-            week.days.forEachIndexed { i, day ->
-                val d = Dates.date(day)!!
-                val checked = h.checks.getOrElse(i) { false }
-                val future = day > week.today
-                val isToday = day == week.today
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(d.dayOfWeek.name.take(1), style = MaterialTheme.typography.labelSmall, color = colors.textMuted)
-                    Spacer(Modifier.size(4.dp))
-                    Box(
-                        Modifier
-                            .size(34.dp)
-                            .clip(CircleShape)
-                            .background(if (checked) colors.text else colors.elevated)
-                            .border(
-                                if (isToday) 2.dp else 1.5.dp,
-                                when {
-                                    isToday -> colors.text
-                                    future -> colors.textMuted.copy(alpha = 0.25f)
-                                    else -> colors.textMuted.copy(alpha = 0.55f)
-                                },
-                                CircleShape,
-                            )
-                            .clickable(enabled = !future) {
-                                vm.mutate { it.toggleHabitDay(h.id, day) }
-                            }
-                            .semantics { contentDescription = "${h.name}, ${d.dayOfWeek.name.lowercase()}: ${if (checked) "done" else "not done"}" },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        if (checked) Icon(Icons.Filled.Check, null, Modifier.size(18.dp), tint = colors.background)
-                    }
-                }
-            }
-        }
-    }
+        },
+    )
 }
 
 @Composable
