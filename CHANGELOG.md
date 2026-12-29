@@ -7,6 +7,25 @@ here fails the release. See "Releases" in the README.
 
 ## Unreleased
 
+## v0.0.22-rc.1
+
+- **Desktop GPUI UI refresh (`feat/design-inspiration`).** Added a tabbed lower
+  section (`Sub-tasks` | `Thread` | `Files` | `Proof`) to the sliding Task
+  Details panel, a Two-State Right Inspector showing a Project & Trust Overview
+  when no task is selected, dot-matrix KPI cards and completion charts in
+  Productivity, 6-week dot trails and an 8-week consistency heatmap in Habits,
+  a side-by-side Backlog + 4-Day Focus Scheduled planner, hairline column
+  accents and card subtask progress bars on Board view, two-weight view
+  headers, and inline status-bar `Undo` feedback.
+- **Android Compose UI refresh.** Added a thumb-height Quick Capture + Search
+  dock on `Today` and `Project` screens, a 7-day interactive date strip with a
+  live current-time hairline and `NEXT` badge on `Today`, a mobile split 5-day
+  timeline mode for `Scheduled` and `Habits`, and 4-week dot-matrix habit
+  consistency cards.
+- **Release workflow pre-release support.** Automatically marks SemVer
+  pre-release tags containing `-` (such as `v0.0.22-rc.1`) as GitHub
+  pre-releases so `/releases/latest` stays on stable releases.
+
 ## v0.0.21
 
 - **Versioning reset.** Set the Metis desktop and Rust workspace version to
