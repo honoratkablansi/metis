@@ -3,8 +3,18 @@ name: Release
 on:
   push:
     tags: ["v*"]
-  # Manual runs build both platforms without publishing a release.
+  # Manual runs build all platforms without publishing a release unless
+  # `publish_prerelease` is enabled.
   workflow_dispatch:
+    inputs:
+      publish_prerelease:
+        description: "Publish artifacts as a GitHub pre-release"
+        type: boolean
+        default: false
+      prerelease_tag:
+        description: "Pre-release tag (optional; defaults to preview-<branch>-<sha>)"
+        type: string
+        default: ""
 
 permissions:
   contents: write
@@ -170,24 +180,31 @@ jobs:
           path: dist/*
 
   # The release description is the tag's section of CHANGELOG.md ("## v0.1.6"
-  # up to the next "## "). A tag without one fails here, before the builds
-  # are published.
+  # up to the next "## "). A v* tag without one fails here, before the builds
+  # are published. Manual pre-release dispatches generate short preview notes.
   notes:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_prerelease == true)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Extract release notes from CHANGELOG.md
+      - name: Extract release notes
         run: |
-          awk -v tag="## ${GITHUB_REF_NAME}" '
-            $0 == tag { found = 1; next }
-            found && /^## / { exit }
-            found { print }
-          ' CHANGELOG.md > release-notes.md
-          if ! grep -q '[^[:space:]]' release-notes.md; then
-            echo "::error file=CHANGELOG.md::No '## ${GITHUB_REF_NAME}' section. Add one describing this release's features."
-            exit 1
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            awk -v tag="## ${GITHUB_REF_NAME}" '
+              $0 == tag { found = 1; next }
+              found && /^## / { exit }
+              found { print }
+            ' CHANGELOG.md > release-notes.md
+            if ! grep -q '[^[:space:]]' release-notes.md; then
+              echo "::error file=CHANGELOG.md::No '## ${GITHUB_REF_NAME}' section. Add one describing this release's features."
+              exit 1
+            fi
+          else
+            printf '%s\n\n%s\n' \
+              "Pre-release preview build from branch \`${GITHUB_REF_NAME}\` (\`${GITHUB_SHA::7}\`)." \
+              "> This is a pre-release build for testing and does not replace the latest stable release." \
+              > release-notes.md
           fi
           cat release-notes.md
 
@@ -197,7 +214,7 @@ jobs:
           path: release-notes.md
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_prerelease == true)
     needs: [build, notes, android]
     runs-on: ubuntu-latest
     steps:
@@ -226,13 +243,31 @@ jobs:
           } >> release-notes.md
 
       # The CHANGELOG section comes first; GitHub appends the generated
-      # "Full Changelog" link.
+      # "Full Changelog" link. Any SemVer pre-release tag containing "-"
+      # (e.g. v0.0.22-rc.1) or manual publish_prerelease dispatch is marked
+      # as a GitHub pre-release so /releases/latest stays on stable releases.
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
+          PRERELEASE_TAG: ${{ inputs.prerelease_tag }}
         run: |
-          gh release create "${{ github.ref_name }}" dist/* \
-            --repo "${{ github.repository }}" \
-            --title "Metis ${{ github.ref_name }}" \
+          FLAGS=()
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            TITLE="Metis ${TAG}"
+            if [[ "${TAG}" == *-* ]]; then
+              FLAGS+=(--prerelease)
+            fi
+          else
+            SAFE_BRANCH="${GITHUB_REF_NAME//\//-}"
+            TAG="${PRERELEASE_TAG:-preview-${SAFE_BRANCH}-${GITHUB_SHA::7}}"
+            TITLE="Metis ${TAG} (Pre-release)"
+            FLAGS+=(--prerelease --target "${GITHUB_SHA}")
+          fi
+
+          gh release create "${TAG}" dist/* \
+            "${FLAGS[@]}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "${TITLE}" \
             --notes-file release-notes.md \
             --generate-notes
