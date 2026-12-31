@@ -13,6 +13,7 @@
 pub mod cli;
 pub mod db;
 pub mod markdown;
+pub mod native_git;
 pub mod schedule;
 pub mod transport;
 
@@ -69,14 +70,32 @@ pub struct SyncReport {
     pub push: Option<PushReport>,
 }
 
-/// Build the default HTTP transport for `source`, loading its token from the
-/// OS keyring / Android vault if `keyring_ref` is set.
-pub fn transport_for_source(source: &GitSource) -> Result<ForgeHttpTransport> {
-    let token = match source.keyring_ref.as_deref() {
+/// Build the appropriate [`GitTransport`] for `source`, automatically picking
+/// [`native_git::NativeGitTransport`] for SSH / `file://` / Duskforge remotes
+/// and [`ForgeHttpTransport`] for GitHub / GitLab / Forgejo / Raw HTTPS.
+pub fn transport_for_source(source: &GitSource) -> Result<Box<dyn GitTransport>> {
+    let secret = match source.keyring_ref.as_deref() {
         Some(acc) => transport::load_token(acc)?,
         None => None,
     };
-    ForgeHttpTransport::from_source(source, token)
+    let resolved = transport::resolve_provider(&source.repo_url, source.provider)?;
+    match resolved {
+        transport::ResolvedProvider::NativeGit {
+            remote_url,
+            is_duskforge,
+        } => Ok(Box::new(native_git::NativeGitTransport::new(
+            source.id,
+            remote_url,
+            source.branch.clone(),
+            secret,
+            is_duskforge,
+        ))),
+        other => Ok(Box::new(ForgeHttpTransport::new(
+            other,
+            source.branch.clone(),
+            secret,
+        ))),
+    }
 }
 
 /// Compute the Metis section name for a parsed remote section under `link`,

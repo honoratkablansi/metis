@@ -411,7 +411,7 @@ fn run_pull(store: &mut Store, args: &[String]) -> Result<String> {
             continue;
         };
         let tr = transport_for_source(&src)?;
-        let rep = pull_link(store, &src, &link, &tr, dry_run)?;
+        let rep = pull_link(store, &src, &link, tr.as_ref(), dry_run)?;
         out.push_str(&format_pull_report(store, link.project_id, &rep));
     }
     Ok(out)
@@ -434,7 +434,7 @@ fn run_push(store: &mut Store, args: &[String]) -> Result<String> {
     let src = db::get_source(&store.conn, link.source_id)?
         .ok_or_else(|| anyhow!("git source {} not found", link.source_id))?;
     let tr = transport_for_source(&src)?;
-    let rep = push_project(store, project_id, &tr, msg, dry_run)?;
+    let rep = push_project(store, project_id, tr.as_ref(), msg, dry_run)?;
     Ok(format_push_report(store, project_id, &rep))
 }
 
@@ -476,9 +476,7 @@ fn run_sync(store: &mut Store, args: &[String], global_default: SyncSchedule) ->
 
     let mut out = String::new();
     for pid in project_ids {
-        let rep = sync_project_with(store, pid, dry_run, |src| {
-            Ok(Box::new(transport_for_source(src)?))
-        })?;
+        let rep = sync_project_with(store, pid, dry_run, transport_for_source)?;
         for pr in &rep.pulls {
             out.push_str(&format_pull_report(store, pid, pr));
         }

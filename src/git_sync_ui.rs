@@ -244,7 +244,7 @@ impl Workspace {
                             continue;
                         }
                         match git_sync::transport_for_source(&src)
-                            .and_then(|tr| git_sync::pull_link(&mut bg_store, &src, link, &tr, false))
+                            .and_then(|tr| git_sync::pull_link(&mut bg_store, &src, link, tr.as_ref(), false))
                         {
                             Ok(rep) => {
                                 pulled_new += rep.added;
@@ -268,7 +268,7 @@ impl Workspace {
                     && src.enabled
                 {
                     match git_sync::transport_for_source(&src).and_then(|tr| {
-                        git_sync::push_link(&mut bg_store, &src, push_l, &tr, None, false)
+                        git_sync::push_link(&mut bg_store, &src, push_l, tr.as_ref(), None, false)
                     }) {
                         Ok(rep) => {
                             pushed_changes += rep.updated + rep.added + rep.deleted;

@@ -211,9 +211,25 @@ pub enum ResolvedProvider {
     Raw {
         url: String,
     },
+    NativeGit {
+        remote_url: String,
+        is_duskforge: bool,
+    },
 }
 
-/// Resolve a repository URL + provider hint into concrete API coordinates.
+/// Whether `url` uses SCP-style SSH syntax (`git@host:owner/repo.git`).
+fn is_scp_ssh_url(url: &str) -> bool {
+    if url.contains("://") {
+        return false;
+    }
+    if let Some((left, right)) = url.split_once(':') {
+        !left.is_empty() && !left.contains('/') && !right.is_empty()
+    } else {
+        false
+    }
+}
+
+/// Resolve a repository URL + provider hint into concrete API/transport coordinates.
 pub fn resolve_provider(repo_url: &str, provider: Provider) -> Result<ResolvedProvider> {
     let url = repo_url.trim().trim_end_matches('/');
     if matches!(provider, Provider::Raw) {
@@ -221,12 +237,40 @@ pub fn resolve_provider(repo_url: &str, provider: Provider) -> Result<ResolvedPr
             url: url.to_string(),
         });
     }
+    if matches!(provider, Provider::Git) {
+        return Ok(ResolvedProvider::NativeGit {
+            remote_url: url.to_string(),
+            is_duskforge: false,
+        });
+    }
+    if matches!(provider, Provider::Duskforge) {
+        return Ok(ResolvedProvider::NativeGit {
+            remote_url: url.to_string(),
+            is_duskforge: true,
+        });
+    }
 
-    let (scheme, rest) = url
-        .split_once("://")
-        .ok_or_else(|| anyhow!("repository URL must start with https:// or http://: “{url}”"))?;
+    // Auto-detect SSH, local file://, and Duskforge remotes.
+    if url.starts_with("dusk://") || url.to_ascii_lowercase().contains("duskforge") {
+        return Ok(ResolvedProvider::NativeGit {
+            remote_url: url.to_string(),
+            is_duskforge: true,
+        });
+    }
+    if is_scp_ssh_url(url) || url.starts_with("ssh://") || url.starts_with("file://") {
+        return Ok(ResolvedProvider::NativeGit {
+            remote_url: url.to_string(),
+            is_duskforge: false,
+        });
+    }
+
+    let (scheme, rest) = url.split_once("://").ok_or_else(|| {
+        anyhow!(
+            "repository URL must use https://, ssh://, git@host:owner/repo.git, dusk://, or file://: “{url}”"
+        )
+    })?;
     if scheme != "https" && scheme != "http" {
-        bail!("unsupported URL scheme “{scheme}” (use https:// or http://)");
+        bail!("unsupported URL scheme “{scheme}”");
     }
     let (host, path_raw) = rest
         .split_once('/')
@@ -248,9 +292,11 @@ pub fn resolve_provider(repo_url: &str, provider: Provider) -> Result<ResolvedPr
                 || host_lower.contains("forgejo")
             {
                 Provider::Forgejo
+            } else if url.ends_with(".git") {
+                Provider::Git
             } else {
                 bail!(
-                    "could not auto-detect git forge for host “{host}”; pass --provider github|gitlab|forgejo|raw"
+                    "could not auto-detect git forge for host “{host}”; pass --provider github|gitlab|forgejo|git|duskforge|raw"
                 );
             }
         }
@@ -260,6 +306,14 @@ pub fn resolve_provider(repo_url: &str, provider: Provider) -> Result<ResolvedPr
     match effective {
         Provider::Raw => Ok(ResolvedProvider::Raw {
             url: url.to_string(),
+        }),
+        Provider::Git => Ok(ResolvedProvider::NativeGit {
+            remote_url: url.to_string(),
+            is_duskforge: false,
+        }),
+        Provider::Duskforge => Ok(ResolvedProvider::NativeGit {
+            remote_url: url.to_string(),
+            is_duskforge: true,
         }),
         Provider::Github => {
             let (owner, repo) = split_owner_repo(clean_path, url)?;
@@ -381,8 +435,8 @@ impl GitTransport for ForgeHttpTransport {
         }
         let agent = http_agent();
         let all_paths: Vec<String> = match &self.provider {
-            ResolvedProvider::Raw { .. } => {
-                bail!("glob patterns (“{clean}”) require a Git forge repository, not a raw HTTPS URL");
+            ResolvedProvider::Raw { .. } | ResolvedProvider::NativeGit { .. } => {
+                bail!("glob listing via ForgeHttpTransport requires an HTTP forge provider");
             }
             ResolvedProvider::Github {
                 api_base,
@@ -493,6 +547,9 @@ impl GitTransport for ForgeHttpTransport {
         let clean_rel = rel_path.trim_start_matches('/');
 
         match &self.provider {
+            ResolvedProvider::NativeGit { .. } => {
+                bail!("native Git/SSH/Duskforge sources must use NativeGitTransport");
+            }
             ResolvedProvider::Raw { url } => {
                 let mut req = agent.get(url).header("User-Agent", "metis");
                 if let Some(tag) = etag {
@@ -713,8 +770,8 @@ impl GitTransport for ForgeHttpTransport {
         })?;
 
         match &self.provider {
-            ResolvedProvider::Raw { .. } => {
-                bail!("raw HTTPS sources are read-only and cannot be pushed to");
+            ResolvedProvider::Raw { .. } | ResolvedProvider::NativeGit { .. } => {
+                bail!("cannot push to this source via ForgeHttpTransport");
             }
 
             ResolvedProvider::Github {
@@ -913,6 +970,20 @@ mod tests {
             .unwrap(),
             ResolvedProvider::Raw {
                 url: "https://raw.githubusercontent.com/a/b/main/TODO.md".into(),
+            }
+        );
+        assert_eq!(
+            resolve_provider("git@github.com:honoratkablansi/metis.git", Provider::Auto).unwrap(),
+            ResolvedProvider::NativeGit {
+                remote_url: "git@github.com:honoratkablansi/metis.git".into(),
+                is_duskforge: false,
+            }
+        );
+        assert_eq!(
+            resolve_provider("ssh://git@duskforge.local/team/app.git", Provider::Auto).unwrap(),
+            ResolvedProvider::NativeGit {
+                remote_url: "ssh://git@duskforge.local/team/app.git".into(),
+                is_duskforge: true,
             }
         );
     }

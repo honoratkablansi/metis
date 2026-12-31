@@ -24,6 +24,12 @@ pub enum Provider {
     Gitlab,
     Forgejo,
     Raw,
+    /// Arbitrary native Git remote over SSH (`git@host:org/repo.git`, `ssh://`),
+    /// self-hosted Smart HTTP, or local `file://` bare repository (G5).
+    Git,
+    /// Duskforge Git forge (`dusk://`, SSH, or HTTPS) with Duskforge defaults
+    /// and future Midnight `RepoAnchor` verification (G5).
+    Duskforge,
 }
 
 impl Provider {
@@ -34,6 +40,8 @@ impl Provider {
             Self::Gitlab => "gitlab",
             Self::Forgejo => "forgejo",
             Self::Raw => "raw",
+            Self::Git => "git",
+            Self::Duskforge => "duskforge",
         }
     }
 
@@ -44,7 +52,11 @@ impl Provider {
             "gitlab" => Ok(Self::Gitlab),
             "forgejo" | "gitea" | "codeberg" => Ok(Self::Forgejo),
             "raw" => Ok(Self::Raw),
-            other => bail!("unknown git provider “{other}” (expected auto|github|gitlab|forgejo|raw)"),
+            "git" | "ssh" => Ok(Self::Git),
+            "duskforge" | "dusk" => Ok(Self::Duskforge),
+            other => bail!(
+                "unknown git provider “{other}” (expected auto|github|gitlab|forgejo|raw|git|duskforge)"
+            ),
         }
     }
 }

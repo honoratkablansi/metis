@@ -299,7 +299,7 @@ impl MetisCore {
                     continue;
                 }
                 match git_sync::transport_for_source(&src)
-                    .and_then(|tr| git_sync::pull_link(&mut g.store, &src, link, &tr, false))
+                    .and_then(|tr| git_sync::pull_link(&mut g.store, &src, link, tr.as_ref(), false))
                 {
                     Ok(rep) => {
                         summary.pulled_new += rep.added as i32;
@@ -323,7 +323,7 @@ impl MetisCore {
             && src.enabled
         {
             match git_sync::transport_for_source(&src)
-                .and_then(|tr| git_sync::push_link(&mut g.store, &src, push_l, &tr, None, false))
+                .and_then(|tr| git_sync::push_link(&mut g.store, &src, push_l, tr.as_ref(), None, false))
             {
                 Ok(rep) => {
                     summary.pushed_changes += (rep.updated + rep.added + rep.deleted) as i32;
