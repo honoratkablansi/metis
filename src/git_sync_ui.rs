@@ -24,7 +24,7 @@ use crate::git_sync::{self, db, transport};
 use crate::preferences::anchored_combo;
 use crate::settings::Settings;
 use crate::store::{Id, Store, now};
-use crate::ui::{MenuItem, group, icon, pref_row, theme};
+use crate::ui::{MenuItem, group, icon, pref_row, switch, theme};
 use crate::workspace::{Modal, PrefPage, View, Workspace};
 
 /// Startup grace delay before the first automatic schedule check (lets Metis
@@ -51,10 +51,23 @@ pub struct GitSyncInputs {
     pub token: Entity<InputState>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DraftLinkTarget {
+    #[default]
+    None,
+    NewProject,
+    Existing(Id),
+}
+
 pub struct GitSyncUi {
     pub busy: bool,
-    pub draft_schedule: SyncSchedule,
+    pub testing: bool,
+    /// `None` means inherit the global default schedule (`ScheduleKind::Inherit`).
+    pub draft_schedule: Option<SyncSchedule>,
     pub draft_push_policy: PushPolicy,
+    pub draft_link: DraftLinkTarget,
+    pub draft_can_push: bool,
+    pub add_expanded: bool,
     pub inputs: GitSyncInputs,
     ticking: bool,
     debounce_gen: u64,
@@ -76,21 +89,41 @@ impl GitSyncUi {
             s.set_value("TODO.md", window, cx);
             s
         });
+        let token = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Optional PAT (stored in OS keyring)")
+                .masked(true)
+        });
         Self {
             busy: false,
-            draft_schedule: SyncSchedule::daily_midnight(),
+            testing: false,
+            draft_schedule: None,
             draft_push_policy: PushPolicy::OnSchedule,
+            draft_link: DraftLinkTarget::None,
+            draft_can_push: false,
+            add_expanded: false,
             inputs: GitSyncInputs {
-                name: input("Short name (e.g. metis)", window, cx),
-                repo_url: input("https://github.com/owner/repo", window, cx),
+                name: input("Auto from URL", window, cx),
+                repo_url: input("https://github.com/owner/repo or git@host:org/repo.git", window, cx),
                 branch,
                 path,
-                token: input("Optional PAT (stored in OS keyring)", window, cx),
+                token,
             },
             ticking: false,
             debounce_gen: 0,
         }
     }
+}
+
+/// Derive a clean short name from a Git repository URL when the user leaves Name blank.
+fn derive_repo_name(url: &str) -> String {
+    let trimmed = url.trim().trim_end_matches('/').trim_end_matches(".git");
+    let tail = trimmed
+        .rsplit(['/', ':'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    tail.to_string()
 }
 
 fn schedule_label(s: SyncSchedule) -> String {
@@ -353,7 +386,7 @@ impl Workspace {
         let default_row = pref_row(
             "git-default-schedule",
             "Default Sync Schedule",
-            Some("Inherited by sources set to default; Daily 00:00 catches up on launch if asleep"),
+            Some("Used by repos set to Default · catches up on launch if asleep"),
             anchored_combo(
                 &self.anchors,
                 "git-default-schedule",
@@ -379,99 +412,286 @@ impl Workspace {
         }))
         .into_any_element();
 
-        // 2. Add new Git TODO repository form.
-        let draft_sched = self.git_sync.draft_schedule;
-        let draft_push = self.git_sync.draft_push_policy;
-        let add_card = div()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .p(px(12.))
-            .child(
-                div()
-                    .flex()
-                    .gap(px(8.))
-                    .child(div().w(px(150.)).child(Input::new(&self.git_sync.inputs.name).small()))
-                    .child(div().flex_1().child(Input::new(&self.git_sync.inputs.repo_url).small())),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap(px(8.))
-                    .child(div().w(px(110.)).child(Input::new(&self.git_sync.inputs.branch).small()))
-                    .child(div().flex_1().child(Input::new(&self.git_sync.inputs.path).small())),
-            )
-            .child(Input::new(&self.git_sync.inputs.token).small())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .id("git-draft-sched")
-                            .cursor_pointer()
-                            .child(anchored_combo(
-                                &self.anchors,
-                                "git-draft-sched",
-                                schedule_label(draft_sched),
-                                cx,
-                            ))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                let items = SCHEDULE_PRESETS
-                                    .iter()
-                                    .map(|&(label, sched)| {
-                                        MenuItem::entry(label, move |this, _, cx| {
-                                            this.git_sync.draft_schedule = sched;
-                                            cx.notify();
-                                        })
-                                        .checked(sched == draft_sched)
-                                    })
-                                    .collect();
-                                this.open_menu_below("git-draft-sched", false, items, window, cx);
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("git-draft-push")
-                            .cursor_pointer()
-                            .child(anchored_combo(
-                                &self.anchors,
-                                "git-draft-push",
-                                push_policy_label(draft_push),
-                                cx,
-                            ))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                let policies = [
-                                    PushPolicy::OnSchedule,
-                                    PushPolicy::Debounced,
-                                    PushPolicy::Manual,
-                                ];
-                                let items = policies
-                                    .into_iter()
-                                    .map(|p| {
-                                        MenuItem::entry(push_policy_label(p), move |this, _, cx| {
-                                            this.git_sync.draft_push_policy = p;
-                                            cx.notify();
-                                        })
-                                        .checked(p == draft_push)
-                                    })
-                                    .collect();
-                                this.open_menu_below("git-draft-push", true, items, window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("git-add-source")
-                            .primary()
-                            .small()
-                            .label("Add Source")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.git_sync_submit_add_source(window, cx);
-                            })),
-                    ),
+        // 2. Add new Git TODO repository form (expanded automatically when empty,
+        //    collapsible behind `+ Add Repository` once ≥1 repo is configured).
+        let show_form = sources.is_empty() || self.git_sync.add_expanded;
+        let add_group = if !show_form {
+            let open_row = pref_row(
+                "git-open-add-form",
+                "Add Git TODO Repository",
+                Some("Connect another GitHub, GitLab, Forgejo, SSH or Duskforge repo"),
+                Button::new("git-open-add-btn")
+                    .small()
+                    .primary()
+                    .label("+ Add Repository")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.git_sync.add_expanded = true;
+                        cx.notify();
+                    })),
+                cx,
             )
             .into_any_element();
+            group(None, vec![open_row], cx).into_any_element()
+        } else {
+            let draft_sched = self.git_sync.draft_schedule;
+            let draft_push = self.git_sync.draft_push_policy;
+            let draft_link = self.git_sync.draft_link;
+            let draft_can_push = self.git_sync.draft_can_push;
+            let testing = self.git_sync.testing;
+            let can_collapse = !sources.is_empty();
+
+            let labeled = |label: &'static str, child: AnyElement| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(div().text_xs().text_color(t.text_muted).child(label))
+                    .child(child)
+            };
+
+            let inputs_block = div()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .p(px(12.))
+                .child(labeled(
+                    "Repository URL",
+                    Input::new(&self.git_sync.inputs.repo_url)
+                        .small()
+                        .into_any_element(),
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(labeled(
+                                    "Short name",
+                                    Input::new(&self.git_sync.inputs.name)
+                                        .small()
+                                        .into_any_element(),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .w(px(96.))
+                                .child(labeled(
+                                    "Branch",
+                                    Input::new(&self.git_sync.inputs.branch)
+                                        .small()
+                                        .into_any_element(),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(labeled(
+                                    "File or glob",
+                                    Input::new(&self.git_sync.inputs.path)
+                                        .small()
+                                        .into_any_element(),
+                                )),
+                        ),
+                )
+                .child(labeled(
+                    "Access token (optional · OS keyring)",
+                    Input::new(&self.git_sync.inputs.token)
+                        .small()
+                        .mask_toggle()
+                        .into_any_element(),
+                ))
+                .into_any_element();
+
+            let sched_display = match draft_sched {
+                None => format!("Use default ({})", default_sched.format_cli()),
+                Some(s) => schedule_label(s),
+            };
+            let sched_row = pref_row(
+                "git-draft-sched",
+                "Schedule",
+                None,
+                anchored_combo(&self.anchors, "git-draft-sched", sched_display, cx),
+                cx,
+            )
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, window, cx| {
+                let mut items = vec![
+                    MenuItem::entry(
+                        format!("Use default ({})", default_sched.format_cli()),
+                        move |this, _, cx| {
+                            this.git_sync.draft_schedule = None;
+                            cx.notify();
+                        },
+                    )
+                    .checked(draft_sched.is_none()),
+                    MenuItem::Separator,
+                ];
+                for &(label, sched) in &SCHEDULE_PRESETS {
+                    items.push(
+                        MenuItem::entry(label, move |this, _, cx| {
+                            this.git_sync.draft_schedule = Some(sched);
+                            cx.notify();
+                        })
+                        .checked(draft_sched == Some(sched)),
+                    );
+                }
+                this.open_menu_below("git-draft-sched", true, items, window, cx);
+            }))
+            .into_any_element();
+
+            let push_row = pref_row(
+                "git-draft-push",
+                "Push Policy",
+                None,
+                anchored_combo(
+                    &self.anchors,
+                    "git-draft-push",
+                    push_policy_label(draft_push),
+                    cx,
+                ),
+                cx,
+            )
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, window, cx| {
+                let policies = [
+                    PushPolicy::OnSchedule,
+                    PushPolicy::Debounced,
+                    PushPolicy::Manual,
+                ];
+                let items = policies
+                    .into_iter()
+                    .map(|p| {
+                        MenuItem::entry(push_policy_label(p), move |this, _, cx| {
+                            this.git_sync.draft_push_policy = p;
+                            cx.notify();
+                        })
+                        .checked(p == draft_push)
+                    })
+                    .collect();
+                this.open_menu_below("git-draft-push", true, items, window, cx);
+            }))
+            .into_any_element();
+
+            let link_display = match draft_link {
+                DraftLinkTarget::None => "None (add only)".to_string(),
+                DraftLinkTarget::NewProject => "Create new project".to_string(),
+                DraftLinkTarget::Existing(pid) => self
+                    .store
+                    .project(pid)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| "None (add only)".to_string()),
+            };
+            let projects_list: Vec<(Id, String)> = self
+                .store
+                .projects
+                .iter()
+                .filter(|p| !p.is_inbox && !p.is_archived)
+                .map(|p| (p.id, p.name.clone()))
+                .collect();
+            let link_row = pref_row(
+                "git-draft-link",
+                "Link to Project",
+                Some("Optional — start pulling tasks right away"),
+                anchored_combo(&self.anchors, "git-draft-link", link_display, cx),
+                cx,
+            )
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, window, cx| {
+                let mut items = vec![
+                    MenuItem::entry("None (add only)", |this, _, cx| {
+                        this.git_sync.draft_link = DraftLinkTarget::None;
+                        cx.notify();
+                    })
+                    .checked(draft_link == DraftLinkTarget::None),
+                    MenuItem::entry("+ Create new project", |this, _, cx| {
+                        this.git_sync.draft_link = DraftLinkTarget::NewProject;
+                        cx.notify();
+                    })
+                    .checked(draft_link == DraftLinkTarget::NewProject),
+                ];
+                if !projects_list.is_empty() {
+                    items.push(MenuItem::Separator);
+                    for (pid, pname) in &projects_list {
+                        let pid = *pid;
+                        items.push(
+                            MenuItem::entry(pname.clone(), move |this, _, cx| {
+                                this.git_sync.draft_link = DraftLinkTarget::Existing(pid);
+                                cx.notify();
+                            })
+                            .checked(draft_link == DraftLinkTarget::Existing(pid)),
+                        );
+                    }
+                }
+                this.open_menu_below("git-draft-link", true, items, window, cx);
+            }))
+            .into_any_element();
+
+            let mut form_rows = vec![inputs_block, sched_row, push_row, link_row];
+
+            if draft_link != DraftLinkTarget::None {
+                let allow_push_row = pref_row(
+                    "git-draft-allow-push",
+                    "Allow Push",
+                    Some("Set as this project's single Push Target"),
+                    switch("git-draft-allow-push-sw", draft_can_push, cx),
+                    cx,
+                )
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.git_sync.draft_can_push = !draft_can_push;
+                    cx.notify();
+                }))
+                .into_any_element();
+                form_rows.push(allow_push_row);
+            }
+
+            let actions_row = div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(8.))
+                .px(px(12.))
+                .py(px(10.))
+                .when(can_collapse, |d| {
+                    d.child(
+                        Button::new("git-cancel-add")
+                            .ghost()
+                            .small()
+                            .label("Cancel")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.git_sync.add_expanded = false;
+                                cx.notify();
+                            })),
+                    )
+                })
+                .child(
+                    Button::new("git-test-source")
+                        .small()
+                        .label(if testing { "Testing…" } else { "Test" })
+                        .disabled(testing || busy)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.git_sync_test_draft(cx);
+                        })),
+                )
+                .child(
+                    Button::new("git-add-source")
+                        .primary()
+                        .small()
+                        .label("Add Repository")
+                        .disabled(testing || busy)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.git_sync_submit_add_source(window, cx);
+                        })),
+                )
+                .into_any_element();
+            form_rows.push(actions_row);
+
+            group(Some("Add Git TODO Repository"), form_rows, cx).into_any_element()
+        };
 
         // 3. Configured sources list.
         let source_rows: Vec<AnyElement> = if sources.is_empty() {
@@ -481,7 +701,7 @@ impl Workspace {
                     .py(px(14.))
                     .text_xs()
                     .text_color(t.text_muted)
-                    .child("No remote Git TODO repositories yet. Add one above, then link it to any project (multiple pull repos allowed, at most one push target per project).")
+                    .child("No remote Git TODO repositories yet. Add one above—you can pull from multiple repos per project and push to at most one.")
                     .into_any_element(),
             ]
         } else {
@@ -493,7 +713,7 @@ impl Workspace {
 
         let mut out = vec![
             group(Some("Schedule"), vec![default_row], cx).into_any_element(),
-            group(Some("Add Git TODO Repository"), vec![add_card], cx).into_any_element(),
+            add_group,
             group(Some("Configured Repositories"), source_rows, cx).into_any_element(),
         ];
 
@@ -663,8 +883,10 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn git_sync_submit_add_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name = self.git_sync.inputs.name.read(cx).value().trim().to_string();
+    fn git_sync_test_draft(&mut self, cx: &mut Context<Self>) {
+        if self.git_sync.testing {
+            return;
+        }
         let url = self
             .git_sync
             .inputs
@@ -691,8 +913,124 @@ impl Workspace {
             .trim()
             .to_string();
 
-        if name.is_empty() || url.is_empty() {
-            self.show_message("Enter a short name and repository URL", cx);
+        if url.is_empty() {
+            self.show_message("Enter a repository URL to test", cx);
+            return;
+        }
+        let resolved = match transport::resolve_provider(&url, Provider::Auto) {
+            Ok(r) => r,
+            Err(err) => {
+                self.show_error(err, cx);
+                return;
+            }
+        };
+        let eff_branch = if branch.is_empty() {
+            "main".to_string()
+        } else {
+            branch
+        };
+        let eff_path = if path.is_empty() {
+            "TODO.md".to_string()
+        } else {
+            path
+        };
+        let secret = (!token.is_empty()).then_some(token);
+
+        self.git_sync.testing = true;
+        cx.notify();
+
+        let task = cx.background_executor().spawn(async move {
+            let tr: Box<dyn transport::GitTransport> = match resolved {
+                transport::ResolvedProvider::NativeGit {
+                    remote_url,
+                    is_duskforge,
+                } => Box::new(git_sync::native_git::NativeGitTransport::new(
+                    0,
+                    remote_url,
+                    eff_branch,
+                    secret,
+                    is_duskforge,
+                )),
+                other => Box::new(transport::ForgeHttpTransport::new(
+                    other, eff_branch, secret,
+                )),
+            };
+            let files = tr.list_matching_files(&eff_path)?;
+            if files.is_empty() {
+                anyhow::bail!("connected, but no files matched “{eff_path}”");
+            }
+            if files.len() > 1 {
+                return Ok::<String, anyhow::Error>(format!(
+                    "Connected: {} files match “{eff_path}”",
+                    files.len()
+                ));
+            }
+            let first = &files[0];
+            match tr.fetch_file(first, None, None)? {
+                transport::FetchResult::Updated { content, .. } => {
+                    let doc = git_sync::markdown::parse(&content);
+                    Ok(format!(
+                        "Connected: {first} ({} task(s) found)",
+                        doc.tasks.len()
+                    ))
+                }
+                transport::FetchResult::NotModified => Ok(format!("Connected: {first}")),
+            }
+        });
+
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.git_sync.testing = false;
+                match res {
+                    Ok(msg) => this.show_message(msg, cx),
+                    Err(err) => this.show_error(err.context("Connection test failed"), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn git_sync_submit_add_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw_name = self.git_sync.inputs.name.read(cx).value().trim().to_string();
+        let url = self
+            .git_sync
+            .inputs
+            .repo_url
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let branch = self
+            .git_sync
+            .inputs
+            .branch
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let path = self.git_sync.inputs.path.read(cx).value().trim().to_string();
+        let token = self
+            .git_sync
+            .inputs
+            .token
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+
+        if url.is_empty() {
+            self.show_message("Enter a repository URL", cx);
+            return;
+        }
+        let name = if raw_name.is_empty() {
+            derive_repo_name(&url)
+        } else {
+            raw_name
+        };
+        if name.is_empty() {
+            self.show_message("Enter a short name for this repository", cx);
             return;
         }
         if let Err(err) = transport::resolve_provider(&url, Provider::Auto) {
@@ -700,7 +1038,10 @@ impl Workspace {
             return;
         }
 
-        let (kind, daily_time, interval_mins) = schedule_to_db(self.git_sync.draft_schedule);
+        let (kind, daily_time, interval_mins) = match self.git_sync.draft_schedule {
+            None => (ScheduleKind::Inherit, "00:00".into(), 60),
+            Some(s) => schedule_to_db(s),
+        };
         let mut new_src = NewGitSource::new(name.clone(), url);
         if !branch.is_empty() {
             new_src.branch = branch;
@@ -712,6 +1053,9 @@ impl Workspace {
         new_src.daily_time = daily_time;
         new_src.interval_mins = interval_mins;
         new_src.push_policy = self.git_sync.draft_push_policy;
+
+        let link_target = self.git_sync.draft_link;
+        let can_push = self.git_sync.draft_can_push;
 
         match db::add_source(&self.store.conn, &new_src) {
             Ok(id) => {
@@ -728,6 +1072,29 @@ impl Workspace {
                         }
                     }
                 }
+
+                let linked_project_id = match link_target {
+                    DraftLinkTarget::None => None,
+                    DraftLinkTarget::NewProject => self
+                        .store
+                        .add_project(&name, "", "blue")
+                        .ok(),
+                    DraftLinkTarget::Existing(pid) => Some(pid),
+                };
+                if let Some(pid) = linked_project_id
+                    && let Err(err) = db::link_project(
+                        &mut self.store.conn,
+                        pid,
+                        id,
+                        can_push,
+                        can_push,
+                        PullMode::Mirror,
+                        SectionMode::Auto,
+                    )
+                {
+                    self.show_error(err, cx);
+                }
+
                 self.git_sync
                     .inputs
                     .name
@@ -740,7 +1107,16 @@ impl Workspace {
                     .inputs
                     .token
                     .update(cx, |i, cx| i.set_value("", window, cx));
-                self.show_message(format!("Added Git source “{name}”"), cx);
+                self.git_sync.draft_link = DraftLinkTarget::None;
+                self.git_sync.draft_can_push = false;
+                self.git_sync.add_expanded = false;
+
+                if let Some(pid) = linked_project_id {
+                    self.show_message(format!("Added & linked “{name}” — pulling tasks…"), cx);
+                    self.git_sync_run_projects(vec![pid], true, false, false, cx);
+                } else {
+                    self.show_message(format!("Added Git repository “{name}”"), cx);
+                }
                 cx.notify();
             }
             Err(err) => self.show_error(err, cx),
