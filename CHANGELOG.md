@@ -7,6 +7,14 @@ here fails the release. See "Releases" in the README.
 
 ## Unreleased
 
+## v0.0.22-rc.3
+
+- **Contextual menu dismissal fix (Desktop).** Clicking anywhere outside an
+  open contextual menu (including inside Preferences, Quick Add, Task Details,
+  or inputs, with either left or right click) now reliably dismisses the menu
+  without clicking through to controls underneath. Includes all Remote Git
+  TODO Sync (G0–G4) changes from `v0.0.22-rc.2` (Android `0.0.2-rc.3`).
+
 ## v0.0.22-rc.2
 
 - **Remote Git TODO Sync (pre-release, G0–G4).** Opt-in auto-pull and
