@@ -17,7 +17,7 @@ val repoRoot: File = rootDir.parentFile
 val cargoTargetDir: File = System.getenv("METIS_ANDROID_TARGET_DIR")?.let(::File) ?: File(repoRoot, "target-android")
 
 /** The Android app version (override with `-Pmetis.version=1.2.3`). */
-val metisVersion: String = (findProperty("metis.version") as String?)?.removePrefix("v") ?: "0.0.2-rc.2"
+val metisVersion: String = (findProperty("metis.version") as String?)?.removePrefix("v") ?: "0.0.2-rc.4"
 
 /** 1.2.3 → 1002003; anything else (dev builds like 0.0.0-dev+sha) → 1. */
 val metisVersionCode: Int = Regex("^(\\d+)\\.(\\d+)\\.(\\d+)").find(metisVersion)

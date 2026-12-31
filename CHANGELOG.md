@@ -7,6 +7,30 @@ here fails the release. See "Releases" in the README.
 
 ## Unreleased
 
+## v0.0.22-rc.4
+
+- **Git TODO Sync Preferences UI polish (Desktop).** Labeled inputs above every
+  field (full-width Repository URL, auto-derived Short name, Branch, File or
+  glob), masked Access token field with visibility toggle, clean labeled rows
+  for Schedule (`Use default` inheritance), Push Policy, optional 1-step
+  **Link to Project** (+ **Allow Push** switch with immediate initial pull),
+  a **Test** connection button, and a collapsible Add Repository form once
+  repositories are configured.
+- **Native Git, SSH & Duskforge transport (G5.1).** Added `Provider::Git` and
+  `Provider::Duskforge` with automatic URL detection for `git@host:org/repo.git`,
+  `ssh://`, `file://`, and `dusk://` / Duskforge remotes, isolated shallow bare
+  cache, zero-checkout fast-forward plumbing pushes, SSH agent support, and
+  ephemeral `0600` wiped-on-drop keyring SSH keys. Includes the contextual menu
+  dismiss fix and Android `0.0.2-rc.4`.
+
+## v0.0.22-rc.3
+
+- **Contextual menu dismissal fix (Desktop).** Clicking anywhere outside an
+  open contextual menu (including inside Preferences, Quick Add, Task Details,
+  or inputs, with either left or right click) now reliably dismisses the menu
+  without clicking through to controls underneath. Includes all Remote Git
+  TODO Sync (G0–G4) changes from `v0.0.22-rc.2` (Android `0.0.2-rc.3`).
+
 ## v0.0.22-rc.2
 
 - **Remote Git TODO Sync (pre-release, G0–G4).** Opt-in auto-pull and
