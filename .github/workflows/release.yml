@@ -226,13 +226,19 @@ jobs:
           } >> release-notes.md
 
       # The CHANGELOG section comes first; GitHub appends the generated
-      # "Full Changelog" link.
+      # "Full Changelog" link. SemVer pre-release tags (containing "-") are
+      # published as GitHub Pre-releases so they don't overwrite Latest.
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          PRERELEASE_FLAG=()
+          if [[ "${{ github.ref_name }}" == *-* ]]; then
+            PRERELEASE_FLAG=(--prerelease)
+          fi
           gh release create "${{ github.ref_name }}" dist/* \
             --repo "${{ github.repository }}" \
             --title "Metis ${{ github.ref_name }}" \
             --notes-file release-notes.md \
-            --generate-notes
+            --generate-notes \
+            "${PRERELEASE_FLAG[@]}"

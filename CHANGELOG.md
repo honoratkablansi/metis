@@ -7,6 +7,30 @@ here fails the release. See "Releases" in the README.
 
 ## Unreleased
 
+## v0.0.22-rc.2
+
+- **Remote Git TODO Sync (pre-release, G0–G4).** Opt-in auto-pull and
+  two-way auto-push for Markdown `TODO.md` / `ROADMAP.md` files in remote Git
+  repositories (GitHub, GitLab, Forgejo/Gitea/Codeberg, and read-only raw
+  HTTPS URLs), with zero network calls unless configured:
+  - **Multi-pull, single-push per project:** Configure multiple Git TODO
+    repositories globally, link any number of pull sources to a Metis
+    project, and designate at most one Push Target per project (enforced in
+    SQLite). Pull-only tasks never leak into the push repo.
+  - **Flexible schedules (Daily `00:00` default):** Sync manually, on a
+    periodic interval (`15m`, `30m`, `1h`, `6h`), or daily at `00:00` local
+    midnight with automatic missed-window catch-up on launch/wake.
+  - **Minimal-diff push & 3-way merge:** Span-preserving Markdown line
+    patcher produces clean 1-line Git diffs without touching surrounding
+    prose, tables, or links; pull-before-push 3-way merge flags conflicts
+    with inline **Keep Mine / Keep Remote** resolution.
+  - **Monorepo globs:** Patterns like `*/TODO.md` or `projects/**/ROADMAP.md`
+    pull all matching files with folder-prefixed sections.
+  - **Desktop, Android & CLI:** Preferences → Accounts → Git TODO Sync,
+    project header `↓N ↑1` sync/push-target menu, Task Details provenance
+    & conflict card, Android Compose UI + `WorkManager` background sync
+    (`0.0.2-rc.2`), and `metis git source|link|set-push|pull|push|sync|status`.
+
 ## v0.0.21
 
 - **Versioning reset.** Set the Metis desktop and Rust workspace version to
