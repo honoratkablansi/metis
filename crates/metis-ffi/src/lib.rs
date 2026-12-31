@@ -18,10 +18,12 @@ use metis_core::settings::{
 use metis_core::store::{DueReminder, Item, NewItem, Store, ViewStyle, today};
 use metis_core::style::{Appearance, StyleSet};
 
+mod git_sync;
 mod midnight;
 mod teams;
 mod views;
 
+pub use git_sync::*;
 pub use midnight::*;
 pub use teams::*;
 

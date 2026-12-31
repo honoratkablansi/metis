@@ -60,6 +60,13 @@ pub enum PushOutcome {
 }
 
 pub trait GitTransport: Send + Sync {
+    /// Discover repository files matching `glob` (e.g. `TODO.md`, `*/TODO.md`,
+    /// `projects/**/ROADMAP.md`). Non-glob literal paths return `[glob]`.
+    fn list_matching_files(&self, glob: &str) -> Result<Vec<String>> {
+        let clean = glob.trim().trim_start_matches('/');
+        Ok(vec![clean.to_string()])
+    }
+
     fn fetch_file(
         &self,
         rel_path: &str,
@@ -68,6 +75,69 @@ pub trait GitTransport: Send + Sync {
     ) -> Result<FetchResult>;
 
     fn push_file(&self, req: &PushRequest) -> Result<PushOutcome>;
+}
+
+/// Whether `pattern` contains glob wildcards (`*` or `?`).
+pub fn is_glob(pattern: &str) -> bool {
+    pattern.contains('*') || pattern.contains('?')
+}
+
+/// Match a repository relative path against a glob supporting `*` (single path
+/// segment wildcard), `**` (zero or more path segments), and `?` (single char).
+pub fn glob_matches(pattern: &str, path: &str) -> bool {
+    let pat_segs: Vec<&str> = pattern
+        .trim()
+        .trim_start_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    let path_segs: Vec<&str> = path
+        .trim()
+        .trim_start_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    match_segments(&pat_segs, &path_segs)
+}
+
+fn match_segments(pat: &[&str], path: &[&str]) -> bool {
+    match (pat.first(), path.first()) {
+        (None, None) => true,
+        (Some(&"**"), _) => {
+            match_segments(&pat[1..], path)
+                || (!path.is_empty() && match_segments(pat, &path[1..]))
+        }
+        (Some(p), Some(s)) => match_segment(p, s) && match_segments(&pat[1..], &path[1..]),
+        _ => false,
+    }
+}
+
+fn match_segment(pat: &str, seg: &str) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    let s: Vec<char> = seg.chars().collect();
+    let (mut pi, mut si) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_si = 0usize;
+    while si < s.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == s[si]) {
+            pi += 1;
+            si += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_si = si;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_si += 1;
+            si = star_si;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 // ----- Keyring / PlatformVault token custody -------------------------------
@@ -304,6 +374,115 @@ impl ForgeHttpTransport {
 }
 
 impl GitTransport for ForgeHttpTransport {
+    fn list_matching_files(&self, glob: &str) -> Result<Vec<String>> {
+        let clean = glob.trim().trim_start_matches('/');
+        if !is_glob(clean) {
+            return Ok(vec![clean.to_string()]);
+        }
+        let agent = http_agent();
+        let all_paths: Vec<String> = match &self.provider {
+            ResolvedProvider::Raw { .. } => {
+                bail!("glob patterns (“{clean}”) require a Git forge repository, not a raw HTTPS URL");
+            }
+            ResolvedProvider::Github {
+                api_base,
+                owner,
+                repo,
+            } => {
+                let url = format!(
+                    "{api_base}/repos/{owner}/{repo}/git/trees/{}?recursive=1",
+                    url_encode_component(&self.branch)
+                );
+                let mut req = agent
+                    .get(&url)
+                    .header("User-Agent", "metis")
+                    .header("Accept", "application/vnd.github+json");
+                if let Some(tok) = &self.token {
+                    req = req.header("Authorization", &format!("Bearer {tok}"));
+                }
+                let mut resp = req.call().with_context(|| format!("GET {url}"))?;
+                let status = resp.status().as_u16();
+                if !(200..300).contains(&status) {
+                    let msg = resp.body_mut().read_to_string().unwrap_or_default();
+                    bail!("GitHub HTTP {status} listing tree: {}", trim_err(&msg));
+                }
+                let val: Value = resp.body_mut().read_json()?;
+                val["tree"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|e| e["type"].as_str() == Some("blob"))
+                    .filter_map(|e| e["path"].as_str().map(str::to_string))
+                    .collect()
+            }
+            ResolvedProvider::Forgejo {
+                api_base,
+                owner,
+                repo,
+            } => {
+                let url = format!(
+                    "{api_base}/api/v1/repos/{owner}/{repo}/git/trees/{}?recursive=1",
+                    url_encode_component(&self.branch)
+                );
+                let mut req = agent
+                    .get(&url)
+                    .header("User-Agent", "metis")
+                    .header("Accept", "application/json");
+                if let Some(tok) = &self.token {
+                    req = req.header("Authorization", &format!("token {tok}"));
+                }
+                let mut resp = req.call().with_context(|| format!("GET {url}"))?;
+                let status = resp.status().as_u16();
+                if !(200..300).contains(&status) {
+                    let msg = resp.body_mut().read_to_string().unwrap_or_default();
+                    bail!("Forgejo HTTP {status} listing tree: {}", trim_err(&msg));
+                }
+                let val: Value = resp.body_mut().read_json()?;
+                val["tree"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|e| e["type"].as_str() == Some("blob"))
+                    .filter_map(|e| e["path"].as_str().map(str::to_string))
+                    .collect()
+            }
+            ResolvedProvider::Gitlab {
+                api_base,
+                project_path,
+            } => {
+                let url = format!(
+                    "{api_base}/api/v4/projects/{}/repository/tree?ref={}&recursive=true&per_page=100",
+                    url_encode_component(project_path),
+                    url_encode_component(&self.branch)
+                );
+                let mut req = agent.get(&url).header("User-Agent", "metis");
+                if let Some(tok) = &self.token {
+                    req = req.header("PRIVATE-TOKEN", tok);
+                }
+                let mut resp = req.call().with_context(|| format!("GET {url}"))?;
+                let status = resp.status().as_u16();
+                if !(200..300).contains(&status) {
+                    let msg = resp.body_mut().read_to_string().unwrap_or_default();
+                    bail!("GitLab HTTP {status} listing tree: {}", trim_err(&msg));
+                }
+                let val: Value = resp.body_mut().read_json()?;
+                val.as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|e| e["type"].as_str() == Some("blob"))
+                    .filter_map(|e| e["path"].as_str().map(str::to_string))
+                    .collect()
+            }
+        };
+
+        let mut matched: Vec<String> = all_paths
+            .into_iter()
+            .filter(|p| glob_matches(clean, p))
+            .collect();
+        matched.sort();
+        Ok(matched)
+    }
+
     fn fetch_file(
         &self,
         rel_path: &str,
@@ -736,5 +915,17 @@ mod tests {
                 url: "https://raw.githubusercontent.com/a/b/main/TODO.md".into(),
             }
         );
+    }
+
+    #[test]
+    fn glob_matches_single_and_double_wildcards() {
+        assert!(glob_matches("TODO.md", "TODO.md"));
+        assert!(!glob_matches("TODO.md", "sub/TODO.md"));
+        assert!(glob_matches("*/TODO.md", "QuietkeyLabs/TODO.md"));
+        assert!(!glob_matches("*/TODO.md", "a/b/TODO.md"));
+        assert!(glob_matches("**/TODO.md", "TODO.md"));
+        assert!(glob_matches("**/TODO.md", "projects/solutions/metis/TODO.md"));
+        assert!(glob_matches("projects/**/ROADMAP.md", "projects/solutions/metis/ROADMAP.md"));
+        assert!(!glob_matches("projects/**/ROADMAP.md", "projects/solutions/metis/README.md"));
     }
 }

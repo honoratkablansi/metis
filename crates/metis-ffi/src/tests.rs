@@ -2,7 +2,7 @@ use super::*;
 
 /// A core over a fresh temporary directory. `paths::set` is process-wide,
 /// so each test gets its own directories and the lock keeps them apart.
-fn core() -> (
+pub(crate) fn core() -> (
     Arc<MetisCore>,
     tempfile::TempDir,
     std::sync::MutexGuard<'static, ()>,

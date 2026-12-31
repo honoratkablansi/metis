@@ -789,6 +789,7 @@ impl Workspace {
                                 },
                             )),
                     )
+                    .when_some(self.render_item_git_section(id, cx), |d, sec| d.child(sec))
                     .when_some(project, |d, p| {
                         d.child(div().pt(px(12.)).text_xs().text_color(t.text_muted).child(
                             format!(

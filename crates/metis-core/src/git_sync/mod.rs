@@ -246,6 +246,10 @@ fn match_remote_to_maps<'a>(
 }
 
 /// Pull a single project-to-git link using `transport`.
+///
+/// Supports both single-file paths (`TODO.md`) and monorepo globs (`*/TODO.md`,
+/// `projects/**/ROADMAP.md`): when a glob matches multiple files, every matched
+/// file is pulled and its sections are namespaced by its relative folder/stem.
 pub fn pull_link(
     store: &mut Store,
     source: &GitSource,
@@ -253,8 +257,68 @@ pub fn pull_link(
     transport: &dyn GitTransport,
     dry_run: bool,
 ) -> Result<PullReport> {
-    let rel_path = source.path_glob.trim().to_string();
+    let pattern = source.path_glob.trim();
+    let files = transport.list_matching_files(pattern)?;
+    if files.is_empty() {
+        return Ok(PullReport {
+            source_name: source.name.clone(),
+            rel_path: pattern.to_string(),
+            not_modified: true,
+            dry_run,
+            ..Default::default()
+        });
+    }
+    let multi_file = files.len() > 1;
+    let mut aggregate = PullReport {
+        source_name: source.name.clone(),
+        rel_path: pattern.to_string(),
+        not_modified: true,
+        dry_run,
+        ..Default::default()
+    };
+    for rel_path in files {
+        let rep = pull_single_file(store, source, link, transport, &rel_path, multi_file, dry_run)?;
+        if !rep.not_modified {
+            aggregate.not_modified = false;
+        }
+        aggregate.added += rep.added;
+        aggregate.updated += rep.updated;
+        aggregate.removed_upstream += rep.removed_upstream;
+    }
+    Ok(aggregate)
+}
+
+fn file_display_prefix(source_name: &str, rel_path: &str, multi_file: bool) -> String {
+    if !multi_file {
+        return source_name.to_string();
+    }
+    let trimmed = rel_path.trim_start_matches('/');
+    if let Some((dir, _)) = trimmed.rsplit_once('/') {
+        let leaf = dir.rsplit('/').next().unwrap_or(dir);
+        if !leaf.is_empty() {
+            return format!("{source_name}/{leaf}");
+        }
+    }
+    format!("{source_name}/{trimmed}")
+}
+
+fn pull_single_file(
+    store: &mut Store,
+    source: &GitSource,
+    link: &ProjectGitLink,
+    transport: &dyn GitTransport,
+    rel_path: &str,
+    multi_file: bool,
+    dry_run: bool,
+) -> Result<PullReport> {
+    let rel_path = rel_path.to_string();
     let project_link_count = db::links_for_project(&store.conn, link.project_id)?.len();
+    let effective_link_count = if multi_file {
+        project_link_count.max(2)
+    } else {
+        project_link_count
+    };
+    let section_prefix = file_display_prefix(&source.name, &rel_path, multi_file);
     let file_row = db::get_or_create_file(&store.conn, link.id, &rel_path)?;
 
     let fetch = transport.fetch_file(
@@ -301,10 +365,10 @@ pub fn pull_link(
 
     for (idx, rt) in doc.tasks.iter().enumerate() {
         let target_sec_name = target_section_name(
-            &source.name,
+            &section_prefix,
             rt.section.as_deref(),
             link.section_mode,
-            project_link_count,
+            effective_link_count,
         );
 
         if let Some(existing_map) = matched.get(&idx) {
@@ -1058,6 +1122,50 @@ pub fn sync_project_with(
     Ok(out)
 }
 
+/// Resolve a pending 3-way merge conflict on `item_id`.
+///
+/// - `keep_mine = true`: keeps the local title & completion state and advances
+///   `git_item_map` base fields to match the remote's version so the next push
+///   overwrites remote cleanly with the local values.
+/// - `keep_mine = false`: adopts `remote_title` and `remote_checked` into the
+///   local Metis task and clears the conflict flag.
+pub fn resolve_item_conflict(store: &mut Store, item_id: Id, keep_mine: bool) -> Result<()> {
+    let Some(prov) = db::item_provenance(&store.conn, item_id)? else {
+        bail!("task {item_id} is not linked to a git source");
+    };
+    let mut map = prov.map;
+    if map.conflict_state.as_deref() != Some("pending") {
+        return Ok(());
+    }
+    let remote_title = map
+        .remote_title
+        .clone()
+        .unwrap_or_else(|| map.base_title.clone());
+    let remote_checked = map.remote_checked.unwrap_or(map.base_checked);
+
+    if !keep_mine
+        && let Some(mut item) = store.item(item_id).cloned()
+    {
+        if item.content != remote_title {
+            item.content = remote_title.clone();
+            store.update_item(&item)?;
+        }
+        if item.checked != remote_checked {
+            store.set_checked(item_id, remote_checked)?;
+        }
+    }
+    // Advance base to what remote currently holds so if `keep_mine` is true,
+    // local now differs cleanly from base and will push on next sync; if
+    // `keep_mine` is false, local == base == remote.
+    map.base_title = remote_title;
+    map.base_checked = remote_checked;
+    map.conflict_state = None;
+    map.remote_title = None;
+    map.remote_checked = None;
+    db::upsert_item_map(&store.conn, &map)?;
+    Ok(())
+}
+
 /// Return all enabled sources whose resolved schedule is due at `now`.
 pub fn due_sources(
     store: &Store,
@@ -1296,6 +1404,84 @@ mod tests {
         assert_eq!(conflict_rep.conflicts, 1);
         // Remote was not overwritten.
         assert!(remote.content().contains("Task A remote"));
+        assert_eq!(db::pending_conflicts_for_project(&s.conn, proj).unwrap(), 1);
+        let prov = db::item_provenance(&s.conn, a_id).unwrap().unwrap();
+        assert_eq!(prov.map.conflict_state.as_deref(), Some("pending"));
+        assert_eq!(prov.map.remote_title.as_deref(), Some("Task A remote"));
+
+        // Resolve conflict by choosing Keep Mine, then push succeeds cleanly!
+        resolve_item_conflict(&mut s, a_id, true).unwrap();
+        assert_eq!(db::pending_conflicts_for_project(&s.conn, proj).unwrap(), 0);
+        let resolved_push = push_project(&mut s, proj, &remote, None, false).unwrap();
+        assert_eq!(resolved_push.conflicts, 0);
+        assert_eq!(resolved_push.updated, 1);
+        assert!(remote.content().contains("Task A local"));
+    }
+
+    #[test]
+    fn monorepo_glob_pulls_multiple_todo_files_with_prefixed_sections() {
+        struct GlobRemote(BTreeMap<String, String>);
+        impl GitTransport for GlobRemote {
+            fn list_matching_files(&self, glob: &str) -> Result<Vec<String>> {
+                Ok(self
+                    .0
+                    .keys()
+                    .filter(|p| transport::glob_matches(glob, p))
+                    .cloned()
+                    .collect())
+            }
+            fn fetch_file(
+                &self,
+                rel_path: &str,
+                _etag: Option<&str>,
+                _known_sha: Option<&str>,
+            ) -> Result<FetchResult> {
+                let body = self.0.get(rel_path).unwrap().clone();
+                Ok(FetchResult::Updated {
+                    file: transport::RemoteFileRef {
+                        rel_path: rel_path.to_string(),
+                        blob_sha: format!("sha-{rel_path}"),
+                        commit_sha: "c1".into(),
+                        etag: None,
+                    },
+                    content: body,
+                })
+            }
+            fn push_file(&self, _req: &PushRequest) -> Result<PushOutcome> {
+                unreachable!()
+            }
+        }
+
+        let mut files = BTreeMap::new();
+        files.insert(
+            "QuietkeyLabs/TODO.md".into(),
+            "## Easy\n- [ ] Register quietkeylabs.com\n".into(),
+        );
+        files.insert(
+            "hkxlabs/TODO.md".into(),
+            "## Easy\n- [ ] Register hkxlabs.com\n".into(),
+        );
+        files.insert("README.md".into(), "# Not a TODO\n".into());
+        let remote = GlobRemote(files);
+
+        let mut s = store();
+        let proj = s.add_project("Orgs", "", "blue").unwrap();
+        let mut src_new = NewGitSource::new("planning", "https://github.com/o/planning");
+        src_new.path_glob = "*/TODO.md".into();
+        let sid = db::add_source(&s.conn, &src_new).unwrap();
+        db::link_project(&mut s.conn, proj, sid, false, false, PullMode::Mirror, SectionMode::Auto).unwrap();
+        let src = db::get_source(&s.conn, sid).unwrap().unwrap();
+        let link = db::links_for_project(&s.conn, proj).unwrap()[0].clone();
+
+        let rep = pull_link(&mut s, &src, &link, &remote, false).unwrap();
+        assert_eq!(rep.added, 2);
+        let sec_names: Vec<&str> = s
+            .sections_of(proj)
+            .into_iter()
+            .map(|sec| sec.name.as_str())
+            .collect();
+        assert!(sec_names.contains(&"planning/QuietkeyLabs · Easy"), "{sec_names:?}");
+        assert!(sec_names.contains(&"planning/hkxlabs · Easy"), "{sec_names:?}");
     }
 
     #[test]

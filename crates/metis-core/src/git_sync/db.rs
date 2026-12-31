@@ -920,3 +920,68 @@ pub fn delete_item_map(conn: &Connection, item_id: Id) -> Result<()> {
     conn.execute("DELETE FROM git_item_map WHERE item_id=?1", [item_id])?;
     Ok(())
 }
+
+/// Full Git provenance for a single task (used by the Details panel & Android).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ItemProvenance {
+    pub source_id: Id,
+    pub source_name: String,
+    pub repo_url: String,
+    pub branch: String,
+    pub rel_path: String,
+    pub can_push: bool,
+    pub map: GitItemMap,
+}
+
+pub fn item_provenance(conn: &Connection, item_id: Id) -> Result<Option<ItemProvenance>> {
+    conn.query_row(
+        "SELECT s.id, s.name, s.repo_url, s.branch, f.rel_path, l.can_push,
+                m.item_id, m.file_id, m.task_key, m.base_line, m.base_title,
+                m.base_checked, m.base_in_prog, m.base_section,
+                m.conflict_state, m.remote_title, m.remote_checked
+         FROM git_item_map m
+         JOIN git_source_files f ON f.id = m.file_id
+         JOIN project_git_links l ON l.id = f.link_id
+         JOIN git_sources s ON s.id = l.source_id
+         WHERE m.item_id = ?1",
+        [item_id],
+        |r| {
+            Ok(ItemProvenance {
+                source_id: r.get(0)?,
+                source_name: r.get(1)?,
+                repo_url: r.get(2)?,
+                branch: r.get(3)?,
+                rel_path: r.get(4)?,
+                can_push: r.get::<_, i64>(5)? != 0,
+                map: GitItemMap {
+                    item_id: r.get(6)?,
+                    file_id: r.get(7)?,
+                    task_key: r.get(8)?,
+                    base_line: r.get::<_, Option<i64>>(9)?.map(|n| n.max(0) as usize),
+                    base_title: r.get(10)?,
+                    base_checked: r.get::<_, i64>(11)? != 0,
+                    base_in_prog: r.get::<_, i64>(12)? != 0,
+                    base_section: r.get(13)?,
+                    conflict_state: r.get(14)?,
+                    remote_title: r.get(15)?,
+                    remote_checked: r.get::<_, Option<i64>>(16)?.map(|v| v != 0),
+                },
+            })
+        },
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+/// Number of items in `project_id` currently waiting on manual conflict resolution.
+pub fn pending_conflicts_for_project(conn: &Connection, project_id: Id) -> Result<usize> {
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*)
+         FROM git_item_map m
+         JOIN items i ON i.id = m.item_id
+         WHERE i.project_id = ?1 AND m.conflict_state = 'pending'",
+        [project_id],
+        |r| r.get(0),
+    )?;
+    Ok(n.max(0) as usize)
+}

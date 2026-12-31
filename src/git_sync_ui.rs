@@ -762,13 +762,17 @@ impl Workspace {
         let t = theme(cx).clone();
         let pull_n = links.len();
         let has_push = links.iter().any(|l| l.can_push);
+        let conflicts = db::pending_conflicts_for_project(&self.store.conn, project_id).unwrap_or(0);
         let label = if self.git_sync.busy {
             "Syncing…".to_string()
+        } else if conflicts > 0 {
+            format!("↓{pull_n} · {conflicts} conflict")
         } else if has_push {
             format!("↓{pull_n} ↑1")
         } else {
             format!("↓{pull_n}")
         };
+        let fg = if conflicts > 0 { t.danger } else { t.text_muted };
 
         Some(
             div()
@@ -782,11 +786,11 @@ impl Workspace {
                 .cursor_pointer()
                 .bg(t.panel)
                 .border_1()
-                .border_color(t.border_variant)
+                .border_color(if conflicts > 0 { t.danger } else { t.border_variant })
                 .hover(|s| s.bg(t.element_hover))
                 .text_xs()
-                .text_color(t.text_muted)
-                .child(icon("cloud", px(13.), t.text_muted))
+                .text_color(fg)
+                .child(icon("cloud", px(13.), fg))
                 .child(label)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     let pos = crate::workspace::click_point(window);
@@ -911,5 +915,159 @@ impl Workspace {
             .icon("settings", None),
         );
         items
+    }
+
+    /// Git provenance & inline conflict resolver shown in the sliding Task Details panel.
+    pub fn render_item_git_section(&self, item_id: Id, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let prov = db::item_provenance(&self.store.conn, item_id).ok()??;
+        let t = theme(cx).clone();
+        let role = if prov.can_push {
+            "Pull & Push"
+        } else {
+            "Pull only"
+        };
+        let loc = match prov.map.base_line {
+            Some(line) => format!("{} · {}#L{}", prov.source_name, prov.rel_path, line + 1),
+            None => format!("{} · {}", prov.source_name, prov.rel_path),
+        };
+        let is_conflict = prov.map.conflict_state.as_deref() == Some("pending");
+        let remote_title = prov
+            .map
+            .remote_title
+            .clone()
+            .unwrap_or_else(|| prov.map.base_title.clone());
+        let remote_state = if prov.map.remote_checked.unwrap_or(prov.map.base_checked) {
+            "Completed"
+        } else {
+            "Open"
+        };
+
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .pt(px(12.))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.text_muted)
+                        .child("Git Source"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .p(px(10.))
+                        .rounded(px(8.))
+                        .bg(t.panel)
+                        .border_1()
+                        .border_color(if is_conflict { t.danger } else { t.border_variant })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .min_w_0()
+                                        .child(icon("cloud", px(13.), t.text_muted))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(t.text)
+                                                .truncate()
+                                                .child(loc),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(t.text_muted)
+                                        .flex_shrink_0()
+                                        .child(role),
+                                ),
+                        )
+                        .when(is_conflict, |d| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.))
+                                    .pt(px(4.))
+                                    .border_t_1()
+                                    .border_color(t.border_variant)
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.danger)
+                                            .child("Conflict — changed both locally and in Git"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(t.text_muted)
+                                            .child(format!("Remote ({remote_state}): {remote_title}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap(px(6.))
+                                            .child(
+                                                Button::new("git-conflict-mine")
+                                                    .small()
+                                                    .primary()
+                                                    .label("Keep Mine")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        match git_sync::resolve_item_conflict(
+                                                            &mut this.store,
+                                                            item_id,
+                                                            true,
+                                                        ) {
+                                                            Ok(()) => {
+                                                                this.show_message(
+                                                                    "Kept local version — ready to push",
+                                                                    cx,
+                                                                );
+                                                                cx.notify();
+                                                            }
+                                                            Err(err) => this.show_error(err, cx),
+                                                        }
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("git-conflict-remote")
+                                                    .small()
+                                                    .label("Keep Remote")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        match git_sync::resolve_item_conflict(
+                                                            &mut this.store,
+                                                            item_id,
+                                                            false,
+                                                        ) {
+                                                            Ok(()) => {
+                                                                this.show_message(
+                                                                    "Adopted remote version",
+                                                                    cx,
+                                                                );
+                                                                cx.notify();
+                                                            }
+                                                            Err(err) => this.show_error(err, cx),
+                                                        }
+                                                    })),
+                                            ),
+                                    ),
+                            )
+                        }),
+                )
+                .into_any_element(),
+        )
     }
 }
