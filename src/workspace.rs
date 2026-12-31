@@ -1566,7 +1566,7 @@ impl Workspace {
 
     // ----- rendering helpers ------------------------------------------------
 
-    fn render_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_menu(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let menu = self.menu.as_ref()?;
         let t = theme(cx).clone();
         let mut entries: Vec<AnyElement> = Vec::new();
@@ -1658,27 +1658,62 @@ impl Workspace {
                 }
             }
         }
+        let viewport = window.viewport_size();
         Some(
             deferred(
-                anchored()
-                    .anchor(menu.anchor)
-                    .position(menu.position)
-                    .snap_to_window_with_margin(px(8.))
+                div()
+                    .id("menu-layer")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .w(viewport.width)
+                    .h(viewport.height)
                     .child(
+                        // Full-viewport transparent backdrop above modals and inputs
+                        // so clicking anywhere outside the menu dismisses it cleanly.
                         div()
-                            .id("menu")
+                            .id("menu-backdrop")
+                            .absolute()
+                            .inset_0()
                             .occlude()
-                            .min_w(menu.min_width)
-                            .max_h(px(420.))
-                            .overflow_y_scroll()
-                            .p(px(4.))
-                            .rounded(px(8.))
-                            .border_1()
-                            .border_color(t.border)
-                            .bg(t.elevated)
-                            .shadow_lg()
-                            .font_family(UI_FONT)
-                            .children(entries),
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.menu = None;
+                                    cx.notify();
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.menu = None;
+                                    cx.notify();
+                                }),
+                            ),
+                    )
+                    .child(
+                        anchored()
+                            .anchor(menu.anchor)
+                            .position(menu.position)
+                            .snap_to_window_with_margin(px(8.))
+                            .child(
+                                div()
+                                    .id("menu")
+                                    .occlude()
+                                    .min_w(menu.min_width)
+                                    .max_h(px(420.))
+                                    .overflow_y_scroll()
+                                    .p(px(4.))
+                                    .rounded(px(8.))
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .bg(t.elevated)
+                                    .shadow_lg()
+                                    .font_family(UI_FONT)
+                                    .children(entries),
+                            ),
                     ),
             )
             .with_priority(2)
@@ -1995,7 +2030,7 @@ impl Render for Workspace {
                 )
         });
 
-        let menu = self.render_menu(cx);
+        let menu = self.render_menu(window, cx);
         let toast = self.render_toast(cx);
         let selection_bar = self.render_selection_bar(cx);
         let modal = self.render_modal(window, cx);
