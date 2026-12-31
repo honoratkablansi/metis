@@ -156,6 +156,7 @@ impl Workspace {
             PrefPage::Backups => self.prefs_backups(cx),
             PrefPage::Midnight => self.prefs_midnight(cx),
             PrefPage::Teams => self.prefs_teams(cx),
+            PrefPage::GitSync => self.prefs_git_sync(cx),
         };
         let _ = window;
         div()
@@ -341,6 +342,19 @@ impl Workspace {
             group(
                 Some("Teams"),
                 vec![nav_row("acc-teams", "users", "Teams", Some(team_subtitle), PrefPage::Teams, cx)],
+                cx,
+            )
+            .into_any_element(),
+            group(
+                Some("Git TODO Sync"),
+                vec![nav_row(
+                    "acc-git-sync",
+                    "cloud",
+                    "Git TODO Sync",
+                    Some(self.git_sync_accounts_subtitle(cx)),
+                    PrefPage::GitSync,
+                    cx,
+                )],
                 cx,
             )
             .into_any_element(),

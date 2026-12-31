@@ -150,6 +150,8 @@ pub enum PrefPage {
     Midnight,
     /// Accounts → Teams.
     Teams,
+    /// Accounts → Git TODO Sync.
+    GitSync,
 }
 
 impl PrefPage {
@@ -167,13 +169,14 @@ impl PrefPage {
             PrefPage::Backups => "Backups",
             PrefPage::Midnight => "Midnight",
             PrefPage::Teams => "Teams",
+            PrefPage::GitSync => "Git TODO Sync",
         }
     }
 
     /// Where the back button goes.
     pub fn parent(self) -> PrefPage {
         match self {
-            PrefPage::Midnight | PrefPage::Teams => PrefPage::Accounts,
+            PrefPage::Midnight | PrefPage::Teams | PrefPage::GitSync => PrefPage::Accounts,
             _ => PrefPage::Main,
         }
     }
@@ -388,6 +391,8 @@ pub struct Workspace {
     pub teams: crate::team_ui::TeamUi,
     /// Habits (`habits_ui.rs`).
     pub habits: crate::habits_ui::HabitsUi,
+    /// Remote Git TODO sync (`git_sync_ui.rs`).
+    pub git_sync: crate::git_sync_ui::GitSyncUi,
     toast_counter: u64,
 
     pub title_input: Entity<InputState>,
@@ -520,6 +525,7 @@ impl Workspace {
         let notarize = crate::notarize_ui::NotarizeUi::new(window, cx);
         let teams = crate::team_ui::TeamUi::new(window, cx);
         let habits = crate::habits_ui::HabitsUi::new(window, cx);
+        let git_sync = crate::git_sync_ui::GitSyncUi::new(window, cx);
 
         let settings = cx.global::<Settings>().clone();
         let mut this = Self {
@@ -548,6 +554,7 @@ impl Workspace {
             update: Default::default(),
             teams,
             habits,
+            git_sync,
             toast_counter: 0,
             title_input,
             description_input,
@@ -568,6 +575,8 @@ impl Workspace {
         this.teams_start(cx);
         // Starts nothing while Notarize is off.
         this.notarize_sync(cx);
+        // Checks due Git TODO sources after a short startup grace delay (Daily 00:00 default).
+        this.git_sync_start(cx);
         this
     }
 
@@ -965,6 +974,8 @@ impl Workspace {
     pub fn save_item(&mut self, item: &Item, cx: &mut Context<Self>) {
         if let Err(err) = self.store.update_item(item) {
             self.show_error(err, cx);
+        } else {
+            self.git_sync_note_project_edit(item.project_id, cx);
         }
         cx.notify();
     }
@@ -989,12 +1000,14 @@ impl Workspace {
         let Some(item) = self.store.item(id) else {
             return;
         };
+        let project_id = item.project_id;
         let now_checked = !item.checked;
         let content = item.content.clone();
         if let Err(err) = self.store.set_checked(id, now_checked) {
             self.show_error(err, cx);
             return;
         }
+        self.git_sync_note_project_edit(project_id, cx);
         if now_checked {
             self.expanded.remove(&id);
             let with_undo = cx.global::<Settings>().complete_task == CompleteTask::WithUndo;
@@ -1008,6 +1021,7 @@ impl Workspace {
     }
 
     pub fn delete_item(&mut self, id: Id, cx: &mut Context<Self>) {
+        let project_id = self.store.item(id).map(|i| i.project_id);
         self.expanded.remove(&id);
         self.selection.retain(|s| *s != id);
         if self.detail_item == Some(id) {
@@ -1018,6 +1032,8 @@ impl Workspace {
         }
         if let Err(err) = self.store.delete_item(id) {
             self.show_error(err, cx);
+        } else if let Some(pid) = project_id {
+            self.git_sync_note_project_edit(pid, cx);
         }
         cx.notify();
     }

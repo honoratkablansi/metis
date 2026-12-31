@@ -115,6 +115,7 @@ impl Workspace {
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx))),
             )
             .child(Workspace::drag_region("content-drag"))
+            .when_some(self.render_project_git_button(cx), |d, pill| d.child(pill))
             .when(can_board, |d| {
                 d.child(
                     ui::icon_button(
@@ -240,6 +241,8 @@ impl Workspace {
                             }
                             items.push(MenuItem::Separator);
                             items.extend(this.team_project_menu(project));
+                            items.push(MenuItem::Separator);
+                            items.extend(this.git_project_menu_items(project));
                         }
                         items.push(MenuItem::Separator);
                         items.push(

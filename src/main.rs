@@ -9,6 +9,7 @@
 
 // Modules shared with the Android app live in crates/metis-core.
 use metis_core::cli;
+use metis_core::git_sync;
 use metis_core::habit;
 use metis_core::habit_seal;
 use metis_core::habit_stake;
@@ -27,6 +28,7 @@ use metis_core::stake;
 mod board;
 mod content;
 mod detail;
+mod git_sync_ui;
 mod habit_seal_ui;
 mod habit_stake_ui;
 mod habit_team_ui;
