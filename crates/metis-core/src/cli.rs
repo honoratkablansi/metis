@@ -79,6 +79,8 @@ Habit stakes (docs/HABITS.md §9.4; local Midnight devnet for now):
 Teams (docs/TEAMS.md):
 {TEAM_HELP}  metis relay --data <dir> [--listen 127.0.0.1:8787]
                                               run a team relay (put HTTPS in front of it)
+Remote Git TODO sync (doc/GIT-SYNC.md):
+{GIT_HELP}
 
 Development (local Midnight devnet only, see docs/NOTARIZE.md):
   metis notarize --task <id> | --project <id> --dev-sidecar <main.js> --dev-config <file> [--out <file>]
@@ -116,6 +118,7 @@ pub fn run(args: &[String]) -> Option<i32> {
                 HELP.replace("{TEAM_HELP}", crate::team::cli::HELP)
                     .replace("{HABIT_HELP}", crate::habit_cli::HELP)
                     .replace("{STAKE_HELP}", STAKE_HELP)
+                    .replace("{GIT_HELP}", crate::git_sync::cli::HELP)
             );
             0
         }
@@ -130,6 +133,7 @@ pub fn run(args: &[String]) -> Option<i32> {
         "notarize" => notarize(rest),
         "team" => crate::team::cli::run(rest),
         "habit" => crate::habit_cli::run(rest),
+        "git" => crate::git_sync::cli::run(rest),
         #[cfg(feature = "native")]
         "stake" => crate::stake::cli::run(rest),
         #[cfg(not(feature = "native"))]

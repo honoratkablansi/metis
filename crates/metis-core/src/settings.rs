@@ -199,6 +199,19 @@ pub struct Settings {
     // Notarize on Midnight (Metis-specific, docs/NOTARIZE.md). Off by default:
     // while it's off Metis makes no network calls.
     pub notarize: NotarizeSettings,
+
+    // Remote Git TODO sync defaults (doc/GIT-SYNC.md). Off unless a Git source
+    // is configured and enabled; default schedule is daily at 00:00 local time.
+    pub git_sync: GitSyncSettings,
+}
+
+/// Global defaults for remote Git TODO sync (`doc/GIT-SYNC.md` §3).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitSyncSettings {
+    /// Default schedule inherited by sources with `schedule_kind = inherit`
+    /// (default: daily at 00:00 local midnight with missed-window catch-up).
+    pub default_schedule: crate::git_sync::schedule::SyncSchedule,
 }
 
 /// A Midnight network Metis can notarize on.
@@ -411,6 +424,7 @@ impl Default for Settings {
             weekly_task_goal: 25,
             show_status_bar: true,
             notarize: NotarizeSettings::default(),
+            git_sync: GitSyncSettings::default(),
             show_title_bar: true,
         }
     }

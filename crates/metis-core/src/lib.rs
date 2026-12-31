@@ -4,6 +4,7 @@
 //! (through `crates/metis-ffi`). Nothing here draws UI.
 
 pub mod cli;
+pub mod git_sync;
 pub mod habit;
 pub mod habit_cli;
 pub mod habit_seal;

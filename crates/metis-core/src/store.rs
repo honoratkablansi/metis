@@ -456,6 +456,7 @@ impl Store {
         crate::habit::migrate(&conn)?;
         crate::habit_seal::migrate(&conn)?;
         crate::habit_stake::migrate(&conn)?;
+        crate::git_sync::db::migrate(&conn)?;
 
         let mut store = Store {
             conn,
