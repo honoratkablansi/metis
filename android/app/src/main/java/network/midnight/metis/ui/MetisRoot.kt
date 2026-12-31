@@ -81,6 +81,7 @@ object Routes {
     const val ARCHIVED = "archived"
     const val MIDNIGHT = "midnight"
     const val STAKES = "stakes"
+    const val GIT_SYNC = "git-sync"
     fun verify(uri: Uri?) = if (uri == null) "verify" else "verify?uri=${Uri.encode(uri.toString())}"
 }
 
@@ -251,6 +252,7 @@ fun MetisRoot(vm: MetisViewModel, launch: Launch?, onLaunchHandled: () -> Unit) 
                 composable(Routes.ARCHIVED) { network.midnight.metis.ui.screens.ArchivedScreen(vm, nav) }
                 composable(Routes.MIDNIGHT) { network.midnight.metis.ui.screens.MidnightScreen(vm, nav) }
                 composable(Routes.STAKES) { network.midnight.metis.ui.screens.StakesScreen(vm, nav) }
+                composable(Routes.GIT_SYNC) { network.midnight.metis.ui.screens.GitSyncScreen(vm, nav) }
                 composable(
                     "verify?uri={uri}",
                     listOf(navArgument("uri") { type = NavType.StringType; nullable = true; defaultValue = null }),

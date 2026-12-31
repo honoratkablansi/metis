@@ -112,6 +112,7 @@ fun TaskListScreen(vm: MetisViewModel, nav: NavHostController, source: TaskSourc
     var addSubproject by remember { mutableStateOf(false) }
     var shareTeam by remember { mutableStateOf(false) }
     var members by remember { mutableStateOf(false) }
+    var showGitSync by remember { mutableStateOf(false) }
     var team by remember { mutableStateOf<uniffi.metis_ffi.TeamRecord?>(null) }
     var hasIdentity by remember { mutableStateOf(false) }
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -214,6 +215,7 @@ fun TaskListScreen(vm: MetisViewModel, nav: NavHostController, source: TaskSourc
                                             vm.mutate(success = "Team synced") { it.syncTeam(t.id) }
                                         })
                                     }
+                                    DropdownMenuItem(text = { Text("Git TODO Sync…") }, onClick = { menu = false; showGitSync = true })
                                 }
                                 DropdownMenuItem(
                                     text = { Text(if (showCompleted) "Hide completed" else "Show completed") },
@@ -312,6 +314,14 @@ fun TaskListScreen(vm: MetisViewModel, nav: NavHostController, source: TaskSourc
             vm.mutate { it.addSection(source.id, name) }
             addSection = false
         }
+    }
+    if (showGitSync && source is TaskSource.Project) {
+        ProjectGitSyncDialog(
+            vm = vm,
+            projectId = source.id,
+            onDismiss = { showGitSync = false },
+            onOpenSettings = { nav.navigate(Routes.GIT_SYNC) },
+        )
     }
     if (confirmDelete && project != null) {
         ConfirmDialog(

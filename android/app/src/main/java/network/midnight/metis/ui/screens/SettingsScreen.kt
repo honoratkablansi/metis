@@ -168,6 +168,9 @@ fun SettingsScreen(vm: MetisViewModel, nav: NavHostController) {
             item { Row2("Daily goal", "${s.dailyTaskGoal} tasks") { choice = "daily" } }
             item { Row2("Weekly goal", "${s.weeklyTaskGoal} tasks") { choice = "weekly" } }
 
+            item { Header("Git TODO Sync") }
+            item { Row2("Remote Git TODOs", "Auto-pull & push TODO.md · daily at 00:00 by default") { nav.navigate(network.midnight.metis.ui.Routes.GIT_SYNC) } }
+
             item { Header("Midnight") }
             item { Row2("Notarize", "Prove a task existed by a given time, on Midnight") { nav.navigate(network.midnight.metis.ui.Routes.MIDNIGHT) } }
 

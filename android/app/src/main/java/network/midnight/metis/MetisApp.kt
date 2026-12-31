@@ -17,6 +17,7 @@ class MetisApp : Application() {
         ReminderScheduler.ensurePeriodicCheck(this)
         network.midnight.metis.backup.Backups.schedule(this)
         network.midnight.metis.teams.TeamSync.schedule(this)
+        network.midnight.metis.gitsync.GitSync.schedule(this)
     }
 
     companion object {

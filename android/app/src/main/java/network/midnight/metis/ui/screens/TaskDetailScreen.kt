@@ -276,6 +276,7 @@ fun TaskDetailScreen(
                 }
             }
 
+            GitTaskSection(vm, t.id)
             TeamTaskSection(vm, t.id)
             NotarizeSection(vm, t.id, t.content)
 
